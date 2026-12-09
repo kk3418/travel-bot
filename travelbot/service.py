@@ -8,7 +8,14 @@ from typing import Callable
 
 from .config import Monitor, Settings
 from .models import PricedOffer, SearchOutcome
-from .pricing import build_search_requests, filter_offers, format_offers, offer_identity
+from .pricing import (
+    NOTIFICATION_TOO_LONG_MESSAGE,
+    build_offer_message,
+    build_search_requests,
+    filter_offers,
+    format_offers,
+    offer_identity,
+)
 from .provider import FlightProvider, FlightProviderError, FlightSourceNotConfigured
 from .store import NotificationStore
 from .line import LineClient, LineApiError
@@ -93,7 +100,8 @@ class TravelBotService:
             return "查詢暫時無法完成，請稍後再試。"
         if outcome.status == "no_results":
             return "查無符合條件的機票"
-        return format_offers(outcome.offers)
+        text = format_offers(outcome.offers)
+        return text or NOTIFICATION_TOO_LONG_MESSAGE
 
     async def handle_immediate_query(
         self,
@@ -153,19 +161,24 @@ class TravelBotService:
             if not pending:
                 self.store.finish_schedule_run(local_date, "no_new_offers", self.now())
                 return RunResult(status="no_new_offers")
+            message = build_offer_message(pending)
+            if not message.delivered_offers:
+                logger.error("Matching fare notification exceeds LINE message limits.")
+                self.store.finish_schedule_run(local_date, "message_too_long", self.now())
+                return RunResult(status="message_too_long")
             await self.line.push(
                 self.settings.line_user_id,
-                format_offers(pending),
+                message.text,
             )
             sent_at = self.now()
-            for priced in pending:
+            for priced in message.delivered_offers:
                 self.store.record_notified(
                     offer_identity(priced.offer),
                     priced.total_price_twd,
                     sent_at,
                 )
             self.store.finish_schedule_run(local_date, "notified", sent_at)
-            return RunResult(status="notified", matches=len(pending))
+            return RunResult(status="notified", matches=len(message.delivered_offers))
         except (LineApiError, FlightProviderError):
             logger.exception("Scheduled search could not complete.")
             self.store.finish_schedule_run(local_date, "delivery_error", self.now())
@@ -178,12 +191,19 @@ class TravelBotService:
     def _new_or_lower_offers(
         self, offers: tuple[PricedOffer, ...]
     ) -> tuple[PricedOffer, ...]:
-        pending: list[PricedOffer] = []
+        lowest_by_identity: dict[str, PricedOffer] = {}
         for priced in offers:
-            previous = self.store.lowest_notified_price(offer_identity(priced.offer))
+            identity = offer_identity(priced.offer)
+            current = lowest_by_identity.get(identity)
+            if current is None or priced.total_price_twd < current.total_price_twd:
+                lowest_by_identity[identity] = priced
+
+        pending: list[PricedOffer] = []
+        for identity, priced in lowest_by_identity.items():
+            previous = self.store.lowest_notified_price(identity)
             if previous is None or priced.total_price_twd < previous:
                 pending.append(priced)
-        return tuple(pending)
+        return tuple(sorted(pending, key=lambda item: item.total_price_twd))
 
     async def maybe_run_missed_schedule(self, now: datetime | None = None) -> RunResult:
         current = (now or self.now()).astimezone(self.settings.timezone)

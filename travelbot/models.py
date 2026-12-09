@@ -46,6 +46,12 @@ class PricedOffer:
 
 
 @dataclass(frozen=True)
+class FormattedOfferBatch:
+    text: str
+    delivered_offers: tuple[PricedOffer, ...]
+
+
+@dataclass(frozen=True)
 class SearchOutcome:
     status: Literal["unconfigured", "error", "no_results", "results"]
     offers: tuple[PricedOffer, ...] = ()

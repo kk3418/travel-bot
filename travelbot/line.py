@@ -7,6 +7,8 @@ from typing import Protocol
 
 import httpx
 
+from .constants import LINE_MAX_TEXT_CHARACTERS
+
 
 class LineApiError(RuntimeError):
     pass
@@ -82,5 +84,6 @@ class HttpLineClient:
 
 
 def _line_text(text: str) -> str:
-    # LINE text messages have a 5,000-character limit.
-    return text[:4900]
+    if len(text) > LINE_MAX_TEXT_CHARACTERS:
+        raise LineApiError("LINE text message exceeds the safe character limit.")
+    return text

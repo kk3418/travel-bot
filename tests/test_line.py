@@ -53,6 +53,15 @@ class LineApiClientTests(unittest.IsolatedAsyncioTestCase):
             await client.reply("reply-token", "測試")
         await client.close()
 
+    async def test_overlong_line_text_is_rejected_not_silently_truncated(self) -> None:
+        client = HttpLineClient(
+            "test-token",
+            transport=httpx.MockTransport(lambda request: httpx.Response(200)),
+        )
+        with self.assertRaises(LineApiError):
+            await client.reply("reply-token", "x" * 5000)
+        await client.close()
+
 
 if __name__ == "__main__":
     unittest.main()

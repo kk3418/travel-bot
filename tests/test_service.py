@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import tempfile
 import unittest
-import asyncio
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -10,6 +10,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from tests.helpers import FakeFlightProvider, FakeLineClient, make_offer, make_settings
+from travelbot.pricing import offer_identity
 from travelbot.provider import UnconfiguredFlightProvider
 from travelbot.service import SOURCE_UNCONFIGURED_MESSAGE, TravelBotService
 from travelbot.store import NotificationStore
@@ -117,6 +118,79 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         second = await service.run_daily_search(next_day)
         self.assertEqual(second.status, "notified")
         self.assertEqual(len(self.line.pushes), 2)
+
+    async def test_same_batch_duplicates_keep_only_the_lowest_fare(self) -> None:
+        lower = make_offer(total_price=Decimal("10000"))
+        higher = make_offer(total_price=Decimal("11000"))
+        provider = FakeFlightProvider((higher, lower))
+        service = TravelBotService(
+            self.settings,
+            provider,
+            self.line,
+            self.store,
+            clock=lambda: self.now,
+        )
+
+        result = await service.run_daily_search(self.now)
+
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(result.matches, 1)
+        self.assertEqual(len(self.line.pushes), 1)
+        self.assertIn("NT$10,000", self.line.pushes[0][1])
+        self.assertNotIn("NT$11,000", self.line.pushes[0][1])
+
+    async def test_only_delivered_offers_are_recorded(self) -> None:
+        offers = tuple(
+            make_offer(
+                total_price=Decimal(str(6000 + index * 1000)),
+                flight_numbers=(f"EA{index:03d}", f"EA{index + 100:03d}"),
+            )
+            for index in range(6)
+        )
+        provider = FakeFlightProvider(offers)
+        service = TravelBotService(
+            self.settings,
+            provider,
+            self.line,
+            self.store,
+            clock=lambda: self.now,
+        )
+
+        first = await service.run_daily_search(self.now)
+
+        self.assertEqual(first.status, "notified")
+        self.assertEqual(first.matches, 5)
+        self.assertEqual(len(self.line.pushes), 1)
+        omitted_identity = offer_identity(offers[5])
+        self.assertIsNone(self.store.lowest_notified_price(omitted_identity))
+        self.assertIn("另有 1 筆", self.line.pushes[0][1])
+
+        next_day = self.now.replace(day=10)
+        second = await service.run_daily_search(next_day)
+        self.assertEqual(second.status, "notified")
+        self.assertEqual(second.matches, 1)
+        self.assertEqual(len(self.line.pushes), 2)
+        self.assertIn("EA005", self.line.pushes[1][1])
+
+    async def test_overlong_booking_link_is_not_pushed_or_recorded(self) -> None:
+        offer = make_offer(
+            booking_url="https://booking.example/" + ("x" * 6000),
+            link_provider="aggregator",
+        )
+        provider = FakeFlightProvider((offer,))
+        service = TravelBotService(
+            self.settings,
+            provider,
+            self.line,
+            self.store,
+            clock=lambda: self.now,
+        )
+
+        result = await service.run_daily_search(self.now)
+
+        self.assertEqual(result.status, "message_too_long")
+        self.assertEqual(self.line.pushes, [])
+        self.assertIsNone(self.store.lowest_notified_price(offer_identity(offer)))
 
     async def test_slow_query_acks_then_pushes_using_mock_line_transport(self) -> None:
         class GatedProvider(FakeFlightProvider):
