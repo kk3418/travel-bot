@@ -7,15 +7,15 @@ from pathlib import Path
 
 from tests.helpers import make_offer, make_settings
 from travelbot.config import ExchangeRate, Monitor
-from travelbot.models import SearchRequest
+from travelbot.constants import LINE_MAX_TEXT_UNITS, utf16_code_units
+from travelbot.models import PricedOffer, SearchRequest
 from travelbot.pricing import (
+    build_offer_batch,
     build_search_requests,
     convert_to_twd,
     filter_offers,
-    format_offers,
     offer_identity,
 )
-from travelbot.models import PricedOffer
 
 
 class PricingTests(unittest.TestCase):
@@ -128,13 +128,50 @@ class PricingTests(unittest.TestCase):
             link_provider="aggregator",
             booking_url="https://booking.example/itinerary",
         )
-        text = format_offers((PricedOffer(offer, 11000),))
+        batch = build_offer_batch((PricedOffer(offer, 11000),))
+        self.assertEqual(len(batch.messages), 1)
+        text = batch.messages[0].text
         self.assertIn("TPE ⇄ NRT", text)
         self.assertIn("含稅總價 NT$11,000", text)
         self.assertIn("50,000.00 JPY", text)
         self.assertIn("來源：Test provider", text)
         self.assertIn("查詢：2026-12-09", text)
         self.assertIn("訂票連結（彙整商）：https://booking.example/itinerary", text)
+
+    def test_batch_has_one_complete_message_per_offer(self) -> None:
+        offers = tuple(
+            PricedOffer(
+                make_offer(flight_numbers=(f"EA{index}", f"EA{index + 10}")),
+                8000 + index,
+            )
+            for index in range(7)
+        )
+        batch = build_offer_batch(offers)
+        self.assertEqual(len(batch.messages), 7)
+        self.assertEqual(len(batch.oversized_offers), 0)
+        for message in batch.messages:
+            self.assertIn("TPE ⇄ NRT", message.text)
+            self.assertLessEqual(utf16_code_units(message.text), LINE_MAX_TEXT_UNITS)
+
+    def test_batch_skips_only_an_individually_overlong_offer(self) -> None:
+        oversized = make_offer(
+            flight_numbers=("EA600", "EA601"),
+            booking_url="https://booking.example/" + ("x" * 6000),
+            link_provider="aggregator",
+        )
+        normal = make_offer(
+            flight_numbers=("EA700", "EA701"),
+            booking_url="https://booking.example/short",
+        )
+        batch = build_offer_batch(
+            (PricedOffer(oversized, 6000), PricedOffer(normal, 7000))
+        )
+        self.assertEqual(len(batch.messages), 1)
+        self.assertEqual(batch.messages[0].offer.offer.flight_numbers, ("EA700", "EA701"))
+        self.assertEqual(batch.oversized_offers, (PricedOffer(oversized, 6000),))
+
+    def test_emoji_length_uses_utf16_code_units(self) -> None:
+        self.assertEqual(utf16_code_units("🍎"), 2)
 
 
 if __name__ == "__main__":

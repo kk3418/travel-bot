@@ -5,16 +5,17 @@ from decimal import Decimal, ROUND_HALF_UP
 from urllib.parse import urlparse
 
 from .config import ExchangeRate, Monitor, Settings
-from .constants import LINE_MAX_TEXT_CHARACTERS, MAX_OFFERS_PER_MESSAGE
+from .constants import LINE_MAX_TEXT_UNITS, utf16_code_units
 from .models import (
     FlightOffer,
     FormattedOfferBatch,
+    OutboundMessage,
     PricedOffer,
     SearchRequest,
 )
 
 RATE_MAX_AGE_DAYS = 30
-NOTIFICATION_TOO_LONG_MESSAGE = "符合條件的票價資訊過長，無法完整顯示。"
+OVERSIZED_OFFER_WARNING = "{count} 筆航班因完整訊息／訂票連結超過 LINE 長度限制，已略過並留待下次搜尋。"
 
 
 def build_search_requests(
@@ -153,46 +154,25 @@ def offer_identity(offer: FlightOffer) -> str:
     )
 
 
-def format_offers(offers: tuple[PricedOffer, ...] | list[PricedOffer]) -> str:
-    if not offers:
-        return "查無符合條件的機票"
-    batch = build_offer_message(offers)
-    return batch.text or NOTIFICATION_TOO_LONG_MESSAGE
-
-
-def build_offer_message(
+def build_offer_batch(
     offers: tuple[PricedOffer, ...] | list[PricedOffer],
 ) -> FormattedOfferBatch:
-    """Build a bounded LINE message and return exactly which offers it contains."""
-    if not offers:
-        return FormattedOfferBatch("查無符合條件的機票", ())
-
-    lines = ["✈️ 找到符合條件的機票："]
-    delivered: list[PricedOffer] = []
-    ordered = sorted(offers, key=lambda item: item.total_price_twd)
-    for priced in ordered:
-        if len(delivered) >= MAX_OFFERS_PER_MESSAGE:
-            break
-        block = _format_offer_block(len(delivered) + 1, priced)
-        candidate = "\n".join((*lines, "", *block))
-        if len(candidate) > LINE_MAX_TEXT_CHARACTERS:
-            continue
-        lines.extend(("", *block))
-        delivered.append(priced)
-
-    if not delivered:
-        return FormattedOfferBatch("", ())
-
-    omitted = len(offers) - len(delivered)
-    if omitted > 0:
-        suffix = f"\n另有 {omitted} 筆符合條件結果未列出。"
-        candidate = "\n".join(lines) + suffix
-        if len(candidate) <= LINE_MAX_TEXT_CHARACTERS:
-            lines.append(suffix)
-    return FormattedOfferBatch("\n".join(lines), tuple(delivered))
+    """Create one complete LINE text message per offer and skip only oversized items."""
+    messages: list[OutboundMessage] = []
+    oversized: list[PricedOffer] = []
+    for priced in sorted(offers, key=lambda item: item.total_price_twd):
+        text = _format_offer_message(priced)
+        if utf16_code_units(text) > LINE_MAX_TEXT_UNITS:
+            oversized.append(priced)
+        else:
+            messages.append(OutboundMessage(text=text, offer=priced))
+    return FormattedOfferBatch(
+        messages=tuple(messages),
+        oversized_offers=tuple(oversized),
+    )
 
 
-def _format_offer_block(index: int, priced: PricedOffer) -> tuple[str, ...]:
+def _format_offer_message(priced: PricedOffer) -> str:
     offer = priced.offer
     original_price = f"{offer.total_price:,.2f} {offer.currency.upper()}"
     price = f"NT${priced.total_price_twd:,}"
@@ -200,10 +180,13 @@ def _format_offer_block(index: int, priced: PricedOffer) -> tuple[str, ...]:
         price += f"（約 {original_price}）"
     flights = ", ".join(offer.flight_numbers) or "航班資訊未提供"
     link_label = "航空公司官網" if offer.link_provider == "airline" else "彙整商"
-    return (
-        f"{index}. {offer.origin.upper()} ⇄ {offer.destination.upper()}｜{offer.airline}",
-        f"去程 {offer.departure_date.isoformat()}　回程 {offer.return_date.isoformat()}",
-        f"含稅總價 {price}｜航班 {flights}",
-        f"來源：{offer.source}｜查詢：{offer.queried_at.isoformat()}",
-        f"訂票連結（{link_label}）：{offer.booking_url}",
+    return "\n".join(
+        (
+            "✈️ 符合條件的機票：",
+            f"{offer.origin.upper()} ⇄ {offer.destination.upper()}｜{offer.airline}",
+            f"去程 {offer.departure_date.isoformat()}　回程 {offer.return_date.isoformat()}",
+            f"含稅總價 {price}｜航班 {flights}",
+            f"來源：{offer.source}｜查詢：{offer.queried_at.isoformat()}",
+            f"訂票連結（{link_label}）：{offer.booking_url}",
+        )
     )

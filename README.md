@@ -36,7 +36,9 @@ cp .env.example .env
 3. webhook URL 使用 `https://<你的網域>/webhook`。LINE 要求公開 HTTPS 入口；本機服務需搭配安全的 HTTPS tunnel／reverse proxy，單靠 localhost 無法接收 webhook。
 4. 簽章會以原始 request body bytes 做 HMAC-SHA256 驗證；無 channel secret 或簽章不符時不處理 webhook。
 
-傳送 `立即查詢 5` 可指定旅遊天數；不帶天數時使用 `default_trip_days`。查詢結果若 40 秒內完成就以 reply 回覆；逾時則先回「查詢中」，完成後 push 結果。
+傳送 `立即查詢 5` 可指定旅遊天數；不帶天數時使用 `default_trip_days`。每筆航班各以一則訊息呈現，LINE 每個 API request 最多 5 則：查詢若 40 秒內完成，先用 reply 傳第一批、其餘用 push；逾時則先 reply「查詢中」，完成後以 push 分批送出。reply token 每次只用一次。失敗批次停止後續傳送，不立即重試；已成功送達的批次才更新去重，未送結果留待之後的排程重試。
+
+若單筆完整航班訊息（含訂票連結）超過 LINE 的 UTF-16 訊息長度上限，系統不會截斷或標記已通知；立即查詢會提示略過，排程只記錄略過原因，其餘可送結果仍會傳送。
 
 ## 設定
 

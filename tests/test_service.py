@@ -39,7 +39,8 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         outcome = await service.search(5)
         self.assertEqual(outcome.status, "unconfigured")
-        self.assertEqual(service.format_outcome(outcome), SOURCE_UNCONFIGURED_MESSAGE)
+        messages = service.format_outcome_messages(outcome)
+        self.assertEqual(tuple(message.text for message in messages), (SOURCE_UNCONFIGURED_MESSAGE,))
         scheduled = await service.run_daily_search(self.now)
         self.assertEqual(scheduled.status, "source_unconfigured")
         self.assertEqual(self.line.pushes, [])
@@ -139,7 +140,7 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("NT$10,000", self.line.pushes[0][1])
         self.assertNotIn("NT$11,000", self.line.pushes[0][1])
 
-    async def test_only_delivered_offers_are_recorded(self) -> None:
+    async def test_daily_push_sends_all_offers_in_batches_of_five(self) -> None:
         offers = tuple(
             make_offer(
                 total_price=Decimal(str(6000 + index * 1000)),
@@ -159,18 +160,19 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         first = await service.run_daily_search(self.now)
 
         self.assertEqual(first.status, "notified")
-        self.assertEqual(first.matches, 5)
-        self.assertEqual(len(self.line.pushes), 1)
-        omitted_identity = offer_identity(offers[5])
-        self.assertIsNone(self.store.lowest_notified_price(omitted_identity))
-        self.assertIn("另有 1 筆", self.line.pushes[0][1])
-
+        self.assertEqual(first.matches, 6)
+        self.assertEqual([len(messages) for _, messages in self.line.push_requests], [5, 1])
+        self.assertEqual(len(self.line.pushes), 6)
+        self.assertTrue(
+            all(
+                self.store.lowest_notified_price(offer_identity(offer)) is not None
+                for offer in offers
+            )
+        )
         next_day = self.now.replace(day=10)
         second = await service.run_daily_search(next_day)
-        self.assertEqual(second.status, "notified")
-        self.assertEqual(second.matches, 1)
-        self.assertEqual(len(self.line.pushes), 2)
-        self.assertIn("EA005", self.line.pushes[1][1])
+        self.assertEqual(second.status, "no_new_offers")
+        self.assertEqual(len(self.line.pushes), 6)
 
     async def test_overlong_booking_link_is_not_pushed_or_recorded(self) -> None:
         offer = make_offer(
@@ -191,6 +193,279 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "message_too_long")
         self.assertEqual(self.line.pushes, [])
         self.assertIsNone(self.store.lowest_notified_price(offer_identity(offer)))
+
+    async def test_single_oversized_offer_is_skipped_without_blocking_others(self) -> None:
+        oversized = make_offer(
+            total_price=Decimal("6000"),
+            flight_numbers=("EA600", "EA601"),
+            booking_url="https://booking.example/" + ("x" * 6000),
+            link_provider="aggregator",
+        )
+        deliverable = make_offer(
+            total_price=Decimal("7000"),
+            flight_numbers=("EA700", "EA701"),
+        )
+        provider = FakeFlightProvider((oversized, deliverable))
+        service = TravelBotService(
+            self.settings,
+            provider,
+            self.line,
+            self.store,
+            clock=lambda: self.now,
+        )
+
+        with self.assertLogs("travelbot.service", level="WARNING") as captured:
+            result = await service.run_daily_search(self.now)
+
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(result.matches, 1)
+        self.assertEqual(len(self.line.pushes), 1)
+        self.assertIn("EA700", self.line.pushes[0][1])
+        self.assertNotIn("EA600", self.line.pushes[0][1])
+        self.assertIsNone(self.store.lowest_notified_price(offer_identity(oversized)))
+        self.assertEqual(self.store.lowest_notified_price(offer_identity(deliverable)), 7000)
+        self.assertTrue(any("Skipped 1" in message for message in captured.output))
+
+    async def test_near_limit_offer_is_sent_as_complete_message_object(self) -> None:
+        near_limit = make_offer(
+            total_price=Decimal("6000"),
+            flight_numbers=("EA600", "EA601"),
+            booking_url="https://booking.example/" + ("x" * 4700),
+            link_provider="aggregator",
+        )
+        additional = make_offer(
+            total_price=Decimal("7000"),
+            flight_numbers=("EA700", "EA701"),
+        )
+        provider = FakeFlightProvider((near_limit, additional))
+        service = TravelBotService(
+            self.settings,
+            provider,
+            self.line,
+            self.store,
+            clock=lambda: self.now,
+        )
+
+        result = await service.run_daily_search(self.now)
+
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(result.matches, 2)
+        self.assertEqual(len(self.line.push_requests), 1)
+        self.assertEqual(len(self.line.push_requests[0][1]), 2)
+        self.assertIn(near_limit.booking_url, "\n".join(text for _, text in self.line.pushes))
+        self.assertEqual(self.store.lowest_notified_price(offer_identity(near_limit)), 6000)
+        self.assertEqual(self.store.lowest_notified_price(offer_identity(additional)), 7000)
+
+    async def test_failed_scheduled_push_batch_stops_and_retries_unsent_offers(self) -> None:
+        offers = tuple(
+            make_offer(
+                total_price=Decimal(str(6000 + index * 1000)),
+                flight_numbers=(f"EA{index:03d}", f"EA{index + 100:03d}"),
+            )
+            for index in range(7)
+        )
+        provider = FakeFlightProvider(offers)
+        self.line.fail_push_request_at = 2
+        service = TravelBotService(
+            self.settings,
+            provider,
+            self.line,
+            self.store,
+            clock=lambda: self.now,
+        )
+
+        first = await service.run_daily_search(self.now)
+        self.assertEqual(first.status, "delivery_error")
+        self.assertEqual([len(messages) for _, messages in self.line.push_requests], [5, 2])
+        self.assertEqual(len(self.line.pushes), 5)
+        self.assertTrue(
+            all(
+                self.store.lowest_notified_price(offer_identity(offer)) is not None
+                for offer in offers[:5]
+            )
+        )
+        self.assertTrue(
+            all(
+                self.store.lowest_notified_price(offer_identity(offer)) is None
+                for offer in offers[5:]
+            )
+        )
+
+        self.line.fail_push_request_at = None
+        retry = await service.run_daily_search(self.now.replace(day=10))
+        self.assertEqual(retry.status, "notified")
+        self.assertEqual(retry.matches, 2)
+        self.assertEqual(len(self.line.pushes), 7)
+        self.assertEqual(len(self.line.push_requests[-1][1]), 2)
+
+    async def test_manual_query_batches_and_records_each_successful_result(self) -> None:
+        offers = tuple(
+            make_offer(
+                total_price=Decimal(str(6000 + index * 1000)),
+                flight_numbers=(f"EA{index:03d}", f"EA{index + 100:03d}"),
+            )
+            for index in range(7)
+        )
+        provider = FakeFlightProvider(offers)
+        service = TravelBotService(
+            self.settings,
+            provider,
+            self.line,
+            self.store,
+            clock=lambda: self.now,
+        )
+
+        await service.handle_immediate_query("reply-token", "U-requester", 5)
+
+        self.assertEqual([len(messages) for _, messages in self.line.reply_requests], [5])
+        self.assertEqual([len(messages) for _, messages in self.line.push_requests], [2])
+        self.assertTrue(
+            all(
+                self.store.lowest_notified_price(offer_identity(offer)) is not None
+                for offer in offers
+            )
+        )
+        scheduled = await service.run_daily_search(self.now)
+        self.assertEqual(scheduled.status, "no_new_offers")
+        self.assertEqual(len(self.line.pushes), 2)
+
+    async def test_manual_query_warns_about_oversized_offer_without_recording_it(self) -> None:
+        oversized = make_offer(
+            flight_numbers=("EA600", "EA601"),
+            total_price=Decimal("6000"),
+            booking_url="https://booking.example/" + ("x" * 6000),
+            link_provider="aggregator",
+        )
+        deliverable = make_offer(
+            flight_numbers=("EA700", "EA701"),
+            total_price=Decimal("7000"),
+        )
+        provider = FakeFlightProvider((oversized, deliverable))
+        service = TravelBotService(
+            self.settings,
+            provider,
+            self.line,
+            self.store,
+            clock=lambda: self.now,
+        )
+
+        await service.handle_immediate_query("reply-token", "U-requester", 5)
+
+        self.assertEqual(len(self.line.reply_requests), 1)
+        texts = self.line.reply_requests[0][1]
+        self.assertEqual(len(texts), 2)
+        self.assertTrue(any("1 筆航班" in text and "已略過" in text for text in texts))
+        self.assertTrue(any("EA700" in text for text in texts))
+        self.assertIsNone(self.store.lowest_notified_price(offer_identity(oversized)))
+        self.assertEqual(self.store.lowest_notified_price(offer_identity(deliverable)), 7000)
+
+    async def test_fast_query_reply_failure_stops_all_batches_without_dedup(self) -> None:
+        offers = tuple(
+            make_offer(
+                flight_numbers=(f"EA{index:03d}", f"EA{index + 100:03d}"),
+                total_price=Decimal(str(1000 + index * 1000)),
+            )
+            for index in range(7)
+        )
+        provider = FakeFlightProvider(offers)
+        self.line.fail_reply_request_at = 1
+        service = TravelBotService(
+            self.settings,
+            provider,
+            self.line,
+            self.store,
+            clock=lambda: self.now,
+        )
+
+        await service.handle_immediate_query("reply-token", "U-requester", 5)
+
+        self.assertEqual(len(self.line.reply_requests), 1)
+        self.assertEqual(self.line.push_requests, [])
+        self.assertTrue(
+            all(
+                self.store.lowest_notified_price(offer_identity(offer)) is None
+                for offer in offers
+            )
+        )
+
+    async def test_slow_query_ack_failure_stops_without_result_push(self) -> None:
+        provider = FakeFlightProvider((make_offer(),))
+        self.line.fail_reply_request_at = 1
+        service = TravelBotService(
+            self.settings,
+            provider,
+            self.line,
+            self.store,
+            clock=lambda: self.now,
+        )
+        with patch("travelbot.service.REPLY_TIMEOUT_SECONDS", 0):
+            await service.handle_immediate_query("reply-token", "U-requester", 5)
+        self.assertEqual(self.line.reply_requests, [("reply-token", ("查詢中，完成後會再傳送結果。",))])
+        self.assertEqual(self.line.push_requests, [])
+        self.assertIsNone(self.store.lowest_notified_price(offer_identity(provider.offers[0])))
+
+    async def test_slow_query_pushes_all_results_in_batches_after_one_ack(self) -> None:
+        offers = tuple(
+            make_offer(
+                flight_numbers=(f"EA{index:03d}", f"EA{index + 100:03d}"),
+                total_price=Decimal(str(1000 + index * 1000)),
+            )
+            for index in range(7)
+        )
+        provider = FakeFlightProvider(offers)
+        service = TravelBotService(
+            self.settings,
+            provider,
+            self.line,
+            self.store,
+            clock=lambda: self.now,
+        )
+
+        with patch("travelbot.service.REPLY_TIMEOUT_SECONDS", 0):
+            await service.handle_immediate_query("reply-token", "U-requester", 5)
+
+        self.assertEqual(
+            self.line.reply_requests,
+            [("reply-token", ("查詢中，完成後會再傳送結果。",))],
+        )
+        self.assertEqual([len(messages) for _, messages in self.line.push_requests], [5, 2])
+        self.assertTrue(
+            all(
+                self.store.lowest_notified_price(offer_identity(offer)) is not None
+                for offer in offers
+            )
+        )
+
+    async def test_failed_immediate_push_batch_stops_and_keeps_unsent_results(self) -> None:
+        offers = tuple(
+            make_offer(
+                flight_numbers=(f"EA{index:03d}", f"EA{index + 100:03d}"),
+                total_price=Decimal(str(1000 + index * 1000)),
+            )
+            for index in range(11)
+        )
+        provider = FakeFlightProvider(offers)
+        self.line.fail_push_request_at = 2
+        service = TravelBotService(
+            self.settings,
+            provider,
+            self.line,
+            self.store,
+            clock=lambda: self.now,
+        )
+
+        await service.handle_immediate_query("reply-token", "U-requester", 5)
+
+        self.assertEqual([len(messages) for _, messages in self.line.reply_requests], [5])
+        self.assertEqual([len(messages) for _, messages in self.line.push_requests], [5, 1])
+        self.assertEqual(len(self.line.pushes), 5)
+        self.assertTrue(
+            all(
+                self.store.lowest_notified_price(offer_identity(offer)) is not None
+                for offer in offers[:10]
+            )
+        )
+        self.assertIsNone(self.store.lowest_notified_price(offer_identity(offers[10])))
 
     async def test_slow_query_acks_then_pushes_using_mock_line_transport(self) -> None:
         class GatedProvider(FakeFlightProvider):

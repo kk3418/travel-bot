@@ -7,6 +7,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from travelbot.config import Destination, ExchangeRate, Monitor, Settings
+from travelbot.line import LineApiError
 from travelbot.models import FlightOffer
 
 
@@ -104,13 +105,31 @@ class FakeLineClient:
         self.configured = configured
         self.replies: list[tuple[str, str]] = []
         self.pushes: list[tuple[str, str]] = []
+        self.reply_requests: list[tuple[str, tuple[str, ...]]] = []
+        self.push_requests: list[tuple[str, tuple[str, ...]]] = []
+        self.fail_reply_request_at: int | None = None
+        self.fail_push_request_at: int | None = None
         self.reply_event = asyncio.Event()
         self.push_event = asyncio.Event()
 
     async def reply(self, reply_token: str, text: str) -> None:
-        self.replies.append((reply_token, text))
+        await self.reply_messages(reply_token, (text,))
+
+    async def reply_messages(self, reply_token: str, texts: tuple[str, ...]) -> None:
+        self.reply_requests.append((reply_token, texts))
+        if self.fail_reply_request_at == len(self.reply_requests):
+            self.reply_event.set()
+            raise LineApiError("mock reply failure")
+        self.replies.extend((reply_token, text) for text in texts)
         self.reply_event.set()
 
     async def push(self, recipient_id: str, text: str) -> None:
-        self.pushes.append((recipient_id, text))
+        await self.push_messages(recipient_id, (text,))
+
+    async def push_messages(self, recipient_id: str, texts: tuple[str, ...]) -> None:
+        self.push_requests.append((recipient_id, texts))
+        if self.fail_push_request_at == len(self.push_requests):
+            self.push_event.set()
+            raise LineApiError("mock push failure")
+        self.pushes.extend((recipient_id, text) for text in texts)
         self.push_event.set()

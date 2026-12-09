@@ -1,2 +1,6 @@
-LINE_MAX_TEXT_CHARACTERS = 4900
-MAX_OFFERS_PER_MESSAGE = 5
+LINE_MAX_TEXT_UNITS = 5000
+LINE_MAX_MESSAGE_OBJECTS = 5
+
+
+def utf16_code_units(value: str) -> int:
+    return len(value.encode("utf-16-le")) // 2

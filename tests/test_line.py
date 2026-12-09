@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import unittest
 
 import httpx
@@ -44,6 +45,32 @@ class LineApiClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[0].read(), b'{"replyToken":"reply-token","messages":[{"type":"text","text":"\xe6\x9f\xa5\xe8\xa9\xa2\xe4\xb8\xad"}]}')
         self.assertEqual(requests[1].read(), b'{"to":"U-recipient","messages":[{"type":"text","text":"\xe7\xa5\xa8\xe5\x83\xb9\xe9\x80\x9a\xe7\x9f\xa5"}]}')
 
+    async def test_batch_request_accepts_five_message_objects(self) -> None:
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, json={})
+
+        client = HttpLineClient("test-token", transport=httpx.MockTransport(handler))
+        await client.push_messages("U-recipient", tuple(f"offer {n}" for n in range(5)))
+        await client.close()
+        self.assertEqual(requests[0].url.path, "/v2/bot/message/push")
+        self.assertEqual(len(json.loads(requests[0].read())["messages"]), 5)
+
+    async def test_batch_request_rejects_more_than_five_messages(self) -> None:
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, json={})
+
+        client = HttpLineClient("test-token", transport=httpx.MockTransport(handler))
+        with self.assertRaises(LineApiError):
+            await client.push_messages("U-recipient", tuple(f"offer {n}" for n in range(6)))
+        await client.close()
+        self.assertEqual(requests, [])
+
     async def test_line_api_error_is_reported(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(429, text="rate limited")
@@ -59,8 +86,21 @@ class LineApiClientTests(unittest.IsolatedAsyncioTestCase):
             transport=httpx.MockTransport(lambda request: httpx.Response(200)),
         )
         with self.assertRaises(LineApiError):
-            await client.reply("reply-token", "x" * 5000)
+            await client.reply("reply-token", "x" * 5001)
         await client.close()
+
+    async def test_line_text_limit_counts_utf16_code_units(self) -> None:
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, json={})
+
+        client = HttpLineClient("test-token", transport=httpx.MockTransport(handler))
+        with self.assertRaises(LineApiError):
+            await client.reply("reply-token", "🍎" * 2501)
+        await client.close()
+        self.assertEqual(requests, [])
 
 
 if __name__ == "__main__":

@@ -46,9 +46,15 @@ class PricedOffer:
 
 
 @dataclass(frozen=True)
-class FormattedOfferBatch:
+class OutboundMessage:
     text: str
-    delivered_offers: tuple[PricedOffer, ...]
+    offer: PricedOffer | None = None
+
+
+@dataclass(frozen=True)
+class FormattedOfferBatch:
+    messages: tuple[OutboundMessage, ...]
+    oversized_offers: tuple[PricedOffer, ...] = ()
 
 
 @dataclass(frozen=True)

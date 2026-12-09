@@ -7,13 +7,13 @@ from datetime import datetime
 from typing import Callable
 
 from .config import Monitor, Settings
-from .models import PricedOffer, SearchOutcome
+from .constants import LINE_MAX_MESSAGE_OBJECTS
+from .models import OutboundMessage, PricedOffer, SearchOutcome
 from .pricing import (
-    NOTIFICATION_TOO_LONG_MESSAGE,
-    build_offer_message,
+    OVERSIZED_OFFER_WARNING,
+    build_offer_batch,
     build_search_requests,
     filter_offers,
-    format_offers,
     offer_identity,
 )
 from .provider import FlightProvider, FlightProviderError, FlightSourceNotConfigured
@@ -93,15 +93,24 @@ class TravelBotService:
         )
 
     @staticmethod
-    def format_outcome(outcome: SearchOutcome) -> str:
+    def format_outcome_messages(outcome: SearchOutcome) -> tuple[OutboundMessage, ...]:
         if outcome.status == "unconfigured":
-            return SOURCE_UNCONFIGURED_MESSAGE
+            return (OutboundMessage(SOURCE_UNCONFIGURED_MESSAGE),)
         if outcome.status == "error":
-            return "查詢暫時無法完成，請稍後再試。"
+            return (OutboundMessage("查詢暫時無法完成，請稍後再試。"),)
         if outcome.status == "no_results":
-            return "查無符合條件的機票"
-        text = format_offers(outcome.offers)
-        return text or NOTIFICATION_TOO_LONG_MESSAGE
+            return (OutboundMessage("查無符合條件的機票"),)
+        batch = build_offer_batch(outcome.offers)
+        messages = list(batch.messages)
+        if batch.oversized_offers:
+            logger.warning(
+                "Skipped %s immediate-query offers whose complete LINE message exceeds the text limit.",
+                len(batch.oversized_offers),
+            )
+            messages.append(
+                OutboundMessage(OVERSIZED_OFFER_WARNING.format(count=len(batch.oversized_offers)))
+            )
+        return tuple(messages) or (OutboundMessage("無法完整顯示查詢結果，請稍後再試。"),)
 
     async def handle_immediate_query(
         self,
@@ -118,17 +127,32 @@ class TravelBotService:
             try:
                 await self.line.reply(reply_token, QUERY_IN_PROGRESS_MESSAGE)
             except LineApiError:
-                logger.exception("Could not send LINE query acknowledgement.")
-            try:
-                outcome = await search_task
-                await self.line.push(recipient_id, self.format_outcome(outcome))
-            except (LineApiError, FlightProviderError):
-                logger.exception("Could not deliver LINE query result.")
+                logger.exception("Immediate-query ACK reply failed; stopping delivery.")
+                search_task.cancel()
+                await asyncio.gather(search_task, return_exceptions=True)
+                return
+            outcome = await search_task
+            await self._push_message_batches(
+                recipient_id,
+                self.format_outcome_messages(outcome),
+                context="immediate query",
+            )
         else:
+            messages = self.format_outcome_messages(outcome)
+            first_batch = messages[:LINE_MAX_MESSAGE_OBJECTS]
             try:
-                await self.line.reply(reply_token, self.format_outcome(outcome))
+                await self.line.reply_messages(
+                    reply_token, tuple(message.text for message in first_batch)
+                )
             except LineApiError:
-                logger.exception("Could not reply to LINE query.")
+                logger.exception("Immediate-query first reply batch failed; stopping delivery.")
+                return
+            self._record_delivered_messages(first_batch, self.now())
+            await self._push_message_batches(
+                recipient_id,
+                messages[LINE_MAX_MESSAGE_OBJECTS:],
+                context="immediate query",
+            )
 
     async def run_daily_search(self, now: datetime | None = None) -> RunResult:
         current = (now or self.now()).astimezone(self.settings.timezone)
@@ -161,24 +185,28 @@ class TravelBotService:
             if not pending:
                 self.store.finish_schedule_run(local_date, "no_new_offers", self.now())
                 return RunResult(status="no_new_offers")
-            message = build_offer_message(pending)
-            if not message.delivered_offers:
-                logger.error("Matching fare notification exceeds LINE message limits.")
+            batch = build_offer_batch(pending)
+            if batch.oversized_offers:
+                logger.warning(
+                    "Skipped %s scheduled offers whose complete LINE message exceeds the text limit.",
+                    len(batch.oversized_offers),
+                )
+            if not batch.messages:
+                logger.error("No matching fare message fits the LINE text limit.")
                 self.store.finish_schedule_run(local_date, "message_too_long", self.now())
                 return RunResult(status="message_too_long")
-            await self.line.push(
+            pushed = await self._push_message_batches(
                 self.settings.line_user_id,
-                message.text,
+                batch.messages,
+                context="scheduled search",
             )
+            if not pushed:
+                self.store.finish_schedule_run(local_date, "delivery_error", self.now())
+                return RunResult(status="delivery_error")
             sent_at = self.now()
-            for priced in message.delivered_offers:
-                self.store.record_notified(
-                    offer_identity(priced.offer),
-                    priced.total_price_twd,
-                    sent_at,
-                )
             self.store.finish_schedule_run(local_date, "notified", sent_at)
-            return RunResult(status="notified", matches=len(message.delivered_offers))
+            delivered_count = sum(message.offer is not None for message in batch.messages)
+            return RunResult(status="notified", matches=delivered_count)
         except (LineApiError, FlightProviderError):
             logger.exception("Scheduled search could not complete.")
             self.store.finish_schedule_run(local_date, "delivery_error", self.now())
@@ -204,6 +232,45 @@ class TravelBotService:
             if previous is None or priced.total_price_twd < previous:
                 pending.append(priced)
         return tuple(sorted(pending, key=lambda item: item.total_price_twd))
+
+    async def _push_message_batches(
+        self,
+        recipient_id: str,
+        messages: tuple[OutboundMessage, ...],
+        context: str,
+    ) -> bool:
+        batch_count = (
+            len(messages) + LINE_MAX_MESSAGE_OBJECTS - 1
+        ) // LINE_MAX_MESSAGE_OBJECTS
+        for batch_index, start in enumerate(
+            range(0, len(messages), LINE_MAX_MESSAGE_OBJECTS), start=1
+        ):
+            batch = messages[start : start + LINE_MAX_MESSAGE_OBJECTS]
+            try:
+                await self.line.push_messages(
+                    recipient_id, tuple(message.text for message in batch)
+                )
+            except LineApiError:
+                logger.exception(
+                    "%s push batch %s/%s failed; stopping remaining batches.",
+                    context,
+                    batch_index,
+                    batch_count,
+                )
+                return False
+            self._record_delivered_messages(batch, self.now())
+        return True
+
+    def _record_delivered_messages(
+        self, messages: tuple[OutboundMessage, ...], sent_at: datetime
+    ) -> None:
+        for message in messages:
+            if message.offer is not None:
+                self.store.record_notified(
+                    offer_identity(message.offer.offer),
+                    message.offer.total_price_twd,
+                    sent_at,
+                )
 
     async def maybe_run_missed_schedule(self, now: datetime | None = None) -> RunResult:
         current = (now or self.now()).astimezone(self.settings.timezone)
