@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>低價機票提醒 LINE Bot — 需求文件</title>
+<style>
+  :root {
+    --ink: #1f2937;
+    --muted: #6b7280;
+    --accent: #06c755;      /* LINE green */
+    --accent-dark: #047d33;
+    --line: #e5e7eb;
+    --bg: #f9fafb;
+    --card: #ffffff;
+    --warn-bg: #fff7ed;
+    --warn-border: #fdba74;
+    --tag-bg: #ecfdf5;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif;
+    color: var(--ink);
+    background: var(--bg);
+    line-height: 1.75;
+  }
+  .page { max-width: 860px; margin: 0 auto; padding: 48px 24px 80px; }
+  header.doc-header { border-left: 6px solid var(--accent); padding-left: 20px; margin-bottom: 40px; }
+  header.doc-header h1 { font-size: 1.9rem; margin: 0 0 10px; }
+  header.doc-header .meta { color: var(--muted); font-size: 0.95rem; }
+  header.doc-header .meta strong { color: var(--ink); font-weight: 600; }
+  nav.toc {
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    padding: 18px 24px; margin-bottom: 40px; font-size: 0.95rem;
+  }
+  nav.toc ol { margin: 0; padding-left: 1.4em; columns: 2; }
+  nav.toc a { color: var(--accent-dark); text-decoration: none; }
+  nav.toc a:hover { text-decoration: underline; }
+  section.card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    padding: 26px 30px; margin-bottom: 24px;
+  }
+  h2 { font-size: 1.3rem; margin: 0 0 14px; padding-bottom: 8px; border-bottom: 2px solid var(--accent); display: flex; align-items: baseline; gap: 10px; }
+  h2 .num { color: var(--accent-dark); font-size: 0.95rem; font-weight: 700; }
+  h3 { font-size: 1.05rem; margin: 22px 0 8px; }
+  ul, ol { padding-left: 1.5em; }
+  li { margin: 4px 0; }
+  table { width: 100%; border-collapse: collapse; margin: 12px 0 6px; font-size: 0.95rem; }
+  th, td { border: 1px solid var(--line); padding: 9px 12px; text-align: left; vertical-align: top; }
+  th { background: var(--tag-bg); font-weight: 600; white-space: nowrap; }
+  code { background: #f3f4f6; border-radius: 4px; padding: 1px 6px; font-size: 0.9em; }
+  .badge {
+    display: inline-block; background: var(--tag-bg); color: var(--accent-dark);
+    border-radius: 999px; padding: 2px 12px; font-size: 0.8rem; font-weight: 600; margin-left: 6px;
+  }
+  .note {
+    background: var(--warn-bg); border-left: 4px solid var(--warn-border);
+    padding: 12px 16px; border-radius: 0 8px 8px 0; margin: 12px 0; font-size: 0.95rem;
+  }
+  .tag { display: inline-block; background: #eef2ff; color: #3730a3; border-radius: 6px; padding: 1px 8px; font-size: 0.82rem; margin: 2px 4px 2px 0; }
+  footer { text-align: center; color: var(--muted); font-size: 0.85rem; margin-top: 36px; }
+  @media (max-width: 640px) { nav.toc ol { columns: 1; } section.card { padding: 20px; } }
+</style>
+</head>
+<body>
+<div class="page">
+
+<header class="doc-header">
+  <h1>✈️ 低價機票提醒 LINE Bot — 需求文件</h1>
+  <div class="meta">
+    文件版本 <strong>v0.1</strong>　·　日期 <strong>2026-12-09</strong>　·
+    性質 <strong>需求紀錄（非開發規劃）</strong>　·　專案代稱 <strong>travel-bot</strong>
+  </div>
+</header>
+
+<nav class="toc">
+  <b>目錄</b>
+  <ol>
+    <li><a href="#s1">背景與目標</a></li>
+    <li><a href="#s2">範圍（Scope）</a></li>
+    <li><a href="#s3">使用者與使用情境</a></li>
+    <li><a href="#s4">功能需求</a></li>
+    <li><a href="#s5">資料來源策略</a></li>
+  </ol>
+</nav>
+
+<section class="card" id="s1">
+  <h2><span class="num">1</span>背景與目標</h2>
+  <p>使用者希望能「被動地」掌握便宜的機票：不需要每天自己上網查價，而是由系統持續監控，
+  一旦出現<strong>低於設定金額</strong>、且<strong>符合目標條件</strong>的機票，就透過 LINE 主動發出提醒。</p>
+  <p>核心價值：</p>
+  <ol>
+    <li>省下每天手動查價的時間。</li>
+    <li>在低價票（尤其是廉航促銷）出現的第一時間收到通知，避免錯過。</li>
+    <li>只看自己真正會去的目的地與行程條件，減少噪音。</li>
+  </ol>
+</section>
+
+<section class="card" id="s2">
+  <h2><span class="num">2</span>範圍（Scope）</h2>
+  <h3>包含</h3>
+  <ul>
+    <li>串接 LINE Messaging API，提供對話式設定與主動推播。</li>
+    <li>機票價格查詢／監控（資料來源策略見第 5 節）。</li>
+    <li>每日自動定時搜尋低價機票。</li>
+    <li>依使用者設定的「金額上限」「旅遊天數」過濾並通知。</li>
+    <li>系統可直接 host 在<strong>本機（本地電腦）</strong>上跑起來，供個人使用。</li>
+  </ul>
+  <h3>暫不包含（非目標）</h3>
+  <ul>
+    <li>不提供訂票、開票功能（只提醒，不含交易）。</li>
+    <li>不做多使用者帳號系統（初期以個人／少數使用者為主）。</li>
+    <li>不做機票比價網站等級的完整搜尋引擎。</li>
+    <li>本文件<strong>不涉及</strong>實際技術選型、程式架構與開發時程。</li>
+  </ul>
+</section>
+
+<section class="card" id="s3">
+  <h2><span class="num">3</span>使用者與使用情境</h2>
+  <ul>
+    <li><strong>主要使用者</strong>：本人（台灣出發、以自助旅遊為主）。</li>
+    <li><strong>典型情境</strong>：設定「台北 → 東京，來回，5 天，預算 NT$12,000」後，每天自動檢查，一旦低於預算就收到 LINE 通知；看到通知後自行前往航空公司官網／App 完成訂票。</li>
+  </ul>
+</section>
+
+<section class="card" id="s4">
+  <h2><span class="num">4</span>功能需求</h2>
+
+  <h3>4.1 航班條件（預設值與規則）</h3>
+  <table>
+    <tr><th>項目</th><th>預設</th><th>說明</th></tr>
+    <tr><td>出發地</td><td>台北（TPE，含桃園／松山）</td><td>預設固定，暫不開放修改</td></tr>
+    <tr><td>行程類型</td><td>來回（Round Trip）</td><td>不含單程（可列為未來擴充）</td></tr>
+    <tr><td>轉機</td><td>直飛（不轉機）</td><td>只回傳直飛航班</td></tr>
+    <tr><td>出發日期</td><td>由使用者指定或以「旅遊天數」推算區間</td><td>見 4.3</td></tr>
+    <tr><td>回程日期</td><td>依旅遊天數推算</td><td>見 4.3</td></tr>
+    <tr><td>人數</td><td>1 人</td><td>初期固定</td></tr>
+  </table>
+
+  <h3>4.2 監控目的地</h3>
+  <p>初期目標（包含但不限於，可隨時擴充）：</p>
+  <table>
+    <tr><th>地區</th><th>目的地</th></tr>
+    <tr><td>日本</td><td>東京、大阪、福岡、沖繩</td></tr>
+    <tr><td>韓國</td><td>釜山</td></tr>
+    <tr><td>泰國</td><td>曼谷、清邁</td></tr>
+    <tr><td>中國大陸</td><td>上海、深圳、重慶</td></tr>
+    <tr><td>香港</td><td>香港</td></tr>
+  </table>
+  <ul>
+    <li>目的地清單應以「可維護的清單」方式管理，之後能增加城市（如名古屋、札幌、首爾、澳門等）。</li>
+    <li>每個目的地需對應機場代碼（例：東京 → <code>NRT/HND</code>、大阪 → <code>KIX</code>、沖繩 → <code>OKA</code>）。</li>
+  </ul>
+
+  <h3>4.3 使用者設定（系統端設定，不透過 LINE）</h3>
+  <p>目的地、金額、天數等設定以<strong>設定檔／系統端</strong>方式維護，不需透過 LINE 對話設定。使用者至少能設定：</p>
+  <ol>
+    <li><strong>目的地</strong>（單選或多選，來自 4.2 的清單）。</li>
+    <li><strong>金額上限</strong>：來回機票總價（含稅）不得高於此金額才通知。</li>
+    <li><strong>旅遊天數</strong>：出發日與回程日之間的天數（例如 4 天、5 天）。日期可為「具體日期」或「某段日期範圍」；若未指定具體日期，以旅遊天數在合理的未來區間內滑動搜尋（細節由後續設計決定）。</li>
+    <li><strong>訂閱狀態</strong>：可啟用／停用某個監控項目。</li>
+  </ol>
+
+  <h3>4.4 自動搜尋與通知</h3>
+  <ul>
+    <li>系統<strong>每天自動</strong>（每日至少一次，時間可設定）對所有已啟用的監控項目執行搜尋。</li>
+    <li>搜尋結果依以下條件過濾：
+      <ul>
+        <li>出發地＝台北、直飛、來回。</li>
+        <li>總價（含稅）≤ 使用者設定的金額上限。</li>
+        <li>行程天數符合使用者設定的旅遊天數。</li>
+        <li>目的地在使用者訂閱的清單內。</li>
+      </ul>
+    </li>
+    <li>符合條件即發送 LINE 推播，訊息內容至少包含：
+      <ul>
+        <li>航線（例：<code>TPE ⇄ NRT</code>）</li>
+        <li>出發／回程日期</li>
+        <li>總價（含稅）與幣別換算（如非 TWD 需換算）</li>
+        <li>航空公司</li>
+        <li>資料來源與「查詢當下」的時間戳</li>
+        <li><strong>可直接訂購該日期機票的連結</strong>：連結需已帶入出發／回程日期與人數，點開後即可在航空公司官網直接訂該組日期的機票</li>
+      </ul>
+    </li>
+    <li><strong>重複通知抑制</strong>：同一班次／同一組日期與價格已通知過者，不重複轟炸；價格更低或航司不同時可再次通知（規則細節留待設計階段）。</li>
+  </ul>
+
+  <h3>4.5 LINE 互動（極簡，僅「立即查詢」）</h3>
+  <ul>
+    <li>LINE 不做複雜的對話選單，<strong>只提供一個功能：「立即查詢」</strong>。</li>
+    <li>使用者傳送「立即查詢＋旅遊天數」（例：<code>立即查詢 5</code>），系統立刻依目前設定（目的地、金額上限）搜尋一次並回報結果。</li>
+    <li>查無符合條件的機票時，回覆「查無符合條件的機票」。</li>
+    <li>其餘設定（目的地、金額、預設天數等）皆在設定檔維護（見 4.3）。</li>
+  </ul>
+</section>
+
+<section class="card" id="s5">
+  <h2><span class="num">5</span>資料來源策略（需求層級）</h2>
+  <ol>
+    <li><strong>第一優先：航空公司官方 API／官網查價介面。</strong>以台灣航空公司為主，包含但不限於：
+      <div style="margin-top:6px;">
+        <span class="tag">中華航空（CI）</span><span class="tag">長榮航空（BR）</span><span class="tag">台灣虎航（IT）</span><span class="tag">星宇航空（JX）</span>
+      </div>
+    </li>
+    <li>當上述來源遭遇<strong>反制或阻擋</strong>（封鎖、需登入、無對外 API、驗證機制等）時，才<strong>改採／併用爬蟲架構</strong>取得價格資訊。</li>
+    <li>不論來源為何，通知內容都需標示資料來源與查得時間，並附上<strong>已帶入該組日期、可直接訂票</strong>的官網連結。</li>
+    <li>各航司／航線「實際可用來源」允許不同（有的走 API、有的走爬蟲），以<strong>穩定拿到價格</strong>為最高原則。</li>
+  </ol>
+  <div class="note">📌 備註：第三方彙整資料（如航班 API 服務）可作為備援選項，但以航司官方資料優先。</div>
+</section>
+
+<footer>travel-bot · require-1209 · v0.1 · 2026-12-09</footer>
+</div>
+</body>
+</html>
