@@ -1,18 +1,44 @@
 # 低價機票提醒 LINE Bot
 
-目前是**來源無關的首階段**：提供個人設定、目的地清單、LINE webhook／回覆與推播流程、每日排程控制、機票條件／匯率／去重邏輯，以及查價 provider 介面。
+提供個人設定、目的地清單、LINE webhook／回覆與推播、每日排程、價格指標／匯率／去重邏輯，以及台灣虎航日本航線的每日價格來源。
 
-> **目前尚未接上任何即時機票來源。** 服務不會產生、模擬或推播假票價。LINE「立即查詢」會回覆「目前尚未設定可用查價來源，無法查詢機票」；每日排程只記錄來源未設定，不發送票價通知。即時查價與真實票價提醒需等取得符合需求的授權來源及憑證後再接通。
+> **目前顯示的是「每日價格指標」，不是完整航班報價。** 來源只提供單方向、單日金額；系統不把金額描述為含稅、可售或保留機位的來回總價，也不捏造航班號、起降時間、稅費或庫存。第一版只使用已驗證的 `daily-prices` API，未實作公開頁爬蟲備援。
 
 ## 需求與來源限制
 
 - 設定檔位於 `config.json`；目的地與機場代碼位於 `data/destinations.json`。
 - 初始目的地：東京 NRT/HND、大阪 KIX、福岡 FUK、沖繩 OKA、釜山 PUS、曼谷 BKK/DMK、清邁 CNX、上海 PVG/SHA、深圳 SZX、重慶 CKG、香港 HKG。
+- 虎航來源只查已查證的直飛航線：TPE-NRT、TPE-HND、TPE-KIX、TPE-FUK、TPE-OKA。TSA 與非日本目的地不呼叫虎航，個別回報「尚無可用查價來源」，不當成查無機票。
+- 來源為官網前端公開使用的 `https://api-cms.tigerairtw.com/api/app/book/daily-prices`。只在低頻、固定額度、不繞過登入、驗證碼、反爬或速率限制時呼叫；官方明確禁止或阻擋時停止，不採取對抗手段。
 - 排程預設為台北時間每日 09:00；未指定日期搜尋明日起 90 天（含起訖日），回程為出發日加旅遊天數。服務須保持執行且主機醒著／連網；若當天錯過排程，啟動／喚醒後補跑一次，不逐日回補。
 - 外幣匯率由設定檔維護，需有 `as_of` 日期；超過 30 天視為過期，換算至 TWD 元採四捨五入。
-- 首階段測試可使用 fixture，但只限 isolated test harness；測試一律使用 mock LINE transport，不會把測試票價送到真實 LINE。
-- 後續查價來源優先採航空公司官方 API／核准合作介面；也允許獲授權彙整商的訂票連結，但需帶入相同行程、日期及一位成人並清楚標示提供者。未確認條款前不會呼叫來源。
-- 不會探測未公開／內部 API、繞過登入、驗證碼、反爬機制或速率限制。robots.txt 不是抓取授權；只有網站條款明確允許的公開資料才考慮低頻抓取。
+- 測試可使用 fixture，但只限 isolated test harness；測試一律使用 mock LINE transport，不會把測試價格送到真實 LINE。真實 TPE 去回資料仍需以實際查詢驗證。
+- 不探測未公開／內部 API，不繞過登入、驗證碼、反爬機制或速率限制。robots.txt 不是抓取授權。
+
+## 每日價格與預算語義
+
+- 每條 TPE 日本航線各查一次去程與一次回程，五條航線共 10 個 API requests。多個 monitors 會先合併日期範圍，再依各自的旅遊天數配對，避免重複呼叫。
+- 只將 `return_date = departure_date + trip_days` 的去回日價配成一組；不會把不同日期的最低去程與回程任意相加。
+- 去程與回程金額各自換算、四捨五入至 TWD，再相加為「每日價格參考合計」。參考合計小於或等於 `max_price_twd` 才符合預算。
+- 日價為 0、缺值、無效，或任一方向缺少／過期匯率時，該日期組合不成立；不會視為免費或猜測匯率。
+- 通知分別列出去程、回程金額與參考合計，並明示「每日價格指標，未確認含稅與可售總價」。訂票連結帶入相同航線、去回日期、1 位成人、`roundTrip` 與 TWD。
+- 排程只通知新航線日期組合或更低的 TWD 參考合計。立即查詢仍回報本次結果，成功送達後更新歷史，供後續排程去重。
+- 某航線失敗、未涵蓋或額度用盡時，不會抹掉其他成功航線；只有全部適用航線都成功且篩選後皆空，才回覆「查無符合條件的機票」。
+
+## 上游額度
+
+所有虎航 API requests 串行、並發 1，且不做自動 retry：
+
+| 限制 | 上限 |
+| --- | --- |
+| 每次立即查詢 | 10 requests |
+| 手動立即查詢 | 每個 Asia/Taipei 本地日 3 次 |
+| 每日排程 | 10 requests |
+| 每日上游總量 | 40 requests |
+
+- 失敗、timeout 或 HTTP 錯誤的已發出請求也計數；單次搜尋內的 cache hit 不計數。
+- 第 4 次手動查詢會在任何上游呼叫前停止。額度不足的航線回報額度狀態，不會產生半組去回結果或誤報查無機票。
+- 額度與手動次數存於 SQLite，重啟不歸零；atomic reservation 與共享 async lock 避免排程／webhook 競態超額。
 
 ## 本機啟動
 
@@ -36,13 +62,13 @@ cp .env.example .env
 3. webhook URL 使用 `https://<你的網域>/webhook`。LINE 要求公開 HTTPS 入口；本機服務需搭配安全的 HTTPS tunnel／reverse proxy，單靠 localhost 無法接收 webhook。
 4. 簽章會以原始 request body bytes 做 HMAC-SHA256 驗證；無 channel secret 或簽章不符時不處理 webhook。
 
-傳送 `立即查詢 5` 可指定旅遊天數；不帶天數時使用 `default_trip_days`。每筆航班各以一則訊息呈現，LINE 每個 API request 最多 5 則：查詢若 40 秒內完成，先用 reply 傳第一批、其餘用 push；逾時則先 reply「查詢中」，完成後以 push 分批送出。reply token 每次只用一次。失敗批次停止後續傳送，不立即重試；已成功送達的批次才更新去重，未送結果留待之後的排程重試。
+傳送 `立即查詢 5` 可指定旅遊天數；不帶天數時使用 `default_trip_days`。每組每日價格各以一則訊息呈現，LINE 每個 API request 最多 5 則：查詢若 40 秒內完成，先用 reply 傳第一批、其餘用 push；逾時則先 reply「查詢中」，完成後以 push 分批送出。reply token 每次只用一次。失敗批次停止後續傳送，不立即重試；已成功送達的批次才更新去重，未送結果留待之後的排程重試。
 
-若單筆完整航班訊息（含訂票連結）超過 LINE 的 UTF-16 訊息長度上限，系統不會截斷或標記已通知；立即查詢會提示略過，排程只記錄略過原因，其餘可送結果仍會傳送。
+若單筆完整訊息（含訂票連結）超過 LINE 的 UTF-16 訊息長度上限，系統不會截斷或標記已通知；立即查詢會提示略過，排程只記錄略過原因，其餘可送結果仍會傳送。
 
 ## 設定
 
-每個 `monitors` 項目包含目的地、含稅總價上限、旅遊天數、日期範圍與啟用狀態。複製 `config.example.json` 的 monitor 範例即可新增項目；`date_range` 可設為 `null`，或設為：
+每個 `monitors` 項目包含目的地、每日價格參考合計上限、旅遊天數、日期範圍與啟用狀態。複製 `config.example.json` 的 monitor 範例即可新增項目；`date_range` 可設為 `null`，或設為：
 
 ```json
 "date_range": { "start": "2027-03-01", "end": "2027-03-31" }
@@ -58,12 +84,18 @@ cp .env.example .env
 
 ## 查價來源介面
 
-首階段只定義 provider interface，未實作來源 connector。之後新增的 provider 必須明確獲授權每日自動查詢，並回傳可驗證的直飛來回票價、含稅總價／幣別、查詢時間與帶入同一組行程日期及一位成人的航空公司或授權彙整商訂票連結。來源不可用時要回報來源錯誤，不能當成「查無符合條件的機票」。
+Provider 以整批 `SearchRequest` 搜尋，並對每個 `monitor_id＋origin＋destination` 回報 `ok`、`error`、`unsupported` 或 `quota_exhausted`。成功結果使用獨立的每日價格模型，不沿用需要含稅總價或航班欄位的 `FlightOffer` 語義。
+
+`daily-prices` parser 只讀取 `data[]` 的 `origin`、`destination`、`date`、`currency`、`amount`；`amountDiff` 與 `fareLabels` 不用來推論可售性。回應航線不符、矛盾重複資料或 envelope 異常會 fail closed。
+
+排程保留全域每日 idempotency，並在 SQLite 記錄每條航線明細。正式 app 預設組裝虎航 provider，測試仍可注入 fake provider；HTTP client 在 app lifespan 結束時關閉。
 
 ## 測試
 
 ```sh
 .venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python -m compileall -q travelbot tests
+.venv/bin/python -m pip check
 ```
 
-測試 fixture 與 mock LINE transport 不會被正式服務載入。測試通過不代表已連接真實機票來源或已驗證真實 LINE channel。
+測試 fixture 與 mock LINE transport 不會被正式服務載入。單元測試通過不代表已完成真實 TPE-KIX 去回查詢或真實 LINE channel 驗證。
