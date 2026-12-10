@@ -1,0 +1,192 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import tempfile
+import unittest
+import asyncio
+from pathlib import Path
+
+import httpx
+
+from tests.helpers import FakeFlightProvider, FakeLineClient, make_settings
+from travelbot.api import create_app
+from travelbot.provider import UnconfiguredFlightProvider
+from travelbot.service import SOURCE_UNCONFIGURED_MESSAGE
+from travelbot.store import NotificationStore
+
+
+class TrackingStore(NotificationStore):
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        self.event_processed = asyncio.Event()
+
+    def claim_webhook_event(self, event_id, now):
+        claimed = super().claim_webhook_event(event_id, now)
+        self.event_processed.set()
+        return claimed
+
+
+class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.settings = make_settings(Path(self.temp_dir.name))
+        self.store = TrackingStore(Path(self.temp_dir.name) / "state.sqlite3")
+        self.line = FakeLineClient()
+        self.app = create_app(
+            self.settings,
+            provider=UnconfiguredFlightProvider(),
+            line_client=self.line,
+            store=self.store,
+            start_scheduler=False,
+        )
+        self.client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.app),
+            base_url="http://test",
+        )
+
+    async def asyncTearDown(self) -> None:
+        await self.client.aclose()
+        self.store.close()
+        self.temp_dir.cleanup()
+
+    async def test_health_reports_unconfigured_source(self) -> None:
+        response = await self.client.get("/health")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["flight_source"], "unconfigured")
+
+    async def test_rejects_bad_line_signature_before_processing(self) -> None:
+        response = await self.client.post(
+            "/webhook",
+            content=b'{"events":[]}',
+            headers={"x-line-signature": "invalid"},
+        )
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(self.line.replies, [])
+
+    async def test_valid_immediate_query_reports_source_unconfigured(self) -> None:
+        secret = self.settings.line_channel_secret
+        body = json.dumps(
+            {
+                "events": [
+                    {
+                        "type": "message",
+                        "webhookEventId": "event-1",
+                        "replyToken": "reply-1",
+                        "source": {"type": "user", "userId": "U-allowed"},
+                        "message": {
+                            "id": "message-1",
+                            "type": "text",
+                            "text": "立即查詢 5",
+                        },
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        signature = base64.b64encode(
+            hmac.new(secret.encode(), body, hashlib.sha256).digest()
+        ).decode()
+        response = await self.client.post(
+            "/webhook",
+            content=body,
+            headers={"x-line-signature": signature, "content-type": "application/json"},
+        )
+        self.assertEqual(response.status_code, 200)
+        await self.line.reply_event.wait()
+        self.assertEqual(self.line.replies, [("reply-1", SOURCE_UNCONFIGURED_MESSAGE)])
+        self.assertEqual(self.line.pushes, [])
+
+    async def test_ignores_non_allowlisted_user(self) -> None:
+        secret = self.settings.line_channel_secret
+        body = json.dumps(
+            {
+                "events": [
+                    {
+                        "type": "message",
+                        "replyToken": "reply-1",
+                        "source": {"type": "user", "userId": "U-other"},
+                        "message": {"type": "text", "text": "立即查詢 5"},
+                    }
+                ]
+            }
+        ).encode()
+        signature = base64.b64encode(
+            hmac.new(secret.encode(), body, hashlib.sha256).digest()
+        ).decode()
+        response = await self.client.post(
+            "/webhook",
+            content=body,
+            headers={"x-line-signature": signature, "content-type": "application/json"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.line.replies, [])
+
+    async def test_ignores_unrelated_text_without_reply_or_search(self) -> None:
+        provider = FakeFlightProvider()
+        self.app.state.service.provider = provider
+        secret = self.settings.line_channel_secret
+        body = json.dumps(
+            {
+                "events": [
+                    {
+                        "type": "message",
+                        "webhookEventId": "event-unrelated",
+                        "replyToken": "reply-unrelated",
+                        "source": {"type": "user", "userId": "U-allowed"},
+                        "message": {"type": "text", "text": "你好"},
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ).encode()
+        signature = base64.b64encode(
+            hmac.new(secret.encode(), body, hashlib.sha256).digest()
+        ).decode()
+        response = await self.client.post(
+            "/webhook",
+            content=body,
+            headers={"x-line-signature": signature, "content-type": "application/json"},
+        )
+        self.assertEqual(response.status_code, 200)
+        await asyncio.wait_for(self.store.event_processed.wait(), timeout=1)
+        self.assertEqual(self.line.replies, [])
+        self.assertEqual(provider.requests, [])
+
+    async def test_malformed_immediate_command_gets_usage_without_search(self) -> None:
+        provider = FakeFlightProvider()
+        self.app.state.service.provider = provider
+        secret = self.settings.line_channel_secret
+        body = json.dumps(
+            {
+                "events": [
+                    {
+                        "type": "message",
+                        "webhookEventId": "event-malformed",
+                        "replyToken": "reply-malformed",
+                        "source": {"type": "user", "userId": "U-allowed"},
+                        "message": {"type": "text", "text": "立即查詢 abc"},
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ).encode()
+        signature = base64.b64encode(
+            hmac.new(secret.encode(), body, hashlib.sha256).digest()
+        ).decode()
+        response = await self.client.post(
+            "/webhook",
+            content=body,
+            headers={"x-line-signature": signature, "content-type": "application/json"},
+        )
+        self.assertEqual(response.status_code, 200)
+        await self.line.reply_event.wait()
+        self.assertEqual(self.line.replies[0][0], "reply-malformed")
+        self.assertIn("立即查詢", self.line.replies[0][1])
+        self.assertEqual(provider.requests, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
