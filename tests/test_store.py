@@ -37,6 +37,40 @@ class NotificationStoreTests(unittest.TestCase):
         self.assertTrue(self.store.claim_webhook_event("event-1", self.now))
         self.assertFalse(self.store.claim_webhook_event("event-1", self.now))
 
+    def test_budget_limits_and_usage_are_atomic_and_persistent(self) -> None:
+        local_date = self.now.date()
+        self.assertTrue(self.store.claim_manual_query(local_date, self.now))
+        self.assertTrue(self.store.claim_manual_query(local_date, self.now))
+        self.assertTrue(self.store.claim_manual_query(local_date, self.now))
+        self.assertFalse(self.store.claim_manual_query(local_date, self.now))
+        self.assertTrue(self.store.reserve_upstream_requests(local_date, 39, self.now))
+        self.assertFalse(self.store.reserve_upstream_requests(local_date, 2, self.now))
+        self.assertEqual(self.store.budget_usage(local_date), (39, 3))
+        self.store.close()
+        self.store = NotificationStore(Path(self.temp_dir.name) / "state.sqlite3")
+        self.assertEqual(self.store.budget_usage(local_date), (39, 3))
+        self.assertFalse(self.store.claim_manual_query(local_date, self.now))
+
+    def test_schedule_route_statuses_are_upserted(self) -> None:
+        from travelbot.models import RouteSearchResult
+
+        local_date = self.now.date()
+        result = RouteSearchResult("monitor", "TPE", "KIX", "error", error_message="boom")
+        self.store.record_schedule_route_statuses(local_date, (result,), self.now)
+        self.assertEqual(
+            self.store.schedule_route_statuses(local_date),
+            (("monitor", "TPE", "KIX", "error", "boom"),),
+        )
+        self.store.record_schedule_route_statuses(
+            local_date,
+            (RouteSearchResult("monitor", "TPE", "KIX", "ok"),),
+            self.now,
+        )
+        self.assertEqual(
+            self.store.schedule_route_statuses(local_date),
+            (("monitor", "TPE", "KIX", "ok", ""),),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

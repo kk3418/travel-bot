@@ -6,9 +6,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable
 
-from .config import Monitor, Settings
+from .config import Settings
 from .constants import LINE_MAX_MESSAGE_OBJECTS
-from .models import OutboundMessage, PricedOffer, SearchOutcome
+from .models import OutboundMessage, PricedOffer, RouteSearchResult, SearchOutcome
 from .pricing import (
     OVERSIZED_OFFER_WARNING,
     build_offer_batch,
@@ -54,7 +54,9 @@ class TravelBotService:
             return current.replace(tzinfo=self.settings.timezone)
         return current.astimezone(self.settings.timezone)
 
-    async def search(self, trip_days_override: int | None = None) -> SearchOutcome:
+    async def search(
+        self, trip_days_override: int | None = None, *, manual: bool = False
+    ) -> SearchOutcome:
         if not self.provider.configured:
             return SearchOutcome(status="unconfigured")
         requests = build_search_requests(
@@ -65,52 +67,118 @@ class TravelBotService:
         if not requests:
             return SearchOutcome(status="no_results")
 
-        matched: list[PricedOffer] = []
         try:
-            for request in requests:
-                monitor = self._monitors[request.monitor_id]
-                offers = await self.provider.search(request)
-                matched.extend(
-                    filter_offers(
-                        offers,
-                        request,
-                        monitor,
-                        self.settings,
-                        today=self.now().date(),
-                    )
-                )
+            provider_results = await self.provider.search(
+                requests, manual=manual, now=self.now()
+            )
         except FlightSourceNotConfigured:
             return SearchOutcome(status="unconfigured")
         except Exception as error:
             logger.exception("Flight provider search failed.")
             return SearchOutcome(status="error", error_message=str(error))
 
-        if not matched:
-            return SearchOutcome(status="no_results")
+        by_key = {
+            (result.monitor_id, result.origin, result.destination): result
+            for result in provider_results
+        }
+        matched: list[PricedOffer] = []
+        route_results: list[RouteSearchResult] = []
+        for request in requests:
+            monitor = self._monitors[request.monitor_id]
+            for origin in request.origins:
+                for destination in request.destinations:
+                    key = (request.monitor_id, origin, destination)
+                    result = by_key.get(key)
+                    if result is None:
+                        result = RouteSearchResult(
+                            monitor_id=request.monitor_id,
+                            origin=origin,
+                            destination=destination,
+                            status="error",
+                            error_message="Provider omitted a requested route.",
+                        )
+                    route_results.append(result)
+                    if result.status != "ok":
+                        continue
+                    try:
+                        matched.extend(
+                            filter_offers(
+                                result.offers,
+                                request,
+                                monitor,
+                                self.settings,
+                                today=self.now().date(),
+                            )
+                        )
+                    except Exception as error:
+                        logger.warning(
+                            "Offer filtering failed for %s-%s: %s",
+                            origin,
+                            destination,
+                            error,
+                        )
+                        route_results[-1] = RouteSearchResult(
+                            monitor_id=request.monitor_id,
+                            origin=origin,
+                            destination=destination,
+                            status="error",
+                            error_message=f"Offer filtering failed: {error}",
+                        )
+
+        status = "unconfigured"
+        if matched:
+            status = "results"
+        elif any(
+            result.status in {"error", "quota_exhausted"} for result in route_results
+        ):
+            status = "error"
+        elif any(result.status == "ok" for result in route_results):
+            status = "no_results"
         return SearchOutcome(
-            status="results",
-            offers=tuple(sorted(matched, key=lambda item: item.total_price_twd)),
+            status=status,  # type: ignore[arg-type]
+            offers=tuple(sorted(matched, key=lambda item: item.reference_total_twd)),
+            route_results=tuple(route_results),
         )
 
     @staticmethod
     def format_outcome_messages(outcome: SearchOutcome) -> tuple[OutboundMessage, ...]:
-        if outcome.status == "unconfigured":
-            return (OutboundMessage(SOURCE_UNCONFIGURED_MESSAGE),)
-        if outcome.status == "error":
-            return (OutboundMessage("查詢暫時無法完成，請稍後再試。"),)
-        if outcome.status == "no_results":
-            return (OutboundMessage("查無符合條件的機票"),)
-        batch = build_offer_batch(outcome.offers)
-        messages = list(batch.messages)
-        if batch.oversized_offers:
-            logger.warning(
-                "Skipped %s immediate-query offers whose complete LINE message exceeds the text limit.",
-                len(batch.oversized_offers),
-            )
-            messages.append(
-                OutboundMessage(OVERSIZED_OFFER_WARNING.format(count=len(batch.oversized_offers)))
-            )
-        return tuple(messages) or (OutboundMessage("無法完整顯示查詢結果，請稍後再試。"),)
+        messages: list[OutboundMessage] = []
+        if outcome.offers:
+            batch = build_offer_batch(outcome.offers)
+            messages.extend(batch.messages)
+            if batch.oversized_offers:
+                logger.warning(
+                    "Skipped %s immediate-query offers whose complete LINE message exceeds the text limit.",
+                    len(batch.oversized_offers),
+                )
+                messages.append(
+                    OutboundMessage(
+                        OVERSIZED_OFFER_WARNING.format(count=len(batch.oversized_offers))
+                    )
+                )
+        elif outcome.status == "no_results":
+            messages.append(OutboundMessage("查無符合條件的機票"))
+        elif not outcome.route_results:
+            if outcome.status == "unconfigured":
+                messages.append(OutboundMessage(SOURCE_UNCONFIGURED_MESSAGE))
+            elif outcome.status == "error":
+                messages.append(OutboundMessage("查詢暫時無法完成，請稍後再試。"))
+
+        for result in outcome.route_results:
+            if result.status == "ok":
+                continue
+            route = f"{result.origin.upper()} ⇄ {result.destination.upper()}"
+            if result.status == "unsupported":
+                text = f"{route}：尚無可用查價來源（航線未營運或未涵蓋）。"
+            elif result.status == "quota_exhausted":
+                text = f"{route}：查價額度已用盡，本次尚未完成查詢。"
+            else:
+                text = f"{route}：來源錯誤，暫時無法完成查價。"
+            messages.append(OutboundMessage(text))
+
+        if not messages:
+            return (OutboundMessage("無法完整顯示查詢結果，請稍後再試。"),)
+        return tuple(messages)
 
     async def handle_immediate_query(
         self,
@@ -118,7 +186,7 @@ class TravelBotService:
         recipient_id: str,
         trip_days: int,
     ) -> None:
-        search_task = asyncio.create_task(self.search(trip_days))
+        search_task = asyncio.create_task(self.search(trip_days, manual=True))
         try:
             outcome = await asyncio.wait_for(
                 asyncio.shield(search_task), timeout=REPLY_TIMEOUT_SECONDS
@@ -161,7 +229,7 @@ class TravelBotService:
             return RunResult(status="already_run")
 
         if not self.provider.configured:
-            logger.warning("Scheduled search skipped: no authorized flight source configured.")
+            logger.warning("Scheduled search skipped: no flight source is configured.")
             self.store.finish_schedule_run(local_date, "source_unconfigured", current)
             return RunResult(status="source_unconfigured")
         if not self.settings.line_user_id or not self.line.configured:
@@ -171,9 +239,27 @@ class TravelBotService:
 
         try:
             outcome = await self.search()
+            self.store.record_schedule_route_statuses(
+                local_date, outcome.route_results, self.now()
+            )
+            has_source_error = any(
+                result.status in {"error", "quota_exhausted"}
+                for result in outcome.route_results
+            )
             if outcome.status == "error":
-                self.store.finish_schedule_run(local_date, "provider_error", self.now())
-                return RunResult(status="provider_error")
+                status = (
+                    "quota_exhausted"
+                    if any(
+                        result.status == "quota_exhausted"
+                        for result in outcome.route_results
+                    )
+                    and not any(
+                        result.status == "error" for result in outcome.route_results
+                    )
+                    else "provider_error"
+                )
+                self.store.finish_schedule_run(local_date, status, self.now())
+                return RunResult(status=status)
             if outcome.status == "unconfigured":
                 self.store.finish_schedule_run(local_date, "source_unconfigured", self.now())
                 return RunResult(status="source_unconfigured")
@@ -204,9 +290,10 @@ class TravelBotService:
                 self.store.finish_schedule_run(local_date, "delivery_error", self.now())
                 return RunResult(status="delivery_error")
             sent_at = self.now()
-            self.store.finish_schedule_run(local_date, "notified", sent_at)
+            status = "notified_partial" if has_source_error else "notified"
+            self.store.finish_schedule_run(local_date, status, sent_at)
             delivered_count = sum(message.offer is not None for message in batch.messages)
-            return RunResult(status="notified", matches=delivered_count)
+            return RunResult(status=status, matches=delivered_count)
         except (LineApiError, FlightProviderError):
             logger.exception("Scheduled search could not complete.")
             self.store.finish_schedule_run(local_date, "delivery_error", self.now())
@@ -223,15 +310,15 @@ class TravelBotService:
         for priced in offers:
             identity = offer_identity(priced.offer)
             current = lowest_by_identity.get(identity)
-            if current is None or priced.total_price_twd < current.total_price_twd:
+            if current is None or priced.reference_total_twd < current.reference_total_twd:
                 lowest_by_identity[identity] = priced
 
         pending: list[PricedOffer] = []
         for identity, priced in lowest_by_identity.items():
             previous = self.store.lowest_notified_price(identity)
-            if previous is None or priced.total_price_twd < previous:
+            if previous is None or priced.reference_total_twd < previous:
                 pending.append(priced)
-        return tuple(sorted(pending, key=lambda item: item.total_price_twd))
+        return tuple(sorted(pending, key=lambda item: item.reference_total_twd))
 
     async def _push_message_batches(
         self,
@@ -240,8 +327,8 @@ class TravelBotService:
         context: str,
     ) -> bool:
         batch_count = (
-            len(messages) + LINE_MAX_MESSAGE_OBJECTS - 1
-        ) // LINE_MAX_MESSAGE_OBJECTS
+            (len(messages) + LINE_MAX_MESSAGE_OBJECTS - 1) // LINE_MAX_MESSAGE_OBJECTS
+        )
         for batch_index, start in enumerate(
             range(0, len(messages), LINE_MAX_MESSAGE_OBJECTS), start=1
         ):
@@ -268,7 +355,7 @@ class TravelBotService:
             if message.offer is not None:
                 self.store.record_notified(
                     offer_identity(message.offer.offer),
-                    message.offer.total_price_twd,
+                    message.offer.reference_total_twd,
                     sent_at,
                 )
 

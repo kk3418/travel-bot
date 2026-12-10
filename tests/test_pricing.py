@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 import unittest
-from datetime import date
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
-from tests.helpers import make_offer, make_settings
+from tests.helpers import make_offer, make_priced, make_settings
 from travelbot.config import ExchangeRate, Monitor
 from travelbot.constants import LINE_MAX_TEXT_UNITS, utf16_code_units
-from travelbot.models import PricedOffer, SearchRequest
+from travelbot.models import SearchRequest
 from travelbot.pricing import (
     build_offer_batch,
     build_search_requests,
@@ -32,61 +32,85 @@ class PricingTests(unittest.TestCase):
             trip_days=5,
         )
 
-    def test_accepts_price_equal_to_budget(self) -> None:
-        result = filter_offers(
-            [make_offer(total_price=Decimal("12000"))],
+    def filter(self, offers):
+        return filter_offers(
+            offers,
             self.request,
             self.monitor,
             self.settings,
             today=date(2026, 12, 9),
         )
-        self.assertEqual(len(result), 1)
-        self.assertEqual(result[0].total_price_twd, 12000)
 
-    def test_rejects_invalid_route_stops_duration_passengers_and_tax(self) -> None:
+    def test_reference_total_equal_to_budget_is_accepted(self) -> None:
+        result = self.filter([make_offer(total_price=Decimal("12000"))])
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].outbound_twd, 6000)
+        self.assertEqual(result[0].inbound_twd, 6000)
+        self.assertEqual(result[0].reference_total_twd, 12000)
+
+    def test_rejects_invalid_route_duration_amount_and_naive_timestamp(self) -> None:
         offers = [
             make_offer(origin="KHH"),
             make_offer(destination="KIX"),
-            make_offer(direct=False),
             make_offer(return_date=date(2027, 1, 16)),
-            make_offer(adults=2),
-            make_offer(taxes_included=False),
+            make_offer(outbound_amount=Decimal("0")),
+            make_offer(inbound_amount=Decimal("-1")),
+            make_offer(outbound_currency="TW"),
+            make_offer(queried_at=datetime(2026, 12, 9)),
         ]
-        result = filter_offers(
-            offers, self.request, self.monitor, self.settings, today=date(2026, 12, 9)
-        )
-        self.assertEqual(result, ())
+        self.assertEqual(self.filter(offers), ())
 
-    def test_rejects_over_budget_and_http_booking_link(self) -> None:
+    def test_rejects_over_budget_and_unofficial_booking_links(self) -> None:
         offers = [
             make_offer(total_price=Decimal("12001")),
-            make_offer(booking_url="http://airline.example/book"),
+            make_offer(booking_url="http://booking.tigerairtw.com/"),
+            make_offer(booking_url="https://example.com/book"),
+            make_offer(booking_url="https://booking.tigerairtw.com/?adult=2"),
         ]
-        result = filter_offers(
-            offers, self.request, self.monitor, self.settings, today=date(2026, 12, 9)
-        )
-        self.assertEqual(result, ())
+        self.assertEqual(self.filter(offers), ())
 
     def test_currency_conversion_rounds_half_up_and_rejects_stale_rate(self) -> None:
         rates = {
             "JPY": ExchangeRate(Decimal("0.225"), date(2026, 12, 9)),
             "KRW": ExchangeRate(Decimal("0.02"), date(2026, 10, 1)),
         }
-        self.assertEqual(convert_to_twd(Decimal("100"), "JPY", rates, date(2026, 12, 9)), 23)
-        self.assertIsNone(convert_to_twd(Decimal("1000"), "KRW", rates, date(2026, 12, 9)))
-        self.assertIsNone(convert_to_twd(Decimal("1000"), "USD", rates, date(2026, 12, 9)))
-
-    def test_converts_supported_foreign_offer_before_budget_check(self) -> None:
-        offer = make_offer(total_price=Decimal("50000"), currency="JPY")
-        result = filter_offers(
-            [offer], self.request, self.monitor, self.settings, today=date(2026, 12, 9)
+        self.assertEqual(
+            convert_to_twd(Decimal("100"), "JPY", rates, date(2026, 12, 9)), 23
         )
-        self.assertEqual(result[0].total_price_twd, 11000)
+        self.assertIsNone(
+            convert_to_twd(Decimal("1000"), "KRW", rates, date(2026, 12, 9))
+        )
+        self.assertIsNone(
+            convert_to_twd(Decimal("1000"), "USD", rates, date(2026, 12, 9))
+        )
+
+    def test_converts_each_direction_before_summing_reference_total(self) -> None:
+        offer = make_offer(
+            outbound_amount=Decimal("100"),
+            inbound_amount=Decimal("100"),
+            currency="JPY",
+        )
+        self.settings.exchange_rates_to_twd["JPY"] = ExchangeRate(
+            Decimal("0.225"), date(2026, 12, 9)
+        )
+        result = self.filter([offer])
+        self.assertEqual(result[0].outbound_twd, 23)
+        self.assertEqual(result[0].inbound_twd, 23)
+        self.assertEqual(result[0].reference_total_twd, 46)
+
+    def test_missing_or_stale_currency_rate_rejects_whole_pair(self) -> None:
+        offer = make_offer(
+            outbound_amount=Decimal("1000"),
+            inbound_amount=Decimal("1000"),
+            currency="JPY",
+        )
+        self.settings.exchange_rates_to_twd["JPY"] = ExchangeRate(
+            Decimal("0.22"), date(2026, 10, 1)
+        )
+        self.assertEqual(self.filter([offer]), ())
 
     def test_default_search_window_is_90_inclusive_days(self) -> None:
-        requests = build_search_requests(
-            self.settings, today=date(2026, 12, 9)
-        )
+        requests = build_search_requests(self.settings, today=date(2026, 12, 9))
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0].departure_start, date(2026, 12, 10))
         self.assertEqual(requests[0].departure_end, date(2027, 3, 9))
@@ -106,43 +130,54 @@ class PricingTests(unittest.TestCase):
             date_end=None,
         )
         settings = make_settings(Path("."), monitors=(self.monitor, disabled))
-        requests = build_search_requests(settings, trip_days_override=7, today=date(2026, 12, 9))
+        requests = build_search_requests(
+            settings, trip_days_override=7, today=date(2026, 12, 9)
+        )
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0].trip_days, 7)
 
-    def test_identity_includes_carrier_and_flight_numbers(self) -> None:
+    def test_identity_uses_route_dates_and_airline_not_price(self) -> None:
         offer = make_offer()
+        self.assertEqual(offer_identity(offer), offer_identity(make_offer(total_price=Decimal("1"))))
         self.assertNotEqual(
-            offer_identity(offer),
-            offer_identity(make_offer(airline="Other Air")),
+            offer_identity(offer), offer_identity(make_offer(airline="Other Air"))
         )
         self.assertNotEqual(
             offer_identity(offer),
-            offer_identity(make_offer(flight_numbers=("EA999", "EA998"))),
+            offer_identity(make_offer(departure_date=date(2027, 1, 11))),
         )
 
-    def test_notification_format_includes_source_time_and_aggregator_label(self) -> None:
+    def test_notification_has_directional_prices_disclaimer_source_and_link(self) -> None:
         offer = make_offer(
-            total_price=Decimal("50000"),
+            outbound_amount=Decimal("50000"),
+            inbound_amount=Decimal("10000"),
             currency="JPY",
-            link_provider="aggregator",
-            booking_url="https://booking.example/itinerary",
         )
-        batch = build_offer_batch((PricedOffer(offer, 11000),))
-        self.assertEqual(len(batch.messages), 1)
+        priced = make_priced(offer, outbound_twd=11000, inbound_twd=2200)
+        batch = build_offer_batch((priced,))
         text = batch.messages[0].text
         self.assertIn("TPE ⇄ NRT", text)
-        self.assertIn("含稅總價 NT$11,000", text)
-        self.assertIn("50,000.00 JPY", text)
-        self.assertIn("來源：Test provider", text)
+        self.assertIn("去程 2027-01-10｜50,000.00 JPY（約 NT$11,000）", text)
+        self.assertIn("回程 2027-01-15｜10,000.00 JPY（約 NT$2,200）", text)
+        self.assertIn("每日價格參考合計 NT$13,200", text)
+        self.assertIn("每日價格指標，未確認含稅與可售總價", text)
+        self.assertNotIn("含稅總價 NT$", text)
+        self.assertIn("來源：Test daily prices", text)
         self.assertIn("查詢：2026-12-09", text)
-        self.assertIn("訂票連結（彙整商）：https://booking.example/itinerary", text)
+        self.assertIn("outbound=TPE-NRT", text)
+        self.assertIn("inbound=NRT-TPE", text)
+        self.assertIn("adult=1", text)
+        self.assertIn("type=roundTrip", text)
 
     def test_batch_has_one_complete_message_per_offer(self) -> None:
+        start = date(2027, 1, 10)
         offers = tuple(
-            PricedOffer(
-                make_offer(flight_numbers=(f"EA{index}", f"EA{index + 10}")),
-                8000 + index,
+            make_priced(
+                make_offer(
+                    total_price=Decimal(str(8000 + index)),
+                    departure_date=start + timedelta(days=index),
+                    return_date=start + timedelta(days=index + 5),
+                )
             )
             for index in range(7)
         )
@@ -154,21 +189,12 @@ class PricingTests(unittest.TestCase):
             self.assertLessEqual(utf16_code_units(message.text), LINE_MAX_TEXT_UNITS)
 
     def test_batch_skips_only_an_individually_overlong_offer(self) -> None:
-        oversized = make_offer(
-            flight_numbers=("EA600", "EA601"),
-            booking_url="https://booking.example/" + ("x" * 6000),
-            link_provider="aggregator",
-        )
-        normal = make_offer(
-            flight_numbers=("EA700", "EA701"),
-            booking_url="https://booking.example/short",
-        )
-        batch = build_offer_batch(
-            (PricedOffer(oversized, 6000), PricedOffer(normal, 7000))
-        )
+        oversized = make_offer(booking_url="https://booking.tigerairtw.com/" + ("x" * 6000))
+        normal = make_offer()
+        batch = build_offer_batch((make_priced(oversized), make_priced(normal)))
         self.assertEqual(len(batch.messages), 1)
-        self.assertEqual(batch.messages[0].offer.offer.flight_numbers, ("EA700", "EA701"))
-        self.assertEqual(batch.oversized_offers, (PricedOffer(oversized, 6000),))
+        self.assertEqual(batch.messages[0].offer.offer, normal)
+        self.assertEqual(batch.oversized_offers[0].offer, oversized)
 
     def test_emoji_length_uses_utf16_code_units(self) -> None:
         self.assertEqual(utf16_code_units("🍎"), 2)

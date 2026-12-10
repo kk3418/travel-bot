@@ -2,12 +2,12 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .config import ExchangeRate, Monitor, Settings
 from .constants import LINE_MAX_TEXT_UNITS, utf16_code_units
 from .models import (
-    FlightOffer,
+    DailyPriceItinerary,
     FormattedOfferBatch,
     OutboundMessage,
     PricedOffer,
@@ -15,7 +15,7 @@ from .models import (
 )
 
 RATE_MAX_AGE_DAYS = 30
-OVERSIZED_OFFER_WARNING = "{count} 筆航班因完整訊息／訂票連結超過 LINE 長度限制，已略過並留待下次搜尋。"
+OVERSIZED_OFFER_WARNING = "{count} 筆每日價格因完整訊息／訂票連結超過 LINE 長度限制，已略過並留待下次搜尋。"
 
 
 def build_search_requests(
@@ -77,7 +77,7 @@ def convert_to_twd(
 
 
 def filter_offers(
-    offers: tuple[FlightOffer, ...] | list[FlightOffer],
+    offers: tuple[DailyPriceItinerary, ...] | list[DailyPriceItinerary],
     request: SearchRequest,
     monitor: Monitor,
     settings: Settings,
@@ -88,60 +88,78 @@ def filter_offers(
     for offer in offers:
         if not _is_valid_offer(offer, request):
             continue
-        price_twd = convert_to_twd(
-            offer.total_price,
-            offer.currency,
+        outbound_twd = convert_to_twd(
+            offer.outbound_amount,
+            offer.outbound_currency,
             settings.exchange_rates_to_twd,
             local_today,
         )
-        if price_twd is None or price_twd > monitor.max_price_twd:
+        inbound_twd = convert_to_twd(
+            offer.inbound_amount,
+            offer.inbound_currency,
+            settings.exchange_rates_to_twd,
+            local_today,
+        )
+        if outbound_twd is None or inbound_twd is None:
             continue
-        matched.append(PricedOffer(offer=offer, total_price_twd=price_twd))
-    return tuple(sorted(matched, key=lambda item: item.total_price_twd))
+        reference_total = outbound_twd + inbound_twd
+        if reference_total > monitor.max_price_twd:
+            continue
+        matched.append(
+            PricedOffer(
+                offer=offer,
+                outbound_twd=outbound_twd,
+                inbound_twd=inbound_twd,
+                reference_total_twd=reference_total,
+            )
+        )
+    return tuple(sorted(matched, key=lambda item: item.reference_total_twd))
 
 
-def _is_valid_offer(offer: FlightOffer, request: SearchRequest) -> bool:
+def _is_valid_offer(offer: DailyPriceItinerary, request: SearchRequest) -> bool:
     if offer.origin.upper() not in request.origins:
         return False
     if offer.destination.upper() not in request.destinations:
         return False
     if not request.departure_start <= offer.departure_date <= request.departure_end:
         return False
-    if offer.return_date <= offer.departure_date:
+    if offer.return_date != offer.departure_date + timedelta(days=request.trip_days):
         return False
-    if (offer.return_date - offer.departure_date).days != request.trip_days:
-        return False
-    if request.adults != 1 or offer.adults != 1:
-        return False
-    if request.round_trip is not True or offer.return_date is None:
-        return False
-    if request.nonstop is not True or offer.direct is not True:
-        return False
-    if offer.taxes_included is not True:
+    if request.adults != 1 or request.round_trip is not True or request.nonstop is not True:
         return False
     if not offer.airline.strip() or not offer.source.strip():
         return False
-    if offer.total_price <= 0 or not offer.total_price.is_finite():
-        return False
-    if not offer.currency or len(offer.currency) != 3:
-        return False
+    for amount in (offer.outbound_amount, offer.inbound_amount):
+        if not amount.is_finite() or amount <= 0:
+            return False
+    for currency in (offer.outbound_currency, offer.inbound_currency):
+        if not isinstance(currency, str) or len(currency) != 3 or not currency.isalpha():
+            return False
     if offer.queried_at.tzinfo is None or offer.queried_at.utcoffset() is None:
         return False
-    if not offer.booking_url or not _is_https_url(offer.booking_url):
+    return _is_valid_booking_url(offer)
+
+
+def _is_valid_booking_url(offer: DailyPriceItinerary) -> bool:
+    parsed = urlparse(offer.booking_url)
+    if parsed.scheme != "https" or parsed.hostname != "booking.tigerairtw.com":
         return False
-    if offer.link_provider not in {"airline", "aggregator"}:
-        return False
-    return True
+    query = parse_qs(parsed.query)
+    expected = {
+        "outbound": f"{offer.origin.upper()}-{offer.destination.upper()}",
+        "departureDate": offer.departure_date.isoformat(),
+        "inbound": f"{offer.destination.upper()}-{offer.origin.upper()}",
+        "returnDate": offer.return_date.isoformat(),
+        "adult": "1",
+        "type": "roundTrip",
+        "language": "zh-TW",
+        "currencyCode": "TWD",
+    }
+    return all(query.get(key) == [value] for key, value in expected.items())
 
 
-def _is_https_url(value: str) -> bool:
-    parsed = urlparse(value)
-    return parsed.scheme == "https" and bool(parsed.netloc)
-
-
-def offer_identity(offer: FlightOffer) -> str:
-    """Stable identity for the same carrier itinerary and travel dates."""
-    numbers = ",".join(number.strip().casefold() for number in offer.flight_numbers)
+def offer_identity(offer: DailyPriceItinerary) -> str:
+    """Identity for a route/date pair; price and timestamps are intentionally excluded."""
     return "|".join(
         (
             offer.origin.upper(),
@@ -149,7 +167,6 @@ def offer_identity(offer: FlightOffer) -> str:
             offer.departure_date.isoformat(),
             offer.return_date.isoformat(),
             offer.airline.casefold().strip(),
-            numbers,
         )
     )
 
@@ -157,10 +174,10 @@ def offer_identity(offer: FlightOffer) -> str:
 def build_offer_batch(
     offers: tuple[PricedOffer, ...] | list[PricedOffer],
 ) -> FormattedOfferBatch:
-    """Create one complete LINE text message per offer and skip only oversized items."""
+    """Create one complete LINE text message per daily-price itinerary."""
     messages: list[OutboundMessage] = []
     oversized: list[PricedOffer] = []
-    for priced in sorted(offers, key=lambda item: item.total_price_twd):
+    for priced in sorted(offers, key=lambda item: item.reference_total_twd):
         text = _format_offer_message(priced)
         if utf16_code_units(text) > LINE_MAX_TEXT_UNITS:
             oversized.append(priced)
@@ -172,21 +189,30 @@ def build_offer_batch(
     )
 
 
+def _format_amount(amount: Decimal, currency: str, twd: int) -> str:
+    normalized = f"{amount:,.2f} {currency.upper()}"
+    if currency.upper() == "TWD":
+        return normalized
+    return f"{normalized}（約 NT${twd:,}）"
+
+
 def _format_offer_message(priced: PricedOffer) -> str:
     offer = priced.offer
-    original_price = f"{offer.total_price:,.2f} {offer.currency.upper()}"
-    price = f"NT${priced.total_price_twd:,}"
-    if offer.currency.upper() != "TWD":
-        price += f"（約 {original_price}）"
-    flights = ", ".join(offer.flight_numbers) or "航班資訊未提供"
-    link_label = "航空公司官網" if offer.link_provider == "airline" else "彙整商"
+    outbound = _format_amount(
+        offer.outbound_amount, offer.outbound_currency, priced.outbound_twd
+    )
+    inbound = _format_amount(
+        offer.inbound_amount, offer.inbound_currency, priced.inbound_twd
+    )
     return "\n".join(
         (
-            "✈️ 符合條件的機票：",
+            "✈️ 每日價格指標（已查證直飛航線）：",
             f"{offer.origin.upper()} ⇄ {offer.destination.upper()}｜{offer.airline}",
-            f"去程 {offer.departure_date.isoformat()}　回程 {offer.return_date.isoformat()}",
-            f"含稅總價 {price}｜航班 {flights}",
+            f"去程 {offer.departure_date.isoformat()}｜{outbound}",
+            f"回程 {offer.return_date.isoformat()}｜{inbound}",
+            f"每日價格參考合計 NT${priced.reference_total_twd:,}",
+            "每日價格指標，未確認含稅與可售總價",
             f"來源：{offer.source}｜查詢：{offer.queried_at.isoformat()}",
-            f"訂票連結（{link_label}）：{offer.booking_url}",
+            f"訂票連結（航空公司官網）：{offer.booking_url}",
         )
     )
