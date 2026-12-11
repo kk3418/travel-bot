@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Protocol
 
-from .models import FlightOffer, SearchRequest
+from .models import RouteSearchResult, SearchRequest
 
 
 class FlightSourceNotConfigured(RuntimeError):
-    """The source-independent first phase has no live flight provider."""
+    """No live flight provider is configured."""
 
 
 class FlightProviderError(RuntimeError):
@@ -17,15 +18,27 @@ class FlightProvider(Protocol):
     @property
     def configured(self) -> bool: ...
 
-    async def search(self, request: SearchRequest) -> tuple[FlightOffer, ...]: ...
+    async def search(
+        self,
+        requests: tuple[SearchRequest, ...],
+        *,
+        manual: bool,
+        now: datetime,
+    ) -> tuple[RouteSearchResult, ...]: ...
 
 
 class UnconfiguredFlightProvider:
-    """Default provider for the partial first phase; never returns sample fares."""
+    """Default provider used only when no source is configured."""
 
     @property
     def configured(self) -> bool:
         return False
 
-    async def search(self, request: SearchRequest) -> tuple[FlightOffer, ...]:
-        raise FlightSourceNotConfigured("No authorized flight source is configured.")
+    async def search(
+        self,
+        requests: tuple[SearchRequest, ...],
+        *,
+        manual: bool,
+        now: datetime,
+    ) -> tuple[RouteSearchResult, ...]:
+        raise FlightSourceNotConfigured("No flight source is configured.")

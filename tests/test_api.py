@@ -16,6 +16,7 @@ from travelbot.api import create_app
 from travelbot.provider import UnconfiguredFlightProvider
 from travelbot.service import SOURCE_UNCONFIGURED_MESSAGE
 from travelbot.store import NotificationStore
+from travelbot.tigerair import TigerairDailyPriceProvider
 
 
 class TrackingStore(NotificationStore):
@@ -56,6 +57,17 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/health")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["flight_source"], "unconfigured")
+
+    async def test_default_app_assembles_tigerair_provider_without_network(self) -> None:
+        app = create_app(
+            self.settings,
+            line_client=self.line,
+            store=self.store,
+            start_scheduler=False,
+        )
+        self.assertIsInstance(app.state.provider, TigerairDailyPriceProvider)
+        self.assertTrue(app.state.provider.configured)
+        await app.state.provider.close()
 
     async def test_rejects_bad_line_signature_before_processing(self) -> None:
         response = await self.client.post(

@@ -12,10 +12,11 @@ from fastapi.responses import JSONResponse
 
 from .config import Settings
 from .line import HttpLineClient, LineApiError, LineClient, verify_signature
-from .provider import FlightProvider, UnconfiguredFlightProvider
+from .provider import FlightProvider
 from .scheduler import DailyScheduler
 from .service import TravelBotService
 from .store import NotificationStore
+from .tigerair import HttpDailyPriceTransport, TigerairDailyPriceProvider
 
 logger = logging.getLogger(__name__)
 MAX_WEBHOOK_BODY_BYTES = 1_000_000
@@ -28,9 +29,14 @@ def create_app(
     store: NotificationStore | None = None,
     start_scheduler: bool = True,
 ) -> FastAPI:
-    flight_provider = provider or UnconfiguredFlightProvider()
-    line = line_client or HttpLineClient(settings.line_channel_access_token)
     notification_store = store or NotificationStore(settings.state_path)
+    if provider is None:
+        flight_provider = TigerairDailyPriceProvider(
+            notification_store, HttpDailyPriceTransport()
+        )
+    else:
+        flight_provider = provider
+    line = line_client or HttpLineClient(settings.line_channel_access_token)
     service = TravelBotService(settings, flight_provider, line, notification_store)
     scheduler = DailyScheduler(settings, service)
     background_tasks: set[asyncio.Task[Any]] = set()
@@ -45,6 +51,9 @@ def create_app(
             task.cancel()
         if background_tasks:
             await asyncio.gather(*background_tasks, return_exceptions=True)
+        close_provider = getattr(flight_provider, "close", None)
+        if close_provider is not None:
+            await close_provider()
         close_line = getattr(line, "close", None)
         if close_line is not None:
             await close_line()

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import unittest
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 from travelbot.models import SearchRequest
 from travelbot.provider import FlightSourceNotConfigured, UnconfiguredFlightProvider
@@ -21,7 +22,11 @@ class UnconfiguredProviderTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(provider.configured)
         with self.assertRaises(FlightSourceNotConfigured):
-            await provider.search(request)
+            await provider.search(
+                (request,),
+                manual=False,
+                now=datetime(2026, 12, 9, tzinfo=ZoneInfo("Asia/Taipei")),
+            )
 
 
 if __name__ == "__main__":

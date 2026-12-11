@@ -21,28 +21,57 @@ class SearchRequest:
 
 
 @dataclass(frozen=True)
-class FlightOffer:
+class DailyPricePoint:
+    date: date
+    amount: Decimal
+    currency: str
+
+
+@dataclass(frozen=True)
+class DailyPriceBatch:
+    origin: str
+    destination: str
+    prices: dict[date, DailyPricePoint]
+    source: str
+    queried_at: datetime
+
+
+@dataclass(frozen=True)
+class DailyPriceItinerary:
     origin: str
     destination: str
     departure_date: date
     return_date: date
-    total_price: Decimal
-    currency: str
-    taxes_included: bool
-    direct: bool
-    adults: int
+    outbound_amount: Decimal
+    outbound_currency: str
+    inbound_amount: Decimal
+    inbound_currency: str
     airline: str
-    flight_numbers: tuple[str, ...]
     source: str
     queried_at: datetime
     booking_url: str
-    link_provider: Literal["airline", "aggregator"]
 
 
 @dataclass(frozen=True)
 class PricedOffer:
-    offer: FlightOffer
-    total_price_twd: int
+    offer: DailyPriceItinerary
+    outbound_twd: int
+    inbound_twd: int
+    reference_total_twd: int
+
+    @property
+    def total_price_twd(self) -> int:
+        return self.reference_total_twd
+
+
+@dataclass(frozen=True)
+class RouteSearchResult:
+    monitor_id: str
+    origin: str
+    destination: str
+    status: Literal["ok", "error", "unsupported", "quota_exhausted"]
+    offers: tuple[DailyPriceItinerary, ...] = ()
+    error_message: str | None = None
 
 
 @dataclass(frozen=True)
@@ -61,4 +90,5 @@ class FormattedOfferBatch:
 class SearchOutcome:
     status: Literal["unconfigured", "error", "no_results", "results"]
     offers: tuple[PricedOffer, ...] = ()
+    route_results: tuple[RouteSearchResult, ...] = ()
     error_message: str | None = None

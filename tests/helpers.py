@@ -8,7 +8,8 @@ from zoneinfo import ZoneInfo
 
 from travelbot.config import Destination, ExchangeRate, Monitor, Settings
 from travelbot.line import LineApiError
-from travelbot.models import FlightOffer
+from travelbot.models import DailyPriceItinerary, PricedOffer, RouteSearchResult
+from travelbot.tigerair import build_booking_url
 
 
 def make_settings(
@@ -59,45 +60,88 @@ def make_offer(
     destination: str = "NRT",
     departure_date: date = date(2027, 1, 10),
     return_date: date = date(2027, 1, 15),
-    total_price: Decimal = Decimal("12000"),
+    total_price: Decimal | None = None,
+    outbound_amount: Decimal = Decimal("5000"),
+    inbound_amount: Decimal = Decimal("5000"),
     currency: str = "TWD",
-    taxes_included: bool = True,
-    direct: bool = True,
-    adults: int = 1,
-    airline: str = "Example Air",
-    flight_numbers: tuple[str, ...] = ("EA101", "EA102"),
-    source: str = "Test provider",
-    booking_url: str = "https://airline.example/book",
-    link_provider: str = "airline",
-) -> FlightOffer:
-    return FlightOffer(
+    outbound_currency: str | None = None,
+    inbound_currency: str | None = None,
+    airline: str = "台灣虎航",
+    source: str = "Test daily prices",
+    booking_url: str | None = None,
+    queried_at: datetime | None = None,
+) -> DailyPriceItinerary:
+    if total_price is not None:
+        outbound_amount = total_price / 2
+        inbound_amount = total_price - outbound_amount
+    return DailyPriceItinerary(
         origin=origin,
         destination=destination,
         departure_date=departure_date,
         return_date=return_date,
-        total_price=total_price,
-        currency=currency,
-        taxes_included=taxes_included,
-        direct=direct,
-        adults=adults,
+        outbound_amount=outbound_amount,
+        outbound_currency=outbound_currency or currency,
+        inbound_amount=inbound_amount,
+        inbound_currency=inbound_currency or currency,
         airline=airline,
-        flight_numbers=flight_numbers,
         source=source,
-        queried_at=datetime(2026, 12, 9, 1, 0, tzinfo=ZoneInfo("UTC")),
-        booking_url=booking_url,
-        link_provider=link_provider,  # type: ignore[arg-type]
+        queried_at=queried_at
+        or datetime(2026, 12, 9, 1, 0, tzinfo=ZoneInfo("UTC")),
+        booking_url=booking_url
+        or build_booking_url(origin, destination, departure_date, return_date),
+    )
+
+
+def make_priced(
+    offer: DailyPriceItinerary,
+    *,
+    outbound_twd: int | None = None,
+    inbound_twd: int | None = None,
+) -> PricedOffer:
+    outbound = (
+        int(offer.outbound_amount) if outbound_twd is None else outbound_twd
+    )
+    inbound = int(offer.inbound_amount) if inbound_twd is None else inbound_twd
+    return PricedOffer(
+        offer=offer,
+        outbound_twd=outbound,
+        inbound_twd=inbound,
+        reference_total_twd=outbound + inbound,
     )
 
 
 class FakeFlightProvider:
-    def __init__(self, offers: tuple[FlightOffer, ...] = ()) -> None:
+    def __init__(self, offers: tuple[DailyPriceItinerary, ...] = ()) -> None:
         self.offers = offers
+        self.route_results: tuple[RouteSearchResult, ...] | None = None
         self.configured = True
         self.requests = []
+        self.manual_flags: list[bool] = []
 
-    async def search(self, request):
-        self.requests.append(request)
-        return self.offers
+    async def search(self, requests, *, manual: bool, now):
+        self.requests.extend(requests)
+        self.manual_flags.append(manual)
+        if self.route_results is not None:
+            return self.route_results
+        results = []
+        for request in requests:
+            for origin in request.origins:
+                for destination in request.destinations:
+                    offers = tuple(
+                        offer
+                        for offer in self.offers
+                        if offer.origin == origin and offer.destination == destination
+                    )
+                    results.append(
+                        RouteSearchResult(
+                            monitor_id=request.monitor_id,
+                            origin=origin,
+                            destination=destination,
+                            status="ok",
+                            offers=offers,
+                        )
+                    )
+        return tuple(results)
 
 
 class FakeLineClient:
