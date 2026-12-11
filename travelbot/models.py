@@ -81,12 +81,6 @@ class OutboundMessage:
 
 
 @dataclass(frozen=True)
-class FormattedOfferBatch:
-    messages: tuple[OutboundMessage, ...]
-    oversized_offers: tuple[PricedOffer, ...] = ()
-
-
-@dataclass(frozen=True)
 class SearchOutcome:
     status: Literal["unconfigured", "error", "no_results", "results"]
     offers: tuple[PricedOffer, ...] = ()

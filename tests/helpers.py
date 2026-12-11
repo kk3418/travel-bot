@@ -19,9 +19,15 @@ def make_settings(
     line_user_id: str = "U-push-user",
     allowed_user_id: str = "U-allowed",
 ) -> Settings:
-    destination = Destination(
-        id="tokyo", name="東京", region="日本", airports=("NRT", "HND")
-    )
+    destinations = {
+        destination.id: destination
+        for destination in (
+            Destination(id="tokyo", name="東京", region="日本", airports=("NRT", "HND")),
+            Destination(id="osaka", name="大阪", region="日本", airports=("KIX",)),
+            Destination(id="fukuoka", name="福岡", region="日本", airports=("FUK",)),
+            Destination(id="okinawa", name="沖繩", region="日本", airports=("OKA",)),
+        )
+    }
     monitor_list = monitors or (
         Monitor(
             id="tokyo-5-days",
@@ -40,7 +46,7 @@ def make_settings(
         search_window_days=90,
         default_trip_days=5,
         origin_airports=("TPE", "TSA"),
-        destinations={"tokyo": destination},
+        destinations=destinations,
         monitors=monitor_list,
         exchange_rates_to_twd={
             "TWD": ExchangeRate(Decimal("1"), date(2026, 12, 9)),

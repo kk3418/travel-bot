@@ -300,7 +300,7 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
             [("TPE", "KIX"), ("KIX", "TPE")],
         )
 
-    async def test_ac3_ac6_mixed_monitors_only_call_supported_tpe_routes(self) -> None:
+    async def test_ac3_ac6_non_japan_destinations_and_tsa_origins_are_not_queried_or_messaged(self) -> None:
         settings = behavior_settings(
             self.root,
             destinations={
@@ -318,10 +318,12 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
         texts = await self.send_immediate_query()
         combined = "\n".join(texts)
 
+        self.assertEqual(len(texts), 1)
         self.assertIn("TPE ⇄ KIX｜台灣虎航", combined)
-        self.assertIn("TSA ⇄ KIX：尚無可用查價來源", combined)
-        self.assertIn("TPE ⇄ PUS：尚無可用查價來源", combined)
-        self.assertIn("TSA ⇄ PUS：尚無可用查價來源", combined)
+        self.assertNotIn("尚無可用查價來源", combined)
+        self.assertNotIn("TSA", combined)
+        self.assertNotIn("PUS", combined)
+        self.assertNotIn("釜山", combined)
         self.assertNotIn(SOURCE_UNCONFIGURED_MESSAGE, combined)
         self.assertNotIn("查無符合條件的機票", combined)
         self.assertEqual(
@@ -355,6 +357,10 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
         pushed = self.line.pushes[0][1]
         self.assertIn("TPE ⇄ KIX｜台灣虎航", pushed)
         self.assertIn("每日價格參考合計 NT$7,000", pushed)
+        self.assertIn(
+            "⚠️ 部分航線未能完成查價：TPE ⇄ NRT：來源錯誤，暫時無法完成查價。",
+            pushed,
+        )
         self.assertNotIn("查無符合條件的機票", pushed)
         details = self.store.schedule_route_statuses(self.now.date())
         nrt_details = [
