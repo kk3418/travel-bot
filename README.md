@@ -39,6 +39,7 @@
 - 失敗、timeout 或 HTTP 錯誤的已發出請求也計數；單次搜尋內的 cache hit 不計數。
 - 第 4 次手動查詢會在任何上游呼叫前停止。額度不足的航線回報額度狀態，不會產生半組去回結果或誤報查無機票。
 - 額度與手動次數存於 SQLite，重啟不歸零；atomic reservation 與共享 async lock 避免排程／webhook 競態超額。
+- 只支援單一 Python process／Uvicorn worker。共享搜尋鎖涵蓋同 process 內不同 app／provider 實例；不可啟動多 workers 或多個服務實例共用同一上游額度。
 
 ## 本機啟動
 

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Callable, Protocol
 from urllib.parse import urlencode
+from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -37,6 +39,23 @@ SUPPORTED_ROUTES = frozenset(
 MAX_INVOCATION_REQUESTS = 10
 MAX_DAILY_REQUESTS = 40
 MAX_MANUAL_QUERIES = 3
+
+# Uvicorn runs this service in one process/event loop. Providers created by
+# separate app instances in that loop must still serialize upstream I/O.
+_SHARED_SEARCH_LOCKS: WeakKeyDictionary[
+    asyncio.AbstractEventLoop, asyncio.Lock
+] = WeakKeyDictionary()
+_SHARED_SEARCH_LOCKS_GUARD = threading.Lock()
+
+
+def _shared_search_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    with _SHARED_SEARCH_LOCKS_GUARD:
+        lock = _SHARED_SEARCH_LOCKS.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            _SHARED_SEARCH_LOCKS[loop] = lock
+        return lock
 
 
 class DailyPriceTransport(Protocol):
@@ -96,7 +115,7 @@ def parse_daily_prices(
     """Parse only price-calendar fields; never infer tax, availability, or flights."""
     if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
         raise FlightProviderError("Tigerair daily-prices response has no data array.")
-    parsed: dict[date, DailyPricePoint] = {}
+    parsed: dict[date, DailyPricePoint | None] = {}
     for item in payload["data"]:
         if not isinstance(item, dict):
             raise FlightProviderError("Tigerair daily-prices entry is not an object.")
@@ -108,28 +127,34 @@ def parse_daily_prices(
             continue
         amount = item.get("amount")
         currency = item.get("currency")
-        if (
+        invalid_price = (
             isinstance(amount, bool)
             or not isinstance(amount, int)
             or amount < 0
             or not isinstance(currency, str)
             or len(currency) != 3
             or not currency.isalpha()
-        ):
+        )
+        if invalid_price:
+            # A duplicate valid row cannot make an earlier malformed row harmless.
+            if price_date in parsed:
+                raise FlightProviderError(
+                    "Tigerair daily-prices has malformed duplicate dates."
+                )
+            parsed[price_date] = None
             continue
         point = DailyPricePoint(
             date=price_date,
             amount=Decimal(amount),
             currency=currency.upper(),
         )
-        previous = parsed.get(price_date)
-        if previous is not None and previous != point:
+        if price_date in parsed and parsed[price_date] != point:
             raise FlightProviderError("Tigerair daily-prices has conflicting duplicate dates.")
         parsed[price_date] = point
     return {
         price_date: point
         for price_date, point in parsed.items()
-        if point.amount > 0
+        if point is not None and point.amount > 0
     }
 
 
@@ -170,7 +195,6 @@ class TigerairDailyPriceProvider:
     ) -> None:
         self.store = store
         self.transport = transport
-        self._lock = asyncio.Lock()
 
     @property
     def configured(self) -> bool:
@@ -210,7 +234,7 @@ class TigerairDailyPriceProvider:
                 for item in expanded
             )
 
-        async with self._lock:
+        async with _shared_search_lock():
             if manual and not self.store.claim_manual_query(
                 now.date(), now, daily_limit=MAX_MANUAL_QUERIES
             ):

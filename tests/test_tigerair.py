@@ -148,6 +148,28 @@ class DailyPriceParserTests(unittest.TestCase):
         with self.assertRaises(FlightProviderError):
             parse_daily_prices({"data": rows}, origin="TPE", destination="KIX")
 
+    def test_malformed_and_valid_duplicates_fail_closed_in_either_order(self) -> None:
+        valid = {
+            "origin": "TPE",
+            "destination": "KIX",
+            "date": "2027-01-10",
+            "currency": "TWD",
+            "amount": 3000,
+        }
+        for invalid_amount in (-1, "6299", None, True, 1.5):
+            for malformed_first in (True, False):
+                with self.subTest(amount=invalid_amount, malformed_first=malformed_first):
+                    malformed = {**valid, "amount": invalid_amount}
+                    rows = (
+                        [malformed, valid]
+                        if malformed_first
+                        else [valid, malformed]
+                    )
+                    with self.assertRaises(FlightProviderError):
+                        parse_daily_prices(
+                            {"data": rows}, origin="TPE", destination="KIX"
+                        )
+
     def test_booking_url_has_verified_round_trip_parameters(self) -> None:
         url = build_booking_url("TPE", "KIX", date(2027, 1, 15), date(2027, 1, 20))
         parsed = urlparse(url)
@@ -287,6 +309,21 @@ class TigerairProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second[0].status, "ok")
         self.assertEqual(self.transport.max_active, 1)
         self.assertEqual(self.store.budget_usage(NOW.date()), (4, 2))
+
+    async def test_providers_with_independent_connections_are_serial(self) -> None:
+        second_store = NotificationStore(self.store.path)
+        second_provider = TigerairDailyPriceProvider(second_store, self.transport)
+        try:
+            first, second = await asyncio.gather(
+                self.provider.search((request(),), manual=True, now=NOW),
+                second_provider.search((request(),), manual=True, now=NOW),
+            )
+            self.assertEqual(first[0].status, "ok")
+            self.assertEqual(second[0].status, "ok")
+            self.assertEqual(self.transport.max_active, 1)
+            self.assertEqual(self.store.budget_usage(NOW.date()), (4, 2))
+        finally:
+            second_store.close()
 
     async def test_only_unsupported_routes_use_zero_requests(self) -> None:
         results = await self.provider.search(
