@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Callable, Protocol
 from urllib.parse import urlencode
-from weakref import WeakKeyDictionary
+from weakref import ReferenceType, WeakKeyDictionary
 
 import httpx
 
@@ -43,7 +43,7 @@ MAX_MANUAL_QUERIES = 3
 # Uvicorn runs this service in one process/event loop. Providers created by
 # separate app instances in that loop must still serialize upstream I/O.
 _SHARED_SEARCH_LOCKS: WeakKeyDictionary[
-    asyncio.AbstractEventLoop, asyncio.Lock
+    asyncio.AbstractEventLoop, ReferenceType[asyncio.Lock]
 ] = WeakKeyDictionary()
 _SHARED_SEARCH_LOCKS_GUARD = threading.Lock()
 
@@ -51,10 +51,13 @@ _SHARED_SEARCH_LOCKS_GUARD = threading.Lock()
 def _shared_search_lock() -> asyncio.Lock:
     loop = asyncio.get_running_loop()
     with _SHARED_SEARCH_LOCKS_GUARD:
-        lock = _SHARED_SEARCH_LOCKS.get(loop)
+        lock_reference = _SHARED_SEARCH_LOCKS.get(loop)
+        lock = lock_reference() if lock_reference is not None else None
         if lock is None:
             lock = asyncio.Lock()
-            _SHARED_SEARCH_LOCKS[loop] = lock
+            # Keep both sides weak: after active searches finish, neither the
+            # loop nor its lock is retained just by this shared table.
+            _SHARED_SEARCH_LOCKS[loop] = ReferenceType(lock)
         return lock
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta
@@ -19,6 +20,8 @@ from travelbot.tigerair import (
     DAILY_PRICES_SOURCE,
     HttpDailyPriceTransport,
     TigerairDailyPriceProvider,
+    _SHARED_SEARCH_LOCKS,
+    _shared_search_lock,
     build_booking_url,
     pair_daily_prices,
     parse_daily_prices,
@@ -334,6 +337,28 @@ class TigerairProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(result.status == "unsupported" for result in results))
         self.assertEqual(self.transport.calls, [])
         self.assertEqual(self.store.budget_usage(NOW.date()), (0, 0))
+
+
+class SharedLockLifecycleTests(unittest.TestCase):
+    def test_shared_lock_table_does_not_retain_closed_event_loops(self) -> None:
+        async def contend_for_shared_lock() -> None:
+            lock = _shared_search_lock()
+            await lock.acquire()
+            waiter = asyncio.create_task(lock.acquire())
+            await asyncio.sleep(0)
+            lock.release()
+            await waiter
+            lock.release()
+
+        gc.collect()
+        baseline_entries = len(_SHARED_SEARCH_LOCKS)
+        for _ in range(2):
+            loop = asyncio.new_event_loop()
+            loop.run_until_complete(contend_for_shared_lock())
+            loop.close()
+            loop = None
+            gc.collect()
+        self.assertEqual(len(_SHARED_SEARCH_LOCKS), baseline_entries)
 
 
 class HttpTransportTests(unittest.IsolatedAsyncioTestCase):
