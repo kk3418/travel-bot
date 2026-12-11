@@ -80,6 +80,7 @@ class IsolatedTigerairUpstream:
         self.behavior = behavior
         self.calls: list[tuple[str, str, date, date]] = []
         self.fail_routes: set[tuple[str, str]] = set()
+        self.empty_routes: set[tuple[str, str]] = set()
         self.amounts: dict[tuple[str, str], int] = {}
         self.transport = HttpDailyPriceTransport(
             transport=httpx.MockTransport(self._handle),
@@ -95,6 +96,8 @@ class IsolatedTigerairUpstream:
         self.calls.append((origin, destination, since, until))
         if (origin, destination) in self.fail_routes:
             return httpx.Response(503, json={"error": "isolated upstream failure"})
+        if (origin, destination) in self.empty_routes:
+            return httpx.Response(200, json={"data": []})
 
         amount = self.amounts.get(
             (origin, destination), 3000 if origin == "TPE" else 4000
@@ -413,6 +416,75 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.line.pushes), 2)
         self.assertIn("每日價格參考合計 NT$6,000", self.line.pushes[1][1])
         self.assertEqual(self.store.schedule_status(self.now.date()), "notified")
+
+    async def test_ac1_ac2_lowest_price_per_location_from_fallback_monitors(self) -> None:
+        """Tokyo NRT/HND compare into one lowest message; Osaka queried via fallback monitor."""
+        settings = behavior_settings(
+            self.root,
+            destinations={
+                "tokyo": Destination("tokyo", "東京", "日本", ("NRT", "HND")),
+                "osaka": Destination("osaka", "大阪", "日本", ("KIX",)),
+            },
+            monitors=(),
+        )
+        await self.start_real_server(settings)
+        self.upstream.amounts[("TPE", "HND")] = 2000
+        self.upstream.amounts[("HND", "TPE")] = 2500
+
+        texts = await self.send_immediate_query()
+
+        self.assertEqual(len(texts), 2)
+        self.assertIn("TPE ⇄ HND", texts[0])
+        self.assertIn("去程 2026-12-12｜2,000.00 TWD", texts[0])
+        self.assertIn("回程 2026-12-17｜2,500.00 TWD", texts[0])
+        self.assertIn("每日價格參考合計 NT$4,500", texts[0])
+        self.assertIn("TPE ⇄ KIX", texts[1])
+        self.assertIn("每日價格參考合計 NT$7,000", texts[1])
+        self.assertNotIn("TPE ⇄ NRT", "\n".join(texts))
+        self.assertNotIn("查無符合條件的機票", "\n".join(texts))
+        self.assertEqual(
+            [call[:2] for call in self.upstream.calls],
+            [
+                ("TPE", "NRT"),
+                ("NRT", "TPE"),
+                ("TPE", "HND"),
+                ("HND", "TPE"),
+                ("TPE", "KIX"),
+                ("KIX", "TPE"),
+            ],
+        )
+        self.assertEqual(self.store.budget_usage(self.now.date()), (6, 1))
+
+    async def test_ac5_location_without_prices_reports_no_results_per_location(self) -> None:
+        settings = behavior_settings(
+            self.root,
+            destinations={
+                "tokyo": Destination("tokyo", "東京", "日本", ("NRT", "HND")),
+                "osaka": Destination("osaka", "大阪", "日本", ("KIX",)),
+            },
+            monitors=(),
+        )
+        await self.start_real_server(settings)
+        self.upstream.empty_routes.update({("TPE", "KIX"), ("KIX", "TPE")})
+
+        texts = await self.send_immediate_query()
+
+        self.assertEqual(len(texts), 2)
+        self.assertIn("TPE ⇄ NRT", texts[0])
+        self.assertIn("每日價格參考合計 NT$7,000", texts[0])
+        self.assertEqual(texts[1], "大阪：查無符合條件的機票。")
+        self.assertNotIn("尚無可用查價來源", "\n".join(texts))
+        self.assertEqual(
+            [call[:2] for call in self.upstream.calls],
+            [
+                ("TPE", "NRT"),
+                ("NRT", "TPE"),
+                ("TPE", "HND"),
+                ("HND", "TPE"),
+                ("TPE", "KIX"),
+                ("KIX", "TPE"),
+            ],
+        )
 
     async def test_ac8_add3_fourth_manual_query_and_restart_stop_before_io(self) -> None:
         await self.start_real_server(single_route_settings(self.root))
