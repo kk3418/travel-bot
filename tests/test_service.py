@@ -147,6 +147,66 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("NT$10,000", self.line.pushes[0][1])
         self.assertNotIn("NT$11,000", self.line.pushes[0][1])
 
+    async def test_immediate_query_compares_airports_within_one_location(self) -> None:
+        hnd = make_offer(
+            destination="HND",
+            departure_date=date(2027, 1, 12),
+            return_date=date(2027, 1, 17),
+            total_price=Decimal("8000"),
+        )
+        nrt = make_offer(destination="NRT", total_price=Decimal("11000"))
+        kix = make_offer(
+            destination="KIX",
+            departure_date=date(2027, 1, 13),
+            return_date=date(2027, 1, 18),
+            total_price=Decimal("9000"),
+        )
+        provider = FakeFlightProvider((nrt, hnd, kix))
+        service = self.service(provider)
+        await service.handle_immediate_query("reply-token", "U-requester", 5)
+        texts = self.line.reply_requests[0][1]
+        self.assertEqual(len(texts), 4)
+        self.assertEqual(sum("每日價格參考合計" in text for text in texts), 2)
+        self.assertNotIn("NT$11,000", "\n".join(texts))
+        tokyo_texts = [text for text in texts if "HND" in text]
+        self.assertEqual(len(tokyo_texts), 1)
+        self.assertIn("NT$8,000", tokyo_texts[0])
+        self.assertTrue(any("NT$9,000" in text and "KIX" in text for text in texts))
+
+    async def test_each_location_gets_exactly_one_lowest_price_message(self) -> None:
+        airports = ("NRT", "KIX", "FUK")
+        settings = locations_settings(Path(self.temp_dir.name), airports)
+        offers = tuple(
+            offer
+            for index, airport in enumerate(airports)
+            for offer in (
+                make_offer(
+                    destination=airport,
+                    total_price=Decimal(str(9000 + index * 100)),
+                ),
+                make_offer(
+                    destination=airport,
+                    departure_date=date(2027, 1, 11),
+                    return_date=date(2027, 1, 16),
+                    total_price=Decimal(str(7000 + index * 100)),
+                ),
+            )
+        )
+        service = TravelBotService(
+            settings,
+            FakeFlightProvider(offers),
+            self.line,
+            self.store,
+            clock=lambda: self.now,
+        )
+        await service.handle_immediate_query("reply-token", "U-requester", 5)
+        texts = self.line.reply_requests[0][1]
+        self.assertEqual(len(texts), 3)
+        for airport, cheap in zip(airports, ("NT$7,000", "NT$7,100", "NT$7,200")):
+            matching = [text for text in texts if airport in text]
+            self.assertEqual(len(matching), 1)
+            self.assertIn(cheap, matching[0])
+
     async def test_daily_push_sends_one_message_per_location_in_batches_of_five(self) -> None:
         airports = ("NRT", "KIX", "FUK", "OKA", "CTS", "NGO")
         settings = locations_settings(Path(self.temp_dir.name), airports)
