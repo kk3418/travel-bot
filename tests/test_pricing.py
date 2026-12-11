@@ -195,6 +195,47 @@ class PricingTests(unittest.TestCase):
             ["tokyo", "osaka", "fukuoka", "okinawa"],
         )
 
+    def test_all_enabled_monitors_of_a_destination_are_searched(self) -> None:
+        short = Monitor(
+            id="tokyo-short",
+            enabled=True,
+            destination="tokyo",
+            max_price_twd=12000,
+            trip_days=3,
+            date_start=date(2027, 1, 10),
+            date_end=date(2027, 1, 12),
+        )
+        long = Monitor(
+            id="tokyo-long",
+            enabled=True,
+            destination="tokyo",
+            max_price_twd=15000,
+            trip_days=7,
+            date_start=date(2027, 2, 1),
+            date_end=date(2027, 2, 2),
+        )
+        settings = make_settings(Path("."), monitors=(short, long))
+        effective = effective_monitors(settings)
+        self.assertEqual(
+            [monitor.id for monitor in effective],
+            ["tokyo-short", "tokyo-long", "auto-osaka", "auto-fukuoka", "auto-okinawa"],
+        )
+        requests = build_search_requests(settings, today=date(2026, 12, 9))
+        self.assertEqual(
+            [request.monitor_id for request in requests[:2]],
+            ["tokyo-short", "tokyo-long"],
+        )
+        self.assertEqual(requests[0].trip_days, 3)
+        self.assertEqual(
+            (requests[0].departure_start, requests[0].departure_end),
+            (date(2027, 1, 10), date(2027, 1, 12)),
+        )
+        self.assertEqual(requests[1].trip_days, 7)
+        self.assertEqual(
+            (requests[1].departure_start, requests[1].departure_end),
+            (date(2027, 2, 1), date(2027, 2, 2)),
+        )
+
     def test_identity_uses_route_dates_and_airline_not_price(self) -> None:
         offer = make_offer()
         self.assertEqual(offer_identity(offer), offer_identity(make_offer(total_price=Decimal("1"))))

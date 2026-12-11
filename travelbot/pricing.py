@@ -25,22 +25,28 @@ FALLBACK_MAX_PRICE_TWD = 12000
 def effective_monitors(settings: Settings) -> tuple[Monitor, ...]:
     """Monitors covering every Tigerair-searchable (Japan) destination.
 
-    Enabled user monitors keep their own trip_days and date range; a Japan
-    destination without an enabled monitor gets a synthesized fallback monitor
-    (default_trip_days, rolling 90-day window), so widening the search scope
-    never depends on which monitors happen to be enabled.
+    Every enabled monitor of a Japan destination is kept with its own
+    trip_days and date range (the provider unions their date ranges and
+    pairs each trip length separately). A Japan destination without any
+    enabled monitor gets a synthesized fallback monitor (default_trip_days,
+    rolling 90-day window), so widening the search scope never depends on
+    which monitors happen to be enabled. Monitors of non-Japan destinations
+    are excluded: Tigerair offers no searchable routes for them.
     """
-    enabled_by_destination: dict[str, Monitor] = {}
+    enabled_by_destination: dict[str, list[Monitor]] = {}
     for monitor in settings.monitors:
-        if monitor.enabled and monitor.destination not in enabled_by_destination:
-            enabled_by_destination[monitor.destination] = monitor
+        if monitor.enabled:
+            enabled_by_destination.setdefault(monitor.destination, []).append(monitor)
     effective: list[Monitor] = []
     for destination in settings.destinations.values():
         if destination.region != JAPAN_REGION:
             continue
-        monitor = enabled_by_destination.get(destination.id)
-        if monitor is None:
-            monitor = Monitor(
+        monitors = enabled_by_destination.get(destination.id)
+        if monitors:
+            effective.extend(monitors)
+            continue
+        effective.append(
+            Monitor(
                 id=f"{AUTO_MONITOR_PREFIX}{destination.id}",
                 enabled=True,
                 destination=destination.id,
@@ -49,7 +55,7 @@ def effective_monitors(settings: Settings) -> tuple[Monitor, ...]:
                 date_start=None,
                 date_end=None,
             )
-        effective.append(monitor)
+        )
     return tuple(effective)
 
 
