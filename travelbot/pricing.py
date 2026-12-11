@@ -8,7 +8,6 @@ from .config import ExchangeRate, Monitor, Settings
 from .constants import LINE_MAX_TEXT_UNITS, utf16_code_units
 from .models import (
     DailyPriceItinerary,
-    FormattedOfferBatch,
     OutboundMessage,
     PricedOffer,
     SearchRequest,
@@ -16,6 +15,48 @@ from .models import (
 
 RATE_MAX_AGE_DAYS = 30
 OVERSIZED_OFFER_WARNING = "{count} 筆每日價格因完整訊息／訂票連結超過 LINE 長度限制，已略過並留待下次搜尋。"
+JAPAN_REGION = "日本"
+AUTO_MONITOR_PREFIX = "auto-"
+# Kept only so synthesized monitors satisfy the Monitor shape; offer filtering
+# no longer applies a budget cap (results are per-location lowest price only).
+FALLBACK_MAX_PRICE_TWD = 12000
+
+
+def effective_monitors(settings: Settings) -> tuple[Monitor, ...]:
+    """Monitors covering every Tigerair-searchable (Japan) destination.
+
+    Every enabled monitor of a Japan destination is kept with its own
+    trip_days and date range (the provider unions their date ranges and
+    pairs each trip length separately). A Japan destination without any
+    enabled monitor gets a synthesized fallback monitor (default_trip_days,
+    rolling 90-day window), so widening the search scope never depends on
+    which monitors happen to be enabled. Monitors of non-Japan destinations
+    are excluded: Tigerair offers no searchable routes for them.
+    """
+    enabled_by_destination: dict[str, list[Monitor]] = {}
+    for monitor in settings.monitors:
+        if monitor.enabled:
+            enabled_by_destination.setdefault(monitor.destination, []).append(monitor)
+    effective: list[Monitor] = []
+    for destination in settings.destinations.values():
+        if destination.region != JAPAN_REGION:
+            continue
+        monitors = enabled_by_destination.get(destination.id)
+        if monitors:
+            effective.extend(monitors)
+            continue
+        effective.append(
+            Monitor(
+                id=f"{AUTO_MONITOR_PREFIX}{destination.id}",
+                enabled=True,
+                destination=destination.id,
+                max_price_twd=FALLBACK_MAX_PRICE_TWD,
+                trip_days=settings.default_trip_days,
+                date_start=None,
+                date_end=None,
+            )
+        )
+    return tuple(effective)
 
 
 def build_search_requests(
@@ -25,9 +66,7 @@ def build_search_requests(
 ) -> tuple[SearchRequest, ...]:
     local_today = today or datetime.now(settings.timezone).date()
     requests: list[SearchRequest] = []
-    for monitor in settings.monitors:
-        if not monitor.enabled:
-            continue
+    for monitor in effective_monitors(settings):
         destination = settings.destinations[monitor.destination]
         if monitor.date_start is not None and monitor.date_end is not None:
             start, end = monitor.date_start, monitor.date_end
@@ -79,7 +118,6 @@ def convert_to_twd(
 def filter_offers(
     offers: tuple[DailyPriceItinerary, ...] | list[DailyPriceItinerary],
     request: SearchRequest,
-    monitor: Monitor,
     settings: Settings,
     today: date | None = None,
 ) -> tuple[PricedOffer, ...]:
@@ -103,8 +141,6 @@ def filter_offers(
         if outbound_twd is None or inbound_twd is None:
             continue
         reference_total = outbound_twd + inbound_twd
-        if reference_total > monitor.max_price_twd:
-            continue
         matched.append(
             PricedOffer(
                 offer=offer,
@@ -171,24 +207,6 @@ def offer_identity(offer: DailyPriceItinerary) -> str:
     )
 
 
-def build_offer_batch(
-    offers: tuple[PricedOffer, ...] | list[PricedOffer],
-) -> FormattedOfferBatch:
-    """Create one complete LINE text message per daily-price itinerary."""
-    messages: list[OutboundMessage] = []
-    oversized: list[PricedOffer] = []
-    for priced in sorted(offers, key=lambda item: item.reference_total_twd):
-        text = _format_offer_message(priced)
-        if utf16_code_units(text) > LINE_MAX_TEXT_UNITS:
-            oversized.append(priced)
-        else:
-            messages.append(OutboundMessage(text=text, offer=priced))
-    return FormattedOfferBatch(
-        messages=tuple(messages),
-        oversized_offers=tuple(oversized),
-    )
-
-
 def _format_amount(amount: Decimal, currency: str, twd: int) -> str:
     normalized = f"{amount:,.2f} {currency.upper()}"
     if currency.upper() == "TWD":
@@ -196,7 +214,7 @@ def _format_amount(amount: Decimal, currency: str, twd: int) -> str:
     return f"{normalized}（約 NT${twd:,}）"
 
 
-def _format_offer_message(priced: PricedOffer) -> str:
+def format_offer_text(priced: PricedOffer) -> str:
     offer = priced.offer
     outbound = _format_amount(
         offer.outbound_amount, offer.outbound_currency, priced.outbound_twd
