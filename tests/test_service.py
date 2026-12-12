@@ -784,21 +784,22 @@ class RegionCarouselCompositionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(status_messages), 1)
         self.assertIn("TPE ⇄ KIX：來源錯誤", status_messages[0].text)
 
-    async def test_location_with_only_an_oversized_page_reports_failure_on_the_bubble(self) -> None:
-        # Tokyo's HND offer exists but its booking link is too long to send;
-        # the HND route also failed. The failure must surface exactly once —
-        # on the region carousel's status bubble, not zero times (the
-        # location is skipped from status texts because it participated).
+    async def test_location_whose_only_page_is_oversized_reports_failure_on_the_bubble(self) -> None:
+        # Osaka's only offer exists but its booking link is too long to send,
+        # and its route also failed. The failure must surface exactly once —
+        # on the region carousel's status bubble, not zero times (the location
+        # participated, so the status-text loop skips it). Tokyo's page keeps
+        # the region's carousel alive.
         deliverable = self.priced(destination="NRT", total=5000)
         oversized = make_priced(
             make_offer(
-                destination="HND",
+                destination="KIX",
                 departure_date=date(2027, 1, 12),
                 return_date=date(2027, 1, 17),
                 total_price=Decimal("4000"),
                 booking_url=build_booking_url(
                     "TPE",
-                    "HND",
+                    "KIX",
                     date(2027, 1, 12),
                     date(2027, 1, 17),
                 )
@@ -810,7 +811,8 @@ class RegionCarouselCompositionTests(unittest.IsolatedAsyncioTestCase):
         settings = replace(
             settings,
             destinations={
-                "loc0": Destination("loc0", "東京", "日本", ("NRT", "HND")),
+                "tokyo": Destination("tokyo", "東京", "日本", ("NRT",)),
+                "osaka": Destination("osaka", "大阪", "日本", ("KIX",)),
             },
             monitors=(),
         )
@@ -824,7 +826,7 @@ class RegionCarouselCompositionTests(unittest.IsolatedAsyncioTestCase):
         offers = (deliverable, oversized)
         route_results = (
             RouteSearchResult("m0", "TPE", "NRT", "ok", (deliverable.offer,)),
-            RouteSearchResult("m0", "TPE", "HND", "error", error_message="boom"),
+            RouteSearchResult("m1", "TPE", "KIX", "error", error_message="boom"),
         )
         outcome = SearchOutcome(
             status="results", offers=offers, route_results=route_results
@@ -832,11 +834,13 @@ class RegionCarouselCompositionTests(unittest.IsolatedAsyncioTestCase):
         result, status_messages, skipped = service._compose_region_carousels(
             outcome, offers, include_status=True
         )
-        self.assertEqual([priced.offer.destination for priced in skipped], ["HND"])
+        self.assertEqual(
+            [priced.offer.destination for priced in skipped], ["KIX"]
+        )
         (message,) = (message for _, message in result)
         bubbles = message.flex["contents"]
         self.assertEqual(len(bubbles), 2)
-        self.assertIn("TPE ⇄ HND：來源錯誤", str(bubbles[-1]))
+        self.assertIn("TPE ⇄ KIX：來源錯誤", str(bubbles[-1]))
         self.assertEqual(status_messages, [])
 
     async def test_split_region_keeps_its_annotation_on_the_last_carousel(self) -> None:

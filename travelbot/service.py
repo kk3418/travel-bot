@@ -229,11 +229,12 @@ class TravelBotService:
 
         A region's offers form one swiping message; pages are cheapest-first
         and a region with more than CAROUSEL_MAX_PAGES pages is split into
-        additional carousels without dropping or duplicating offers. Partial
-        route failures ride along as a trailing status bubble inside the same
-        carousel instead of a separate text message. `include_status=False`
-        (scheduled push) emits carousels only: locations without deliverable
-        offers are silent there.
+        additional carousels without dropping or duplicating offers. Route
+        failures of locations that participated in the batch — pages
+        delivered or skipped as oversized — ride along as a trailing status
+        bubble inside the same carousel. `include_status=False` (scheduled
+        push) emits carousels only: locations without any candidate offer
+        are silent there.
 
         Returns (result_messages, status_messages, oversized_offers);
         oversized offers whose booking link cannot fit a LINE uri action are
