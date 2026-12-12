@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import unittest
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -7,10 +8,19 @@ from pathlib import Path
 
 from tests.helpers import make_offer, make_priced, make_settings
 from travelbot.config import Destination, ExchangeRate, Monitor
-from travelbot.constants import LINE_MAX_TEXT_UNITS, utf16_code_units
+from travelbot.constants import (
+    LINE_MAX_FLEX_JSON_BYTES,
+    LINE_MAX_TEXT_UNITS,
+    utf16_code_units,
+)
 from travelbot.models import SearchRequest
 from travelbot.pricing import (
+    _offer_detail_lines,
+    build_offer_bubble,
+    build_offer_carousel,
     build_search_requests,
+    build_status_bubble,
+    carousel_alt_text,
     convert_to_twd,
     effective_monitors,
     filter_offers,
@@ -290,6 +300,89 @@ class PricingTests(unittest.TestCase):
 
     def test_emoji_length_uses_utf16_code_units(self) -> None:
         self.assertEqual(utf16_code_units("🍎"), 2)
+
+
+class OfferBubbleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.offer = make_offer(
+            outbound_amount=Decimal("4000"),
+            inbound_amount=Decimal("6000"),
+            airline="台灣虎航",
+            source="Tigerair daily prices",
+        )
+        self.priced = make_priced(self.offer)
+
+    def test_bubble_carries_every_text_layout_field(self) -> None:
+        bubble = build_offer_bubble(self.priced)
+        texts = " ".join(
+            component["text"] for component in bubble["body"]["contents"]
+        )
+        self.assertIn("TPE ⇄ NRT｜台灣虎航", texts)
+        self.assertIn("去程 2027-01-10", texts)
+        self.assertIn("4,000.00 TWD", texts)
+        self.assertIn("回程 2027-01-15", texts)
+        self.assertIn("6,000.00 TWD", texts)
+        self.assertIn("每日價格參考合計 NT$10,000", texts)
+        self.assertIn("每日價格指標，未確認含稅與可售總價", texts)
+        self.assertIn("來源：Tigerair daily prices", texts)
+        self.assertIn("查詢：", texts)
+
+    def test_bubble_booking_link_is_a_footer_uri_button(self) -> None:
+        bubble = build_offer_bubble(self.priced)
+        button = bubble["footer"]["contents"][0]
+        self.assertEqual(button["action"]["type"], "uri")
+        self.assertEqual(button["action"]["uri"], self.offer.booking_url)
+        self.assertEqual(button["action"]["label"], "前往官網訂票")
+
+    def test_bubble_fields_match_the_text_layout_line_by_line(self) -> None:
+        bubble_texts = [
+            component["text"] for component in build_offer_bubble(self.priced)["body"]["contents"]
+        ]
+        detail_lines = _offer_detail_lines(self.priced)
+        self.assertEqual(tuple(bubble_texts), detail_lines)
+
+    def test_status_bubble_is_a_plain_annotation_bubble(self) -> None:
+        bubble = build_status_bubble("⚠️ 部分航線未能完成查價：TPE ⇄ HND。")
+        self.assertEqual(bubble["type"], "bubble")
+        self.assertEqual(
+            bubble["body"]["contents"][0]["text"],
+            "⚠️ 部分航線未能完成查價：TPE ⇄ HND。",
+        )
+        self.assertNotIn("header", bubble)
+        self.assertNotIn("footer", bubble)
+
+    def test_carousel_wraps_bubbles_in_a_carousel_container(self) -> None:
+        carousel = build_offer_carousel(
+            (
+                build_offer_bubble(self.priced),
+                build_status_bubble("⚠️ 部分航線未能完成查價：TPE ⇄ HND。"),
+            )
+        )
+        self.assertEqual(carousel["type"], "carousel")
+        self.assertEqual(len(carousel["contents"]), 2)
+        self.assertEqual(carousel["contents"][0]["type"], "bubble")
+
+    def test_alt_text_names_the_region_count_and_lowest_price(self) -> None:
+        other = make_priced(make_offer(destination="KIX", total_price=Decimal("12000")))
+        alt = carousel_alt_text("日本", (self.priced, other))
+        self.assertEqual(alt, "日本低價機票提醒：2 筆，最低 NT$10,000")
+
+    def test_bubble_stays_small_enough_for_an_eight_page_carousel(self) -> None:
+        start = date(2027, 1, 10)
+        bubbles = tuple(
+            build_offer_bubble(
+                make_priced(
+                    make_offer(
+                        total_price=Decimal(str(8000 + index)),
+                        departure_date=start + timedelta(days=index),
+                        return_date=start + timedelta(days=index + 5),
+                    )
+                )
+            )
+            for index in range(9)
+        )
+        serialized = len(json.dumps(build_offer_carousel(bubbles), ensure_ascii=False))
+        self.assertLess(serialized, LINE_MAX_FLEX_JSON_BYTES)
 
 
 if __name__ == "__main__":
