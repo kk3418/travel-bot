@@ -248,11 +248,15 @@ class TravelBotService:
                 deliverable.append(priced)
 
         result_messages: list[tuple[int, OutboundMessage]] = []
-        delivered_airports = frozenset(
-            priced.offer.destination.upper() for priced in deliverable
+        # Airports of every candidate offer, including pages skipped as
+        # oversized: those locations participated in the batch, so their
+        # route failures belong on the region carousel's status bubble —
+        # the status-text loop below skips them via the same set.
+        participating_airports = frozenset(
+            priced.offer.destination.upper() for priced in offers
         )
         annotations = self._region_failure_annotations(
-            outcome.route_results, delivered_airports
+            outcome.route_results, participating_airports
         )
         for region, region_offers in self._group_offers_by_region(
             tuple(deliverable)
@@ -279,14 +283,12 @@ class TravelBotService:
 
         status_messages: list[OutboundMessage] = []
         if include_status:
-            candidate_airports = {
-                priced.offer.destination.upper() for priced in offers
-            }
             for _, name, results in self._location_groups(outcome.route_results):
                 airports = {result.destination.upper() for result in results}
-                if candidate_airports & airports:
-                    # The location contributed a page (or its page was skipped
-                    # as oversized); no separate status text for it.
+                if participating_airports & airports:
+                    # The location participated in the batch (its page was
+                    # delivered, or skipped as oversized); no separate status
+                    # text for it — failures already ride the region bubble.
                     continue
                 if any(result.status == "ok" for result in results):
                     status_messages.append(
@@ -372,14 +374,17 @@ class TravelBotService:
     def _region_failure_annotations(
         self,
         route_results: tuple[RouteSearchResult, ...],
-        delivered_airports: frozenset[str],
+        participating_airports: frozenset[str],
     ) -> dict[str, str]:
         """Per-region ⚠️ annotation lines for failed routes (error/quota only;
         unsupported routes stay silent).
 
-        Only locations that contributed a page to the region's carousel are
-        annotated there; a location without pages reports its failures
-        through its own status text, so each failure surfaces exactly once.
+        Only locations that participated in the batch are annotated there —
+        they contributed a page, or their page was skipped as oversized (the
+        status-text loop skips those locations through the same airport set,
+        so their failures surface exactly once, on the bubble). A location
+        without any candidate offer reports its failures through its own
+        status text instead.
         """
         details_by_region: dict[str, list[str]] = {}
         for result in route_results:
@@ -389,7 +394,7 @@ class TravelBotService:
             if destination_id is None:
                 continue
             destination = self.settings.destinations[destination_id]
-            if not delivered_airports.intersection(destination.airports):
+            if not participating_airports.intersection(destination.airports):
                 continue
             region = destination.region
             route = f"{result.origin.upper()} ⇄ {result.destination.upper()}"
