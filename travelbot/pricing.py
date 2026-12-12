@@ -5,16 +5,14 @@ from decimal import Decimal, ROUND_HALF_UP
 from urllib.parse import parse_qs, urlparse
 
 from .config import ExchangeRate, Monitor, Settings
-from .constants import LINE_MAX_TEXT_UNITS, utf16_code_units
 from .models import (
     DailyPriceItinerary,
-    OutboundMessage,
     PricedOffer,
     SearchRequest,
 )
 
 RATE_MAX_AGE_DAYS = 30
-OVERSIZED_OFFER_WARNING = "{count} 筆每日價格因完整訊息／訂票連結超過 LINE 長度限制，已略過並留待下次搜尋。"
+OVERSIZED_OFFER_WARNING = "{count} 筆每日價格因訂票連結超過 LINE 長度限制，已略過並留待下次搜尋。"
 JAPAN_REGION = "日本"
 AUTO_MONITOR_PREFIX = "auto-"
 # Kept only so synthesized monitors satisfy the Monitor shape; offer filtering
@@ -214,7 +212,11 @@ def _format_amount(amount: Decimal, currency: str, twd: int) -> str:
     return f"{normalized}（約 NT${twd:,}）"
 
 
-def format_offer_text(priced: PricedOffer) -> str:
+def _offer_detail_lines(priced: PricedOffer) -> tuple[str, ...]:
+    """Shared offer fields: route/airline, per-direction amounts, reference
+    total, disclaimer, and source timestamp. The Flex bubble is built from
+    these lines in production; `format_offer_text` renders the same lines as
+    the legacy text layout that tests use as the parity reference."""
     offer = priced.offer
     outbound = _format_amount(
         offer.outbound_amount, offer.outbound_currency, priced.outbound_twd
@@ -222,15 +224,107 @@ def format_offer_text(priced: PricedOffer) -> str:
     inbound = _format_amount(
         offer.inbound_amount, offer.inbound_currency, priced.inbound_twd
     )
+    return (
+        f"{offer.origin.upper()} ⇄ {offer.destination.upper()}｜{offer.airline}",
+        f"去程 {offer.departure_date.isoformat()}｜{outbound}",
+        f"回程 {offer.return_date.isoformat()}｜{inbound}",
+        f"每日價格參考合計 NT${priced.reference_total_twd:,}",
+        "每日價格指標，未確認含稅與可售總價",
+        f"來源：{offer.source}｜查詢：{offer.queried_at.isoformat()}",
+    )
+
+
+def format_offer_text(priced: PricedOffer) -> str:
+    """Legacy text layout, kept as the parity reference for tests.
+
+    Production messages are Flex bubbles built from the same detail lines;
+    nothing on the send path renders this layout anymore.
+    """
     return "\n".join(
         (
             "✈️ 每日價格指標（已查證直飛航線）：",
-            f"{offer.origin.upper()} ⇄ {offer.destination.upper()}｜{offer.airline}",
-            f"去程 {offer.departure_date.isoformat()}｜{outbound}",
-            f"回程 {offer.return_date.isoformat()}｜{inbound}",
-            f"每日價格參考合計 NT${priced.reference_total_twd:,}",
-            "每日價格指標，未確認含稅與可售總價",
-            f"來源：{offer.source}｜查詢：{offer.queried_at.isoformat()}",
-            f"訂票連結（航空公司官網）：{offer.booking_url}",
+            *_offer_detail_lines(priced),
+            f"訂票連結（航空公司官網）：{priced.offer.booking_url}",
         )
     )
+
+
+def _bubble_text(text: str, **options: object) -> dict[str, object]:
+    return {"type": "text", "text": text, "wrap": True, **options}
+
+
+def build_offer_bubble(priced: PricedOffer) -> dict[str, object]:
+    """One Flex bubble per offer, carrying every text-layout field; the booking
+    link becomes a footer button instead of a text line."""
+    (
+        route_airline,
+        outbound_line,
+        inbound_line,
+        total_line,
+        disclaimer,
+        source_line,
+    ) = _offer_detail_lines(priced)
+    return {
+        "type": "bubble",
+        "header": {
+            "type": "box",
+            "layout": "vertical",
+            "contents": [
+                _bubble_text("✈️ 每日價格指標", weight="bold", size="lg"),
+            ],
+        },
+        "body": {
+            "type": "box",
+            "layout": "vertical",
+            "spacing": "sm",
+            "contents": [
+                _bubble_text(route_airline, weight="bold"),
+                _bubble_text(outbound_line),
+                _bubble_text(inbound_line),
+                _bubble_text(total_line, weight="bold"),
+                _bubble_text(disclaimer, size="xs", color="#999999"),
+                _bubble_text(source_line, size="xs", color="#999999"),
+            ],
+        },
+        "footer": {
+            "type": "box",
+            "layout": "vertical",
+            "contents": [
+                {
+                    "type": "button",
+                    "style": "primary",
+                    "action": {
+                        "type": "uri",
+                        "label": "前往官網訂票",
+                        "uri": priced.offer.booking_url,
+                    },
+                }
+            ],
+        },
+    }
+
+
+def build_status_bubble(text: str) -> dict[str, object]:
+    """Non-ticket trailing bubble for annotations that travel with a carousel
+    (partial route failures) instead of a separate text message."""
+    return {
+        "type": "bubble",
+        "body": {
+            "type": "box",
+            "layout": "vertical",
+            "contents": [_bubble_text(text, size="xs", color="#999999")],
+        },
+    }
+
+
+def build_offer_carousel(
+    bubbles: tuple[dict[str, object], ...],
+) -> dict[str, object]:
+    return {"type": "carousel", "contents": list(bubbles)}
+
+
+def carousel_alt_text(region: str, offers: tuple[PricedOffer, ...]) -> str:
+    """Notification-list text for a region carousel; LINE allows 1,500 chars
+    and the LINE client enforces that limit before sending."""
+    lowest = offers[0].reference_total_twd
+    return f"{region}低價機票提醒：{len(offers)} 筆，最低 NT${lowest:,}"

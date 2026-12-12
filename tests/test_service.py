@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import unittest
 from dataclasses import replace
@@ -10,9 +11,21 @@ from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from tests.helpers import FakeFlightProvider, FakeLineClient, make_offer, make_settings
+from tests.helpers import (
+    FakeFlightProvider,
+    FakeLineClient,
+    make_offer,
+    make_priced,
+    make_settings,
+    message_text_content,
+)
 from travelbot.config import Destination, Settings
-from travelbot.models import OutboundMessage, RouteSearchResult
+from travelbot.constants import (
+    CAROUSEL_MAX_PAGES,
+    LINE_MAX_FLEX_JSON_BYTES,
+    LINE_MAX_URI_CHARS,
+)
+from travelbot.models import OutboundMessage, PricedOffer, RouteSearchResult, SearchOutcome
 from travelbot.pricing import offer_identity
 from travelbot.provider import UnconfiguredFlightProvider
 from travelbot.service import (
@@ -27,10 +40,12 @@ from travelbot.tigerair import build_booking_url
 def overlong_url(
     departure_date=date(2027, 1, 10), return_date=date(2027, 1, 15)
 ) -> str:
+    # Exceeds the 10,000-character uri-action limit, which is the only LINE
+    # length limit a bubble page still faces.
     return (
         build_booking_url("TPE", "NRT", departure_date, return_date)
         + "#"
-        + ("x" * 6000)
+        + ("x" * (LINE_MAX_URI_CHARS + 1))
     )
 
 
@@ -57,6 +72,26 @@ def locations_settings(root: Path, airports: tuple[str, ...]) -> Settings:
         )
         for index, airport in enumerate(airports)
     }
+    settings = make_settings(root, monitors=())
+    return replace(settings, destinations=destinations, monitors=())
+
+
+def multi_region_settings(
+    root: Path, regions: tuple[tuple[str, tuple[str, ...]], ...]
+) -> Settings:
+    """Settings with locations spread over several regions (no monitors)."""
+    destinations: dict[str, Destination] = {}
+    index = 0
+    for region, airports in regions:
+        for airport in airports:
+            destination_id = f"loc{index}"
+            destinations[destination_id] = Destination(
+                id=destination_id,
+                name=f"地點{index}",
+                region=region,
+                airports=(airport,),
+            )
+            index += 1
     settings = make_settings(root, monitors=())
     return replace(settings, destinations=destinations, monitors=())
 
@@ -144,8 +179,9 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         result = await self.service(FakeFlightProvider((higher, lower))).run_daily_search(self.now)
         self.assertEqual(result.status, "notified")
         self.assertEqual(result.matches, 1)
-        self.assertIn("NT$10,000", self.line.pushes[0][1])
-        self.assertNotIn("NT$11,000", self.line.pushes[0][1])
+        content = message_text_content(self.line.pushes[0][1])
+        self.assertIn("NT$10,000", content)
+        self.assertNotIn("NT$11,000", content)
 
     async def test_immediate_query_compares_airports_within_one_location(self) -> None:
         hnd = make_offer(
@@ -164,16 +200,25 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         provider = FakeFlightProvider((nrt, hnd, kix))
         service = self.service(provider)
         await service.handle_immediate_query("reply-token", "U-requester", 5)
-        texts = self.line.reply_requests[0][1]
-        self.assertEqual(len(texts), 4)
-        self.assertEqual(sum("每日價格參考合計" in text for text in texts), 2)
-        self.assertNotIn("NT$11,000", "\n".join(texts))
-        tokyo_texts = [text for text in texts if "HND" in text]
-        self.assertEqual(len(tokyo_texts), 1)
-        self.assertIn("NT$8,000", tokyo_texts[0])
-        self.assertTrue(any("NT$9,000" in text and "KIX" in text for text in texts))
+        messages = self.line.reply_requests[0][1]
+        self.assertEqual(len(messages), 3)
+        carousel = messages[0]
+        self.assertIsNotNone(carousel.flex)
+        content = message_text_content(carousel)
+        self.assertEqual(
+            sum("每日價格參考合計" in message_text_content(message) for message in messages),
+            1,
+        )
+        self.assertNotIn("NT$11,000", content)
+        self.assertIn("HND", content)
+        self.assertIn("NT$8,000", content)
+        self.assertTrue(any("NT$9,000" in message_text_content(m) and "KIX" in message_text_content(m) for m in messages))
+        self.assertEqual(
+            sum("查無符合條件的機票" in message_text_content(message) for message in messages),
+            2,
+        )
 
-    async def test_each_location_gets_exactly_one_lowest_price_message(self) -> None:
+    async def test_each_location_gets_exactly_one_lowest_price_page(self) -> None:
         airports = ("NRT", "KIX", "FUK")
         settings = locations_settings(Path(self.temp_dir.name), airports)
         offers = tuple(
@@ -200,14 +245,21 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
             clock=lambda: self.now,
         )
         await service.handle_immediate_query("reply-token", "U-requester", 5)
-        texts = self.line.reply_requests[0][1]
-        self.assertEqual(len(texts), 3)
+        messages = self.line.reply_requests[0][1]
+        self.assertEqual(len(messages), 1)
+        carousel = messages[0]
+        self.assertIsNotNone(carousel.flex)
+        pages = carousel.flex["contents"]
+        self.assertEqual(len(pages), 3)
         for airport, cheap in zip(airports, ("NT$7,000", "NT$7,100", "NT$7,200")):
-            matching = [text for text in texts if airport in text]
+            matching = [
+                page for page in pages
+                if airport in str(page)
+            ]
             self.assertEqual(len(matching), 1)
-            self.assertIn(cheap, matching[0])
+            self.assertIn(cheap, str(matching[0]))
 
-    async def test_daily_push_sends_one_message_per_location_in_batches_of_five(self) -> None:
+    async def test_daily_push_groups_a_region_into_one_carousel_and_records_all_pages(self) -> None:
         airports = ("NRT", "KIX", "FUK", "OKA", "CTS", "NGO")
         settings = locations_settings(Path(self.temp_dir.name), airports)
         offers = tuple(
@@ -223,7 +275,10 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         first = await service.run_daily_search(self.now)
         self.assertEqual(first.status, "notified")
         self.assertEqual(first.matches, 6)
-        self.assertEqual([len(messages) for _, messages in self.line.push_requests], [5, 1])
+        self.assertEqual([len(messages) for _, messages in self.line.push_requests], [1])
+        pushed = self.line.pushes[0][1]
+        self.assertIsNotNone(pushed.flex)
+        self.assertEqual(len(pushed.flex["contents"]), 6)
         self.assertTrue(
             all(
                 self.store.lowest_notified_price(offer_identity(offer)) is not None
@@ -232,9 +287,33 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         second = await service.run_daily_search(self.now.replace(day=10))
         self.assertEqual(second.status, "no_new_offers")
-        self.assertEqual(len(self.line.pushes), 6)
+        self.assertEqual(len(self.line.pushes), 1)
 
-    async def test_daily_push_sends_only_each_location_lowest_price(self) -> None:
+    async def test_region_with_more_than_eight_pages_splits_without_loss_or_duplication(self) -> None:
+        airports = tuple(f"AP{index:02d}" for index in range(9))
+        settings = locations_settings(Path(self.temp_dir.name), airports)
+        offers = tuple(
+            make_offer(
+                destination=airport,
+                total_price=Decimal(str(6000 + index * 100)),
+            )
+            for index, airport in enumerate(airports)
+        )
+        service = TravelBotService(
+            settings, FakeFlightProvider(offers), self.line, self.store, clock=lambda: self.now
+        )
+        result = await service.run_daily_search(self.now)
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(result.matches, 9)
+        self.assertEqual(len(self.line.pushes), 2)
+        first, second = (message for _, message in self.line.pushes)
+        self.assertLessEqual(len(first.flex["contents"]), CAROUSEL_MAX_PAGES)
+        self.assertLessEqual(len(second.flex["contents"]), CAROUSEL_MAX_PAGES)
+        combined = str(first.flex["contents"]) + str(second.flex["contents"])
+        for offer in offers:
+            self.assertEqual(combined.count(offer.booking_url), 1)
+
+    async def test_daily_push_sends_only_each_location_lowest_price_page(self) -> None:
         airports = ("NRT", "KIX")
         settings = locations_settings(Path(self.temp_dir.name), airports)
         offers = (
@@ -253,10 +332,11 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         result = await service.run_daily_search(self.now)
         self.assertEqual(result.status, "notified")
         self.assertEqual(result.matches, 2)
-        self.assertEqual(len(self.line.pushes), 2)
-        self.assertIn("NT$8,000", self.line.pushes[0][1])
-        self.assertNotIn("NT$10,000", self.line.pushes[0][1])
-        self.assertIn("NT$9,000", self.line.pushes[1][1])
+        self.assertEqual(len(self.line.pushes), 1)
+        content = message_text_content(self.line.pushes[0][1])
+        self.assertIn("NT$8,000", content)
+        self.assertNotIn("NT$10,000", content)
+        self.assertIn("NT$9,000", content)
         self.assertIsNone(self.store.lowest_notified_price(offer_identity(offers[0])))
 
     async def test_overlong_booking_link_is_not_pushed_or_recorded(self) -> None:
@@ -285,10 +365,10 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("Skipped 1" in message for message in captured.output))
 
     async def test_failed_scheduled_push_batch_stops_and_retries_unsent_offers(self) -> None:
-        airports = ("NRT", "KIX", "FUK", "OKA", "CTS", "NGO", "SDJ")
+        airports = tuple(f"AP{index:02d}" for index in range(41))
         settings = locations_settings(Path(self.temp_dir.name), airports)
         offers = tuple(
-            make_offer(destination=airport, total_price=Decimal(str(6000 + index * 1000)))
+            make_offer(destination=airport, total_price=Decimal(str(6000 + index * 100)))
             for index, airport in enumerate(airports)
         )
         provider = FakeFlightProvider(offers)
@@ -298,24 +378,22 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         first = await service.run_daily_search(self.now)
         self.assertEqual(first.status, "delivery_error")
+        # Forty-one pages split into six carousels; the first request carries
+        # five messages (forty pages) and is recorded, the second request
+        # fails and its page stays pending for the next run.
         self.assertEqual(len(self.line.pushes), 5)
         self.assertTrue(
             all(
                 self.store.lowest_notified_price(offer_identity(offer)) is not None
-                for offer in offers[:5]
+                for offer in offers[:40]
             )
         )
-        self.assertTrue(
-            all(
-                self.store.lowest_notified_price(offer_identity(offer)) is None
-                for offer in offers[5:]
-            )
-        )
+        self.assertIsNone(self.store.lowest_notified_price(offer_identity(offers[40])))
         self.line.fail_push_request_at = None
         retry = await service.run_daily_search(self.now.replace(day=10))
         self.assertEqual(retry.status, "notified")
-        self.assertEqual(retry.matches, 2)
-        self.assertEqual(len(self.line.pushes), 7)
+        self.assertEqual(retry.matches, 1)
+        self.assertEqual(len(self.line.pushes), 6)
 
     async def test_manual_query_sends_one_message_per_location_and_schedule_dedupes(self) -> None:
         offers = offer_series(7)
@@ -324,10 +402,14 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         await service.handle_immediate_query("reply-token", "U-requester", 5)
         self.assertEqual([len(messages) for _, messages in self.line.reply_requests], [4])
         self.assertEqual(self.line.push_requests, [])
-        self.assertIn("NT$6,000", self.line.replies[0][1])
-        self.assertNotIn("NT$7,000", self.line.replies[0][1])
+        messages = self.line.reply_requests[0][1]
+        self.assertIn("NT$6,000", message_text_content(messages[0]))
+        self.assertNotIn("NT$7,000", message_text_content(messages[0]))
         self.assertEqual(
-            sum("查無符合條件的機票" in text for _, texts in self.line.reply_requests for text in texts),
+            sum(
+                "查無符合條件的機票" in message_text_content(message)
+                for message in messages
+            ),
             3,
         )
         self.assertEqual(
@@ -344,9 +426,10 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         await service.handle_immediate_query("reply-1", "U-requester", 5)
         await service.handle_immediate_query("reply-2", "U-requester", 5)
         self.assertEqual(len(self.line.reply_requests), 2)
-        for _, texts in self.line.reply_requests:
-            self.assertTrue(any("每日價格參考合計" in text for text in texts))
-            self.assertTrue(any("查無符合條件的機票" in text for text in texts))
+        for _, messages in self.line.reply_requests:
+            contents = [message_text_content(message) for message in messages]
+            self.assertTrue(any("每日價格參考合計" in content for content in contents))
+            self.assertTrue(any("查無符合條件的機票" in content for content in contents))
 
     async def test_manual_query_skips_oversized_lowest_without_recording_it(self) -> None:
         oversized = make_offer(total_price=Decimal("3000"), booking_url=overlong_url())
@@ -358,10 +441,11 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.service(FakeFlightProvider((oversized, deliverable))).handle_immediate_query(
             "reply-token", "U-requester", 5
         )
-        texts = self.line.reply_requests[0][1]
-        self.assertEqual(len(texts), 4)
-        self.assertTrue(any("1 筆每日價格" in text and "已略過" in text for text in texts))
-        self.assertTrue(all("2027-01-11" not in text for text in texts))
+        messages = self.line.reply_requests[0][1]
+        self.assertEqual(len(messages), 4)
+        contents = [message_text_content(message) for message in messages]
+        self.assertTrue(any("1 筆每日價格" in content and "已略過" in content for content in contents))
+        self.assertTrue(all("2027-01-11" not in content for content in contents))
         self.assertIsNone(self.store.lowest_notified_price(offer_identity(oversized)))
         self.assertIsNone(self.store.lowest_notified_price(offer_identity(deliverable)))
 
@@ -381,16 +465,22 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         self.line.fail_reply_request_at = 1
         with patch("travelbot.service.REPLY_TIMEOUT_SECONDS", 0):
             await self.service(provider).handle_immediate_query("reply-token", "U-requester", 5)
-        self.assertEqual(self.line.reply_requests, [("reply-token", ("查詢中，完成後會再傳送結果。",))])
+        ack = self.line.reply_requests[0]
+        self.assertEqual(ack[0], "reply-token")
+        self.assertEqual(len(ack[1]), 1)
+        self.assertEqual(ack[1][0].text, "查詢中，完成後會再傳送結果。")
         self.assertEqual(self.line.push_requests, [])
         self.assertIsNone(self.store.lowest_notified_price(offer_identity(provider.offers[0])))
 
     async def test_slow_query_pushes_all_results_in_batches_after_one_ack(self) -> None:
-        airports = ("NRT", "KIX", "FUK", "OKA", "CTS", "NGO", "SDJ")
+        airports = ("NRT", "KIX", "FUK", "OKA", "CTS", "NGO", "SDJ", "MMB", "AOJ")
         settings = locations_settings(Path(self.temp_dir.name), airports)
         offers = tuple(
-            make_offer(destination=airport, total_price=Decimal(str(1000 + index * 100)))
-            for index, airport in enumerate(airports)
+            make_offer(
+                destination=airport,
+                total_price=Decimal(str(1000 + index * 100)),
+            )
+            for index, airport in enumerate(airports[:3])
         )
         service = TravelBotService(
             settings,
@@ -403,7 +493,11 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
             await service.handle_immediate_query(
                 "reply-token", "U-requester", 5
             )
-        self.assertEqual(self.line.reply_requests, [("reply-token", ("查詢中，完成後會再傳送結果。",))])
+        ack = self.line.reply_requests[0]
+        self.assertEqual(ack[0], "reply-token")
+        self.assertEqual(len(ack[1]), 1)
+        self.assertEqual(ack[1][0].text, "查詢中，完成後會再傳送結果。")
+        # One carousel (three pages) plus six no-result status texts chunked 5/2.
         self.assertEqual([len(messages) for _, messages in self.line.push_requests], [5, 2])
         self.assertTrue(
             all(
@@ -413,7 +507,7 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_failed_immediate_push_batch_stops_and_keeps_unsent_results(self) -> None:
-        airports = tuple(f"AP{index:02d}" for index in range(11))
+        airports = tuple(f"AP{index:02d}" for index in range(41))
         settings = locations_settings(Path(self.temp_dir.name), airports)
         offers = tuple(
             make_offer(destination=airport, total_price=Decimal(str(1000 + index * 100)))
@@ -426,19 +520,22 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
             self.store,
             clock=lambda: self.now,
         )
-        self.line.fail_push_request_at = 2
+        # Forty-one pages split into six carousels; the reply carries the first
+        # five messages (forty pages), the sixth message fails to push and its
+        # page stays unrecorded.
+        self.line.fail_push_request_at = 1
         await service.handle_immediate_query(
             "reply-token", "U-requester", 5
         )
         self.assertEqual(len(self.line.replies), 5)
-        self.assertEqual(len(self.line.pushes), 5)
+        self.assertEqual(len(self.line.pushes), 0)
         self.assertTrue(
             all(
                 self.store.lowest_notified_price(offer_identity(offer)) is not None
-                for offer in offers[:10]
+                for offer in offers[:40]
             )
         )
-        self.assertIsNone(self.store.lowest_notified_price(offer_identity(offers[10])))
+        self.assertIsNone(self.store.lowest_notified_price(offer_identity(offers[40])))
 
     async def test_mixed_route_failure_preserves_success_and_records_route_details(self) -> None:
         offer = make_offer()
@@ -462,20 +559,21 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         outcome = await service.search(5)
         self.assertEqual(outcome.status, "results")
         self.assertEqual(len(outcome.offers), 1)
-        texts = tuple(message.text for message in service.format_outcome_messages(outcome))
-        self.assertEqual(len(texts), 4)
+        messages = service.format_outcome_messages(outcome)
+        self.assertEqual(len(messages), 4)
+        contents = [message_text_content(message) for message in messages]
         self.assertEqual(
-            sum("每日價格參考合計" in text for text in texts),
+            sum("每日價格參考合計" in content for content in contents),
             1,
         )
         self.assertTrue(
             any(
-                "每日價格參考合計" in text and "TPE ⇄ HND：來源錯誤" in text
-                for text in texts
+                "每日價格參考合計" in content and "TPE ⇄ HND：來源錯誤" in content
+                for content in contents
             ),
-            "route failure annotation must merge into the same location message",
+            "route failure annotation must ride along inside the region carousel",
         )
-        self.assertFalse(any("尚無可用查價來源" in text for text in texts))
+        self.assertFalse(any("尚無可用查價來源" in content for content in contents))
         scheduled = await service.run_daily_search(self.now)
         self.assertEqual(scheduled.status, "notified_partial")
         self.assertEqual(len(self.line.pushes), 1)
@@ -542,6 +640,298 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
                 "沖繩：查無符合條件的機票。",
             ),
         )
+
+
+class RegionCarouselCompositionTests(unittest.IsolatedAsyncioTestCase):
+    """Direct composition checks for region grouping, ordering and splitting.
+
+    The live search only covers Japan today, so multi-region behavior is
+    verified at the composer level with crafted outcomes.
+    """
+
+    async def asyncSetUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        root = Path(self.temp_dir.name)
+        self.settings = multi_region_settings(
+            root,
+            (
+                ("日本", ("NRT", "KIX")),
+                ("韓國", ("PUS",)),
+            ),
+        )
+        self.store = NotificationStore(root / "state.sqlite3")
+        self.line = FakeLineClient()
+        self.service = TravelBotService(
+            self.settings,
+            FakeFlightProvider(),
+            self.line,
+            self.store,
+            clock=lambda: datetime(2026, 12, 9, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")),
+        )
+
+    async def asyncTearDown(self) -> None:
+        self.store.close()
+        self.temp_dir.cleanup()
+
+    def priced(self, *, destination: str, total: int) -> PricedOffer:
+        return make_priced(make_offer(destination=destination, total_price=Decimal(str(total))))
+
+    def compose(self, offers, route_results=()):
+        outcome = SearchOutcome(
+            status="results", offers=tuple(offers), route_results=tuple(route_results)
+        )
+        return self.service._compose_region_carousels(
+            outcome, tuple(offers), include_status=True
+        )
+
+    async def test_each_region_gets_one_carousel_ordered_by_lowest_price(self) -> None:
+        offers = (
+            self.priced(destination="NRT", total=8000),
+            self.priced(destination="KIX", total=5000),
+            self.priced(destination="PUS", total=6000),
+        )
+        result, _, _ = self.compose(offers)
+        messages = [message for _, message in sorted(result, key=lambda item: item[0])]
+        self.assertEqual(len(messages), 2)
+        self.assertIsNotNone(messages[0].flex)
+        self.assertIsNotNone(messages[1].flex)
+        # Japan's cheapest (NT$5,000) sorts before Korea (NT$6,000).
+        self.assertIn("NT$5,000", message_text_content(messages[0]))
+        self.assertIn("韓國", message_text_content(messages[1]))
+
+    async def test_region_pages_are_cheapest_first(self) -> None:
+        offers = (
+            self.priced(destination="NRT", total=8000),
+            self.priced(destination="KIX", total=5000),
+        )
+        result, _, _ = self.compose(offers)
+        (message,) = (message for _, message in result)
+        pages = message.flex["contents"]
+        self.assertIn("NT$5,000", str(pages[0]))
+        self.assertIn("NT$8,000", str(pages[1]))
+
+    async def test_no_offer_appears_in_two_messages(self) -> None:
+        offers = (
+            self.priced(destination="NRT", total=8000),
+            self.priced(destination="KIX", total=5000),
+            self.priced(destination="PUS", total=6000),
+        )
+        result, _, _ = self.compose(offers)
+        combined = "".join(str(message.flex["contents"]) for _, message in result)
+        for priced in offers:
+            self.assertEqual(combined.count(priced.offer.booking_url), 1)
+        total_pages = sum(len(message.flex["contents"]) for _, message in result)
+        self.assertEqual(total_pages, 3)
+
+    async def test_region_failure_annotation_rides_inside_the_region_carousel(self) -> None:
+        # One location serving both NRT and KIX (like Tokyo with two airports)
+        # plus a Korea location: the KIX route failure rides the region
+        # carousel because its location contributed a page, while the Korea
+        # failure (no carousel for that region) stays a status text.
+        settings = make_settings(Path(self.temp_dir.name), monitors=())
+        settings = replace(
+            settings,
+            destinations={
+                "loc0": Destination("loc0", "東京", "日本", ("NRT", "KIX")),
+                "loc2": Destination("loc2", "釜山", "韓國", ("PUS",)),
+            },
+            monitors=(),
+        )
+        service = TravelBotService(
+            settings,
+            FakeFlightProvider(),
+            self.line,
+            self.store,
+            clock=lambda: datetime(2026, 12, 9, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")),
+        )
+        offers = (self.priced(destination="NRT", total=5000),)
+        route_results = (
+            RouteSearchResult("m0", "TPE", "NRT", "ok", (offers[0].offer,)),
+            RouteSearchResult("m0", "TPE", "KIX", "error", error_message="boom"),
+            RouteSearchResult("m1", "TPE", "PUS", "error", error_message="boom"),
+        )
+        outcome = SearchOutcome(
+            status="results", offers=offers, route_results=route_results
+        )
+        result, status_messages, _ = service._compose_region_carousels(
+            outcome, offers, include_status=True
+        )
+        (message,) = (message for _, message in result)
+        bubbles = message.flex["contents"]
+        self.assertIn("TPE ⇄ KIX：來源錯誤", str(bubbles[-1]))
+        self.assertIn("⚠️ 部分航線未能完成查價", str(bubbles[-1]))
+        self.assertNotIn("PUS", str(bubbles[-1]))
+        # The Korea location has no carousel, so its failure stays a status text.
+        self.assertTrue(
+            any("來源錯誤" in message.text for message in status_messages)
+        )
+
+    async def test_location_without_pages_reports_its_failure_only_as_status_text(self) -> None:
+        # Osaka failed entirely and has no page in the Japan carousel; its
+        # failure must surface exactly once, through its own status text —
+        # not duplicated inside the region carousel's status bubble.
+        offers = (self.priced(destination="NRT", total=5000),)
+        route_results = (
+            RouteSearchResult("loc0", "TPE", "NRT", "ok", (offers[0].offer,)),
+            RouteSearchResult("loc1", "TPE", "KIX", "error", error_message="boom"),
+        )
+        result, status_messages, _ = self.compose(offers, route_results)
+        (message,) = (message for _, message in result)
+        pages = message.flex["contents"]
+        self.assertEqual(len(pages), 1)
+        self.assertNotIn("KIX", str(pages))
+        self.assertNotIn("⚠️", str(pages))
+        self.assertEqual(len(status_messages), 1)
+        self.assertIn("TPE ⇄ KIX：來源錯誤", status_messages[0].text)
+
+    async def test_location_whose_only_page_is_oversized_reports_failure_on_the_bubble(self) -> None:
+        # Osaka's only offer exists but its booking link is too long to send,
+        # and its route also failed. The failure must surface exactly once —
+        # on the region carousel's status bubble, not zero times (the location
+        # participated, so the status-text loop skips it). Tokyo's page keeps
+        # the region's carousel alive.
+        deliverable = self.priced(destination="NRT", total=5000)
+        oversized = make_priced(
+            make_offer(
+                destination="KIX",
+                departure_date=date(2027, 1, 12),
+                return_date=date(2027, 1, 17),
+                total_price=Decimal("4000"),
+                booking_url=build_booking_url(
+                    "TPE",
+                    "KIX",
+                    date(2027, 1, 12),
+                    date(2027, 1, 17),
+                )
+                + "#"
+                + ("x" * (LINE_MAX_URI_CHARS + 1)),
+            )
+        )
+        settings = make_settings(Path(self.temp_dir.name), monitors=())
+        settings = replace(
+            settings,
+            destinations={
+                "tokyo": Destination("tokyo", "東京", "日本", ("NRT",)),
+                "osaka": Destination("osaka", "大阪", "日本", ("KIX",)),
+            },
+            monitors=(),
+        )
+        service = TravelBotService(
+            settings,
+            FakeFlightProvider(),
+            self.line,
+            self.store,
+            clock=lambda: datetime(2026, 12, 9, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")),
+        )
+        offers = (deliverable, oversized)
+        route_results = (
+            RouteSearchResult("m0", "TPE", "NRT", "ok", (deliverable.offer,)),
+            RouteSearchResult("m1", "TPE", "KIX", "error", error_message="boom"),
+        )
+        outcome = SearchOutcome(
+            status="results", offers=offers, route_results=route_results
+        )
+        result, status_messages, skipped = service._compose_region_carousels(
+            outcome, offers, include_status=True
+        )
+        self.assertEqual(
+            [priced.offer.destination for priced in skipped], ["KIX"]
+        )
+        (message,) = (message for _, message in result)
+        bubbles = message.flex["contents"]
+        self.assertEqual(len(bubbles), 2)
+        self.assertIn("TPE ⇄ KIX：來源錯誤", str(bubbles[-1]))
+        self.assertEqual(status_messages, [])
+
+    async def test_split_region_keeps_its_annotation_on_the_last_carousel(self) -> None:
+
+        airports = tuple(f"JP{index:02d}" for index in range(9))
+        settings = multi_region_settings(
+            Path(self.temp_dir.name), (("日本", airports), ("韓國", ("PUS",)))
+        )
+        service = TravelBotService(
+            settings,
+            FakeFlightProvider(),
+            self.line,
+            self.store,
+            clock=lambda: datetime(2026, 12, 9, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")),
+        )
+        offers = tuple(
+            make_priced(make_offer(destination=airport, total_price=Decimal(str(6000 + index))))
+            for index, airport in enumerate(airports)
+        )
+        outcome = SearchOutcome(status="results", offers=offers)
+        result, _, _ = service._compose_region_carousels(outcome, offers, include_status=False)
+        messages = [message for _, message in sorted(result, key=lambda item: item[0])]
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(len(messages[0].flex["contents"]), 8)
+        self.assertEqual(len(messages[1].flex["contents"]), 1)
+        combined = "".join(str(message.flex["contents"]) for message in messages)
+        for priced in offers:
+            self.assertEqual(combined.count(priced.offer.booking_url), 1)
+
+
+
+    async def test_carousels_split_to_fit_the_flex_json_limit_before_sending(self) -> None:
+        airports = ("NRT", "KIX", "FUK", "OKA", "CTS", "NGO", "SDJ", "MMB")
+        settings = locations_settings(Path(self.temp_dir.name), airports)
+        offers = tuple(
+            make_offer(
+                destination=airport,
+                total_price=Decimal(str(6000 + index * 100)),
+                booking_url=(
+                    build_booking_url(
+                        "TPE", airport, date(2027, 1, 10), date(2027, 1, 15)
+                    )
+                    + "#"
+                    + ("x" * 9000)
+                ),
+            )
+            for index, airport in enumerate(airports)
+        )
+        service = TravelBotService(
+            settings,
+            FakeFlightProvider(offers),
+            self.line,
+            self.store,
+            clock=lambda: datetime(2026, 12, 9, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")),
+        )
+        now = datetime(2026, 12, 9, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+        result = await service.run_daily_search(now)
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(result.matches, 8)
+        messages = [
+            message
+            for _, batch in self.line.push_requests
+            for message in batch
+        ]
+        # Eight ~9 KB pages cannot share one 50 KB carousel: the compose step
+        # must split them into fitting messages instead of letting the LINE
+        # client reject the batch (the fake enforces the same limits now).
+        self.assertGreaterEqual(len(messages), 2)
+        seen_urls: list[str] = []
+        for message in messages:
+            self.assertIsNotNone(message.flex)
+            serialized = json.dumps(message.flex, ensure_ascii=False)
+            self.assertLessEqual(
+                len(serialized.encode("utf-8")), LINE_MAX_FLEX_JSON_BYTES
+            )
+            pages = message.flex["contents"]
+            self.assertLessEqual(len(pages), CAROUSEL_MAX_PAGES)
+            seen_urls.extend(
+                page["footer"]["contents"][0]["action"]["uri"] for page in pages
+            )
+        self.assertEqual(
+            sorted(seen_urls),
+            sorted(offer.booking_url for offer in offers),
+        )
+        self.assertTrue(
+            all(
+                self.store.lowest_notified_price(offer_identity(offer)) is not None
+                for offer in offers
+            )
+        )
+
 
 
 class ExceedsMessageLimitTests(unittest.TestCase):

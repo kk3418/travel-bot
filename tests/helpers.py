@@ -7,8 +7,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from travelbot.config import Destination, ExchangeRate, Monitor, Settings
-from travelbot.line import LineApiError
-from travelbot.models import DailyPriceItinerary, PricedOffer, RouteSearchResult
+from travelbot.line import LineApiError, _message_objects
+from travelbot.models import DailyPriceItinerary, OutboundMessage, PricedOffer, RouteSearchResult
 from travelbot.tigerair import build_booking_url
 
 
@@ -153,33 +153,66 @@ class FakeFlightProvider:
 class FakeLineClient:
     def __init__(self, configured: bool = True) -> None:
         self.configured = configured
-        self.replies: list[tuple[str, str]] = []
-        self.pushes: list[tuple[str, str]] = []
-        self.reply_requests: list[tuple[str, tuple[str, ...]]] = []
-        self.push_requests: list[tuple[str, tuple[str, ...]]] = []
+        self.replies: list[tuple[str, OutboundMessage]] = []
+        self.pushes: list[tuple[str, OutboundMessage]] = []
+        self.reply_requests: list[tuple[str, tuple[OutboundMessage, ...]]] = []
+        self.push_requests: list[tuple[str, tuple[OutboundMessage, ...]]] = []
         self.fail_reply_request_at: int | None = None
         self.fail_push_request_at: int | None = None
         self.reply_event = asyncio.Event()
         self.push_event = asyncio.Event()
 
     async def reply(self, reply_token: str, text: str) -> None:
-        await self.reply_messages(reply_token, (text,))
+        await self.reply_messages(reply_token, (OutboundMessage(text),))
 
-    async def reply_messages(self, reply_token: str, texts: tuple[str, ...]) -> None:
-        self.reply_requests.append((reply_token, texts))
+    async def reply_messages(
+        self, reply_token: str, messages: tuple[OutboundMessage, ...]
+    ) -> None:
+        # Enforce the same limits as the real client (message count, text
+        # length, altText, flex JSON size) so service-level tests cannot
+        # "deliver" messages LINE would reject.
+        _message_objects(messages)
+        self.reply_requests.append((reply_token, messages))
         if self.fail_reply_request_at == len(self.reply_requests):
             self.reply_event.set()
             raise LineApiError("mock reply failure")
-        self.replies.extend((reply_token, text) for text in texts)
+        self.replies.extend((reply_token, message) for message in messages)
         self.reply_event.set()
 
     async def push(self, recipient_id: str, text: str) -> None:
-        await self.push_messages(recipient_id, (text,))
+        await self.push_messages(recipient_id, (OutboundMessage(text),))
 
-    async def push_messages(self, recipient_id: str, texts: tuple[str, ...]) -> None:
-        self.push_requests.append((recipient_id, texts))
+    async def push_messages(
+        self, recipient_id: str, messages: tuple[OutboundMessage, ...]
+    ) -> None:
+        _message_objects(messages)
+        self.push_requests.append((recipient_id, messages))
         if self.fail_push_request_at == len(self.push_requests):
             self.push_event.set()
             raise LineApiError("mock push failure")
-        self.pushes.extend((recipient_id, text) for text in texts)
+        self.pushes.extend((recipient_id, message) for message in messages)
         self.push_event.set()
+
+
+def message_text_content(message: OutboundMessage) -> str:
+    """altText plus every text/label/uri string inside a flex payload.
+
+    Joins them into one string so tests can assert on visible content with
+    plain substring checks, regardless of layout details.
+    """
+    parts: list[str] = [message.text]
+
+    def collect(node: object) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in {"text", "label", "uri"} and isinstance(value, str):
+                    parts.append(value)
+                else:
+                    collect(value)
+        elif isinstance(node, list):
+            for item in node:
+                collect(item)
+
+    if message.flex is not None:
+        collect(message.flex)
+    return " ".join(parts)

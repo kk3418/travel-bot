@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import uvicorn
 
-from tests.helpers import FakeLineClient, make_settings
+from tests.helpers import FakeLineClient, make_settings, message_text_content
 from travelbot.api import create_app
 from travelbot.config import Destination, Monitor, Settings
 from travelbot.service import SOURCE_UNCONFIGURED_MESSAGE, TravelBotService
@@ -274,20 +274,21 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
         texts = await self.send_immediate_query()
 
         self.assertEqual(len(texts), 1)
-        text = texts[0]
-        self.assertNotIn(SOURCE_UNCONFIGURED_MESSAGE, text)
-        self.assertIn("TPE ⇄ KIX｜台灣虎航", text)
-        self.assertIn("去程 2027-01-10｜3,000.00 TWD", text)
-        self.assertIn("回程 2027-01-15｜4,000.00 TWD", text)
-        self.assertIn("每日價格參考合計 NT$7,000", text)
-        self.assertIn("每日價格指標，未確認含稅與可售總價", text)
-        self.assertIn(f"來源：{DAILY_PRICES_SOURCE}", text)
-        self.assertIn(f"查詢：{NOW.isoformat()}", text)
-        self.assertNotIn("查無符合條件的機票", text)
+        message = texts[0]
+        self.assertIsNotNone(message.flex)
+        content = message_text_content(message)
+        self.assertNotIn(SOURCE_UNCONFIGURED_MESSAGE, content)
+        self.assertIn("TPE ⇄ KIX｜台灣虎航", content)
+        self.assertIn("去程 2027-01-10｜3,000.00 TWD", content)
+        self.assertIn("回程 2027-01-15｜4,000.00 TWD", content)
+        self.assertIn("每日價格參考合計 NT$7,000", content)
+        self.assertIn("每日價格指標，未確認含稅與可售總價", content)
+        self.assertIn(f"來源：{DAILY_PRICES_SOURCE}", content)
+        self.assertIn(f"查詢：{NOW.isoformat()}", content)
+        self.assertNotIn("查無符合條件的機票", content)
+        self.assertIn("日本低價機票提醒：1 筆，最低 NT$7,000", message.text)
 
-        url_marker = "訂票連結（航空公司官網）："
-        self.assertIn(url_marker, text)
-        booking_url = text.split(url_marker, 1)[1]
+        booking_url = message.flex["contents"][0]["footer"]["contents"][0]["action"]["uri"]
         parsed = urlparse(booking_url)
         self.assertEqual(parsed.scheme, "https")
         self.assertEqual(parsed.hostname, "booking.tigerairtw.com")
@@ -319,7 +320,7 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
         await self.start_real_server(settings)
 
         texts = await self.send_immediate_query()
-        combined = "\n".join(texts)
+        combined = "\n".join(message_text_content(message) for message in texts)
 
         self.assertEqual(len(texts), 1)
         self.assertIn("TPE ⇄ KIX｜台灣虎航", combined)
@@ -357,7 +358,7 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "notified_partial")
         self.assertEqual(result.matches, 1)
         self.assertEqual(len(self.line.pushes), 1)
-        pushed = self.line.pushes[0][1]
+        pushed = message_text_content(self.line.pushes[0][1])
         self.assertIn("TPE ⇄ KIX｜台灣虎航", pushed)
         self.assertIn("每日價格參考合計 NT$7,000", pushed)
         self.assertIn(
@@ -392,7 +393,7 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(first.status, "notified")
         self.assertEqual(len(self.line.pushes), 1)
-        self.assertIn("每日價格參考合計 NT$7,000", self.line.pushes[0][1])
+        self.assertIn("每日價格參考合計 NT$7,000", message_text_content(self.line.pushes[0][1]))
 
         self.now = first_day + timedelta(days=1)
         second = await self.service.run_daily_search(self.now)
@@ -404,7 +405,7 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
         immediate_texts = await self.send_immediate_query()
 
         self.assertEqual(len(immediate_texts), 1)
-        self.assertIn("每日價格參考合計 NT$7,000", immediate_texts[0])
+        self.assertIn("每日價格參考合計 NT$7,000", message_text_content(immediate_texts[0]))
         self.assertEqual(len(self.line.pushes), 1)
 
         self.upstream.amounts[("TPE", "KIX")] = 2500
@@ -414,7 +415,7 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(third.status, "notified")
         self.assertEqual(len(self.line.pushes), 2)
-        self.assertIn("每日價格參考合計 NT$6,000", self.line.pushes[1][1])
+        self.assertIn("每日價格參考合計 NT$6,000", message_text_content(self.line.pushes[1][1]))
         self.assertEqual(self.store.schedule_status(self.now.date()), "notified")
 
     async def test_ac1_ac2_lowest_price_per_location_from_fallback_monitors(self) -> None:
@@ -433,15 +434,20 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
         texts = await self.send_immediate_query()
 
-        self.assertEqual(len(texts), 2)
-        self.assertIn("TPE ⇄ HND", texts[0])
-        self.assertIn("去程 2026-12-12｜2,000.00 TWD", texts[0])
-        self.assertIn("回程 2026-12-17｜2,500.00 TWD", texts[0])
-        self.assertIn("每日價格參考合計 NT$4,500", texts[0])
-        self.assertIn("TPE ⇄ KIX", texts[1])
-        self.assertIn("每日價格參考合計 NT$7,000", texts[1])
-        self.assertNotIn("TPE ⇄ NRT", "\n".join(texts))
-        self.assertNotIn("查無符合條件的機票", "\n".join(texts))
+        self.assertEqual(len(texts), 1)
+        message = texts[0]
+        self.assertIsNotNone(message.flex)
+        pages = message.flex["contents"]
+        self.assertEqual(len(pages), 2)
+        tokyo_page, osaka_page = str(pages[0]), str(pages[1])
+        self.assertIn("TPE ⇄ HND", tokyo_page)
+        self.assertIn("去程 2026-12-12｜2,000.00 TWD", tokyo_page)
+        self.assertIn("回程 2026-12-17｜2,500.00 TWD", tokyo_page)
+        self.assertIn("每日價格參考合計 NT$4,500", tokyo_page)
+        self.assertIn("TPE ⇄ KIX", osaka_page)
+        self.assertIn("每日價格參考合計 NT$7,000", osaka_page)
+        self.assertNotIn("TPE ⇄ NRT", tokyo_page + osaka_page)
+        self.assertNotIn("查無符合條件的機票", tokyo_page + osaka_page)
         self.assertEqual(
             [call[:2] for call in self.upstream.calls],
             [
@@ -470,10 +476,10 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
         texts = await self.send_immediate_query()
 
         self.assertEqual(len(texts), 2)
-        self.assertIn("TPE ⇄ NRT", texts[0])
-        self.assertIn("每日價格參考合計 NT$7,000", texts[0])
-        self.assertEqual(texts[1], "大阪：查無符合條件的機票。")
-        self.assertNotIn("尚無可用查價來源", "\n".join(texts))
+        self.assertIn("TPE ⇄ NRT", message_text_content(texts[0]))
+        self.assertIn("每日價格參考合計 NT$7,000", message_text_content(texts[0]))
+        self.assertEqual(texts[1].text, "大阪：查無符合條件的機票。")
+        self.assertNotIn("尚無可用查價來源", "\n".join(message_text_content(m) for m in texts))
         self.assertEqual(
             [call[:2] for call in self.upstream.calls],
             [
@@ -492,8 +498,8 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
         first = await self.send_immediate_query()
         second = await self.send_immediate_query()
 
-        self.assertIn("每日價格參考合計 NT$7,000", first[0])
-        self.assertIn("每日價格參考合計 NT$7,000", second[0])
+        self.assertIn("每日價格參考合計 NT$7,000", message_text_content(first[0]))
+        self.assertIn("每日價格參考合計 NT$7,000", message_text_content(second[0]))
         self.assertEqual(len(self.upstream.calls), 4)
         self.assertEqual(self.store.budget_usage(self.now.date()), (4, 2))
 
@@ -509,16 +515,16 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.service.provider = restarted_provider
 
         third = await self.send_immediate_query()
-        self.assertIn("每日價格參考合計 NT$7,000", third[0])
+        self.assertIn("每日價格參考合計 NT$7,000", message_text_content(third[0]))
         self.assertEqual(len(restarted_upstream.calls), 2)
         calls_before_fourth = len(restarted_upstream.calls)
 
         fourth = await self.send_immediate_query()
 
         self.assertEqual(len(fourth), 1)
-        self.assertIn("TPE ⇄ KIX：查價額度已用盡", fourth[0])
-        self.assertNotIn("查無符合條件的機票", fourth[0])
-        self.assertNotIn("每日價格參考合計", fourth[0])
+        self.assertIn("TPE ⇄ KIX：查價額度已用盡", fourth[0].text)
+        self.assertNotIn("查無符合條件的機票", fourth[0].text)
+        self.assertNotIn("每日價格參考合計", fourth[0].text)
         self.assertEqual(len(restarted_upstream.calls), calls_before_fourth)
         self.assertEqual(len(original_upstream.calls), 4)
         self.assertEqual(self.store.budget_usage(self.now.date()), (6, 3))

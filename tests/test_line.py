@@ -9,6 +9,11 @@ import unittest
 import httpx
 
 from travelbot.line import HttpLineClient, LineApiError, verify_signature
+from travelbot.models import OutboundMessage
+
+from tests.helpers import FakeLineClient
+
+EMPTY_CAROUSEL = {"type": "carousel", "contents": []}
 
 
 class LineSignatureTests(unittest.TestCase):
@@ -53,7 +58,10 @@ class LineApiClientTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json={})
 
         client = HttpLineClient("test-token", transport=httpx.MockTransport(handler))
-        await client.push_messages("U-recipient", tuple(f"offer {n}" for n in range(5)))
+        await client.push_messages(
+            "U-recipient",
+            tuple(OutboundMessage(f"offer {n}") for n in range(5)),
+        )
         await client.close()
         self.assertEqual(requests[0].url.path, "/v2/bot/message/push")
         self.assertEqual(len(json.loads(requests[0].read())["messages"]), 5)
@@ -67,7 +75,83 @@ class LineApiClientTests(unittest.IsolatedAsyncioTestCase):
 
         client = HttpLineClient("test-token", transport=httpx.MockTransport(handler))
         with self.assertRaises(LineApiError):
-            await client.push_messages("U-recipient", tuple(f"offer {n}" for n in range(6)))
+            await client.push_messages(
+                "U-recipient",
+                tuple(OutboundMessage(f"offer {n}") for n in range(6)),
+            )
+        await client.close()
+        self.assertEqual(requests, [])
+
+    async def test_flex_message_serializes_alt_text_and_carousel_contents(self) -> None:
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, json={})
+
+        carousel = {
+            "type": "carousel",
+            "contents": [
+                {
+                    "type": "bubble",
+                    "body": {
+                        "type": "box",
+                        "layout": "vertical",
+                        "contents": [{"type": "text", "text": "TPE ⇄ NRT", "wrap": True}],
+                    },
+                }
+            ],
+        }
+        client = HttpLineClient("test-token", transport=httpx.MockTransport(handler))
+        await client.push_messages(
+            "U-recipient", (OutboundMessage("日本低價機票提醒：1 筆", flex=carousel),)
+        )
+        await client.close()
+        payload = json.loads(requests[0].read())
+        self.assertEqual(payload["messages"][0]["type"], "flex")
+        self.assertEqual(payload["messages"][0]["altText"], "日本低價機票提醒：1 筆")
+        self.assertEqual(payload["messages"][0]["contents"], carousel)
+
+    async def test_overlong_flex_alt_text_is_rejected_not_silently_truncated(self) -> None:
+        carousel = {"type": "carousel", "contents": []}
+        client = HttpLineClient(
+            "test-token",
+            transport=httpx.MockTransport(lambda request: httpx.Response(200)),
+        )
+        with self.assertRaises(LineApiError):
+            await client.push_messages(
+                "U-recipient", (OutboundMessage("x" * 1501, flex=carousel),)
+            )
+        await client.close()
+
+    async def test_oversized_flex_json_is_rejected_before_sending(self) -> None:
+        requests: list[httpx.Request] = []
+        carousel = {
+            "type": "carousel",
+            "contents": [
+                {
+                    "type": "bubble",
+                    "body": {
+                        "type": "box",
+                        "layout": "vertical",
+                        "contents": [
+                            {"type": "text", "text": "x" * 2048, "wrap": True}
+                        ],
+                    },
+                }
+                for _ in range(30)
+            ],
+        }
+        client = HttpLineClient(
+            "test-token",
+            transport=httpx.MockTransport(
+                lambda request: (requests.append(request), httpx.Response(200))[1]
+            ),
+        )
+        with self.assertRaises(LineApiError):
+            await client.push_messages(
+                "U-recipient", (OutboundMessage("oversized carousel", flex=carousel),)
+            )
         await client.close()
         self.assertEqual(requests, [])
 
@@ -101,6 +185,49 @@ class LineApiClientTests(unittest.IsolatedAsyncioTestCase):
             await client.reply("reply-token", "🍎" * 2501)
         await client.close()
         self.assertEqual(requests, [])
+
+
+class FakeLineClientLimitTests(unittest.IsolatedAsyncioTestCase):
+    """The test fake must reject what the real LINE client rejects, so
+    service-level tests cannot deliver messages LINE would bounce."""
+
+    async def test_fake_rejects_oversized_flex_json(self) -> None:
+        fake = FakeLineClient()
+        oversized = OutboundMessage(
+            "oversized carousel",
+            flex={
+                "type": "carousel",
+                "contents": [
+                    {
+                        "type": "bubble",
+                        "body": {
+                            "type": "box",
+                            "layout": "vertical",
+                            "contents": [
+                                {"type": "text", "text": "x" * 2048, "wrap": True}
+                            ],
+                        },
+                    }
+                    for _ in range(30)
+                ],
+            },
+        )
+        with self.assertRaises(LineApiError):
+            await fake.push_messages("U-recipient", (oversized,))
+        self.assertEqual(fake.push_requests, [])
+        self.assertEqual(fake.pushes, [])
+
+    async def test_fake_rejects_overlong_alt_text_and_extra_messages(self) -> None:
+        fake = FakeLineClient()
+        with self.assertRaises(LineApiError):
+            await fake.push_messages(
+                "U-recipient", (OutboundMessage("x" * 1501, flex=EMPTY_CAROUSEL),)
+            )
+        with self.assertRaises(LineApiError):
+            await fake.push_messages(
+                "U-recipient", tuple(OutboundMessage(f"m{n}") for n in range(6))
+            )
+        self.assertEqual(fake.push_requests, [])
 
 
 if __name__ == "__main__":
