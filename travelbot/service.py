@@ -27,7 +27,7 @@ from .pricing import (
 )
 from .provider import FlightProvider, FlightProviderError, FlightSourceNotConfigured
 from .store import NotificationStore
-from .line import LineClient, LineApiError
+from .line import LineClient, LineApiError, flex_payload_fits
 
 logger = logging.getLogger(__name__)
 SOURCE_UNCONFIGURED_MESSAGE = "目前尚未設定可用查價來源，無法查詢機票"
@@ -200,7 +200,7 @@ class TravelBotService:
         messages.extend(status_messages)
         if oversized:
             logger.warning(
-                "Skipped %s immediate-query offers whose booking link exceeds the LINE uri limit.",
+                "Skipped %s immediate-query offers whose booking link exceeds the LINE message limits.",
                 len(oversized),
             )
             messages.append(
@@ -248,19 +248,27 @@ class TravelBotService:
                 deliverable.append(priced)
 
         result_messages: list[tuple[int, OutboundMessage]] = []
-        annotations = self._region_failure_annotations(outcome.route_results)
+        delivered_airports = frozenset(
+            priced.offer.destination.upper() for priced in deliverable
+        )
+        annotations = self._region_failure_annotations(
+            outcome.route_results, delivered_airports
+        )
         for region, region_offers in self._group_offers_by_region(
             tuple(deliverable)
         ):
-            chunks = [
-                region_offers[start : start + CAROUSEL_MAX_PAGES]
-                for start in range(0, len(region_offers), CAROUSEL_MAX_PAGES)
-            ]
             annotation = annotations.get(region)
+            status_bubble = (
+                (build_status_bubble(annotation),) if annotation is not None else ()
+            )
+            chunks, unfittable = self._fit_carousel_chunks(
+                region_offers, status_bubble
+            )
+            oversized.extend(unfittable)
             for index, chunk in enumerate(chunks):
                 bubbles = tuple(build_offer_bubble(priced) for priced in chunk)
-                if index == len(chunks) - 1 and annotation is not None:
-                    bubbles = bubbles + (build_status_bubble(annotation),)
+                if index == len(chunks) - 1 and status_bubble:
+                    bubbles = bubbles + status_bubble
                 message = OutboundMessage(
                     text=carousel_alt_text(region, tuple(chunk)),
                     offer=chunk[0],
@@ -322,11 +330,57 @@ class TravelBotService:
         groups.sort(key=lambda pair: pair[1][0].reference_total_twd)
         return groups
 
+    def _fit_carousel_chunks(
+        self,
+        region_offers: tuple[PricedOffer, ...],
+        status_bubble: tuple[dict[str, object], ...] = (),
+    ) -> tuple[list[tuple[PricedOffer, ...]], list[PricedOffer]]:
+        """Split a region's pages into carousel chunks that each fit LINE's
+        flex JSON limit on top of the CAROUSEL_MAX_PAGES cap.
+
+        The status bubble is measured along with every chunk (conservatively;
+        it only rides the final one). A page that cannot fit even alone is
+        skipped and reported back, so one oversized offer never blocks the
+        region's other pages — the guarantee the old per-location text
+        layout enforced with its 5,000-unit message check.
+        """
+        chunks: list[tuple[PricedOffer, ...]] = []
+        skipped: list[PricedOffer] = []
+        pending = list(region_offers)
+        while pending:
+            take = min(CAROUSEL_MAX_PAGES, len(pending))
+            while take > 1 and not self._chunk_fits(
+                tuple(pending[:take]), status_bubble
+            ):
+                take -= 1
+            if not self._chunk_fits(tuple(pending[:take]), status_bubble):
+                skipped.append(pending[0])
+                pending = pending[1:]
+                continue
+            chunks.append(tuple(pending[:take]))
+            pending = pending[take:]
+        return chunks, skipped
+
+    def _chunk_fits(
+        self,
+        chunk: tuple[PricedOffer, ...],
+        status_bubble: tuple[dict[str, object], ...],
+    ) -> bool:
+        bubbles = tuple(build_offer_bubble(priced) for priced in chunk)
+        return flex_payload_fits(build_offer_carousel(bubbles + status_bubble))
+
     def _region_failure_annotations(
-        self, route_results: tuple[RouteSearchResult, ...]
+        self,
+        route_results: tuple[RouteSearchResult, ...],
+        delivered_airports: frozenset[str],
     ) -> dict[str, str]:
         """Per-region ⚠️ annotation lines for failed routes (error/quota only;
-        unsupported routes stay silent)."""
+        unsupported routes stay silent).
+
+        Only locations that contributed a page to the region's carousel are
+        annotated there; a location without pages reports its failures
+        through its own status text, so each failure surfaces exactly once.
+        """
         details_by_region: dict[str, list[str]] = {}
         for result in route_results:
             if result.status not in FAILURE_DETAIL_TEXTS:
@@ -334,7 +388,10 @@ class TravelBotService:
             destination_id = self._destination_of_result(result)
             if destination_id is None:
                 continue
-            region = self.settings.destinations[destination_id].region
+            destination = self.settings.destinations[destination_id]
+            if not delivered_airports.intersection(destination.airports):
+                continue
+            region = destination.region
             route = f"{result.origin.upper()} ⇄ {result.destination.upper()}"
             details_by_region.setdefault(region, []).append(
                 f"{route}：{FAILURE_DETAIL_TEXTS[result.status]}"
@@ -496,7 +553,7 @@ class TravelBotService:
             )
             if oversized:
                 logger.warning(
-                    "Skipped %s scheduled offers whose booking link exceeds the LINE uri limit.",
+                    "Skipped %s scheduled offers whose booking link exceeds the LINE message limits.",
                     len(oversized),
                 )
             messages: list[OutboundMessage] = [

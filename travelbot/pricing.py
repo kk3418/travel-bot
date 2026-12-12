@@ -5,10 +5,8 @@ from decimal import Decimal, ROUND_HALF_UP
 from urllib.parse import parse_qs, urlparse
 
 from .config import ExchangeRate, Monitor, Settings
-from .constants import LINE_MAX_TEXT_UNITS, utf16_code_units
 from .models import (
     DailyPriceItinerary,
-    OutboundMessage,
     PricedOffer,
     SearchRequest,
 )
@@ -216,8 +214,9 @@ def _format_amount(amount: Decimal, currency: str, twd: int) -> str:
 
 def _offer_detail_lines(priced: PricedOffer) -> tuple[str, ...]:
     """Shared offer fields: route/airline, per-direction amounts, reference
-    total, disclaimer, and source timestamp. Both the text layout and the Flex
-    bubble are built from these lines so the two never drift."""
+    total, disclaimer, and source timestamp. The Flex bubble is built from
+    these lines in production; `format_offer_text` renders the same lines as
+    the legacy text layout that tests use as the parity reference."""
     offer = priced.offer
     outbound = _format_amount(
         offer.outbound_amount, offer.outbound_currency, priced.outbound_twd
@@ -236,6 +235,11 @@ def _offer_detail_lines(priced: PricedOffer) -> tuple[str, ...]:
 
 
 def format_offer_text(priced: PricedOffer) -> str:
+    """Legacy text layout, kept as the parity reference for tests.
+
+    Production messages are Flex bubbles built from the same detail lines;
+    nothing on the send path renders this layout anymore.
+    """
     return "\n".join(
         (
             "✈️ 每日價格指標（已查證直飛航線）：",

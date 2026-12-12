@@ -125,11 +125,22 @@ def _line_alt_text(text: str) -> str:
     return text
 
 
+def flex_payload_fits(contents: dict[str, object]) -> bool:
+    """True when a flex container fits LINE's per-message JSON limit.
+
+    The compose path uses this measure to split carousels before sending;
+    the send path uses the same measure for its fail-closed check, so both
+    agree on what LINE would accept. Matches httpx's `ensure_ascii=False`
+    wire serialization.
+    """
+    serialized = json.dumps(contents, ensure_ascii=False).encode("utf-8")
+    return len(serialized) <= LINE_MAX_FLEX_JSON_BYTES
+
+
 def _message_object(message: OutboundMessage) -> dict[str, object]:
     if message.flex is None:
         return {"type": "text", "text": _line_text(message.text)}
-    flex_bytes = json.dumps(message.flex, ensure_ascii=False).encode("utf-8")
-    if len(flex_bytes) > LINE_MAX_FLEX_JSON_BYTES:
+    if not flex_payload_fits(message.flex):
         raise LineApiError(
             "LINE flex message exceeds the 50 KB carousel JSON limit."
         )

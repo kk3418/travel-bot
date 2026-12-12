@@ -7,7 +7,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from travelbot.config import Destination, ExchangeRate, Monitor, Settings
-from travelbot.line import LineApiError
+from travelbot.line import LineApiError, _message_objects
 from travelbot.models import DailyPriceItinerary, OutboundMessage, PricedOffer, RouteSearchResult
 from travelbot.tigerair import build_booking_url
 
@@ -168,6 +168,10 @@ class FakeLineClient:
     async def reply_messages(
         self, reply_token: str, messages: tuple[OutboundMessage, ...]
     ) -> None:
+        # Enforce the same limits as the real client (message count, text
+        # length, altText, flex JSON size) so service-level tests cannot
+        # "deliver" messages LINE would reject.
+        _message_objects(messages)
         self.reply_requests.append((reply_token, messages))
         if self.fail_reply_request_at == len(self.reply_requests):
             self.reply_event.set()
@@ -181,6 +185,7 @@ class FakeLineClient:
     async def push_messages(
         self, recipient_id: str, messages: tuple[OutboundMessage, ...]
     ) -> None:
+        _message_objects(messages)
         self.push_requests.append((recipient_id, messages))
         if self.fail_push_request_at == len(self.push_requests):
             self.push_event.set()

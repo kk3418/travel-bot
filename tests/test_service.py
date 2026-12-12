@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import unittest
 from dataclasses import replace
@@ -19,7 +20,11 @@ from tests.helpers import (
     message_text_content,
 )
 from travelbot.config import Destination, Settings
-from travelbot.constants import CAROUSEL_MAX_PAGES, LINE_MAX_URI_CHARS
+from travelbot.constants import (
+    CAROUSEL_MAX_PAGES,
+    LINE_MAX_FLEX_JSON_BYTES,
+    LINE_MAX_URI_CHARS,
+)
 from travelbot.models import OutboundMessage, PricedOffer, RouteSearchResult, SearchOutcome
 from travelbot.pricing import offer_identity
 from travelbot.provider import UnconfiguredFlightProvider
@@ -719,13 +724,38 @@ class RegionCarouselCompositionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(total_pages, 3)
 
     async def test_region_failure_annotation_rides_inside_the_region_carousel(self) -> None:
+        # One location serving both NRT and KIX (like Tokyo with two airports)
+        # plus a Korea location: the KIX route failure rides the region
+        # carousel because its location contributed a page, while the Korea
+        # failure (no carousel for that region) stays a status text.
+        settings = make_settings(Path(self.temp_dir.name), monitors=())
+        settings = replace(
+            settings,
+            destinations={
+                "loc0": Destination("loc0", "東京", "日本", ("NRT", "KIX")),
+                "loc2": Destination("loc2", "釜山", "韓國", ("PUS",)),
+            },
+            monitors=(),
+        )
+        service = TravelBotService(
+            settings,
+            FakeFlightProvider(),
+            self.line,
+            self.store,
+            clock=lambda: datetime(2026, 12, 9, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")),
+        )
         offers = (self.priced(destination="NRT", total=5000),)
         route_results = (
-            RouteSearchResult("loc0", "TPE", "NRT", "ok", (offers[0].offer,)),
-            RouteSearchResult("loc0", "TPE", "KIX", "error", error_message="boom"),
-            RouteSearchResult("loc2", "TPE", "PUS", "error", error_message="boom"),
+            RouteSearchResult("m0", "TPE", "NRT", "ok", (offers[0].offer,)),
+            RouteSearchResult("m0", "TPE", "KIX", "error", error_message="boom"),
+            RouteSearchResult("m1", "TPE", "PUS", "error", error_message="boom"),
         )
-        result, status_messages, _ = self.compose(offers, route_results)
+        outcome = SearchOutcome(
+            status="results", offers=offers, route_results=route_results
+        )
+        result, status_messages, _ = service._compose_region_carousels(
+            outcome, offers, include_status=True
+        )
         (message,) = (message for _, message in result)
         bubbles = message.flex["contents"]
         self.assertIn("TPE ⇄ KIX：來源錯誤", str(bubbles[-1]))
@@ -735,6 +765,24 @@ class RegionCarouselCompositionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             any("來源錯誤" in message.text for message in status_messages)
         )
+
+    async def test_location_without_pages_reports_its_failure_only_as_status_text(self) -> None:
+        # Osaka failed entirely and has no page in the Japan carousel; its
+        # failure must surface exactly once, through its own status text —
+        # not duplicated inside the region carousel's status bubble.
+        offers = (self.priced(destination="NRT", total=5000),)
+        route_results = (
+            RouteSearchResult("loc0", "TPE", "NRT", "ok", (offers[0].offer,)),
+            RouteSearchResult("loc1", "TPE", "KIX", "error", error_message="boom"),
+        )
+        result, status_messages, _ = self.compose(offers, route_results)
+        (message,) = (message for _, message in result)
+        pages = message.flex["contents"]
+        self.assertEqual(len(pages), 1)
+        self.assertNotIn("KIX", str(pages))
+        self.assertNotIn("⚠️", str(pages))
+        self.assertEqual(len(status_messages), 1)
+        self.assertIn("TPE ⇄ KIX：來源錯誤", status_messages[0].text)
 
     async def test_split_region_keeps_its_annotation_on_the_last_carousel(self) -> None:
         airports = tuple(f"JP{index:02d}" for index in range(9))
@@ -761,6 +809,68 @@ class RegionCarouselCompositionTests(unittest.IsolatedAsyncioTestCase):
         combined = "".join(str(message.flex["contents"]) for message in messages)
         for priced in offers:
             self.assertEqual(combined.count(priced.offer.booking_url), 1)
+
+
+
+    async def test_carousels_split_to_fit_the_flex_json_limit_before_sending(self) -> None:
+        airports = ("NRT", "KIX", "FUK", "OKA", "CTS", "NGO", "SDJ", "MMB")
+        settings = locations_settings(Path(self.temp_dir.name), airports)
+        offers = tuple(
+            make_offer(
+                destination=airport,
+                total_price=Decimal(str(6000 + index * 100)),
+                booking_url=(
+                    build_booking_url(
+                        "TPE", airport, date(2027, 1, 10), date(2027, 1, 15)
+                    )
+                    + "#"
+                    + ("x" * 9000)
+                ),
+            )
+            for index, airport in enumerate(airports)
+        )
+        service = TravelBotService(
+            settings,
+            FakeFlightProvider(offers),
+            self.line,
+            self.store,
+            clock=lambda: datetime(2026, 12, 9, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")),
+        )
+        now = datetime(2026, 12, 9, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+        result = await service.run_daily_search(now)
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(result.matches, 8)
+        messages = [
+            message
+            for _, batch in self.line.push_requests
+            for message in batch
+        ]
+        # Eight ~9 KB pages cannot share one 50 KB carousel: the compose step
+        # must split them into fitting messages instead of letting the LINE
+        # client reject the batch (the fake enforces the same limits now).
+        self.assertGreaterEqual(len(messages), 2)
+        seen_urls: list[str] = []
+        for message in messages:
+            self.assertIsNotNone(message.flex)
+            serialized = json.dumps(message.flex, ensure_ascii=False)
+            self.assertLessEqual(
+                len(serialized.encode("utf-8")), LINE_MAX_FLEX_JSON_BYTES
+            )
+            pages = message.flex["contents"]
+            self.assertLessEqual(len(pages), CAROUSEL_MAX_PAGES)
+            seen_urls.extend(
+                page["footer"]["contents"][0]["action"]["uri"] for page in pages
+            )
+        self.assertEqual(
+            sorted(seen_urls),
+            sorted(offer.booking_url for offer in offers),
+        )
+        self.assertTrue(
+            all(
+                self.store.lowest_notified_price(offer_identity(offer)) is not None
+                for offer in offers
+            )
+        )
 
 
 

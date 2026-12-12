@@ -11,6 +11,10 @@ import httpx
 from travelbot.line import HttpLineClient, LineApiError, verify_signature
 from travelbot.models import OutboundMessage
 
+from tests.helpers import FakeLineClient
+
+EMPTY_CAROUSEL = {"type": "carousel", "contents": []}
+
 
 class LineSignatureTests(unittest.TestCase):
     def test_verifies_signature_over_exact_body_bytes(self) -> None:
@@ -181,6 +185,49 @@ class LineApiClientTests(unittest.IsolatedAsyncioTestCase):
             await client.reply("reply-token", "🍎" * 2501)
         await client.close()
         self.assertEqual(requests, [])
+
+
+class FakeLineClientLimitTests(unittest.IsolatedAsyncioTestCase):
+    """The test fake must reject what the real LINE client rejects, so
+    service-level tests cannot deliver messages LINE would bounce."""
+
+    async def test_fake_rejects_oversized_flex_json(self) -> None:
+        fake = FakeLineClient()
+        oversized = OutboundMessage(
+            "oversized carousel",
+            flex={
+                "type": "carousel",
+                "contents": [
+                    {
+                        "type": "bubble",
+                        "body": {
+                            "type": "box",
+                            "layout": "vertical",
+                            "contents": [
+                                {"type": "text", "text": "x" * 2048, "wrap": True}
+                            ],
+                        },
+                    }
+                    for _ in range(30)
+                ],
+            },
+        )
+        with self.assertRaises(LineApiError):
+            await fake.push_messages("U-recipient", (oversized,))
+        self.assertEqual(fake.push_requests, [])
+        self.assertEqual(fake.pushes, [])
+
+    async def test_fake_rejects_overlong_alt_text_and_extra_messages(self) -> None:
+        fake = FakeLineClient()
+        with self.assertRaises(LineApiError):
+            await fake.push_messages(
+                "U-recipient", (OutboundMessage("x" * 1501, flex=EMPTY_CAROUSEL),)
+            )
+        with self.assertRaises(LineApiError):
+            await fake.push_messages(
+                "U-recipient", tuple(OutboundMessage(f"m{n}") for n in range(6))
+            )
+        self.assertEqual(fake.push_requests, [])
 
 
 if __name__ == "__main__":
