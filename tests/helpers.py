@@ -6,7 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from travelbot.config import Destination, ExchangeRate, Monitor, Settings
+from travelbot.config import Destination, ExchangeRate, Settings
 from travelbot.line import LineApiError, _message_objects
 from travelbot.models import DailyPriceItinerary, OutboundMessage, PricedOffer, RouteSearchResult
 from travelbot.tigerair import build_booking_url
@@ -15,7 +15,8 @@ from travelbot.tigerair import build_booking_url
 def make_settings(
     root: Path,
     *,
-    monitors: tuple[Monitor, ...] | None = None,
+    search_days: int = 90,
+    default_trip_days: int = 5,
     line_user_id: str = "U-push-user",
     allowed_user_id: str = "U-allowed",
 ) -> Settings:
@@ -28,26 +29,14 @@ def make_settings(
             Destination(id="okinawa", name="沖繩", region="日本", airports=("OKA",)),
         )
     }
-    monitor_list = monitors or (
-        Monitor(
-            id="tokyo-5-days",
-            enabled=True,
-            destination="tokyo",
-            max_price_twd=12000,
-            trip_days=5,
-            date_start=None,
-            date_end=None,
-        ),
-    )
     return Settings(
         root=root,
         timezone=ZoneInfo("Asia/Taipei"),
         daily_at=time(9, 0),
-        search_window_days=90,
-        default_trip_days=5,
+        search_days=search_days,
+        default_trip_days=default_trip_days,
         origin_airports=("TPE", "TSA"),
         destinations=destinations,
-        monitors=monitor_list,
         exchange_rates_to_twd={
             "TWD": ExchangeRate(Decimal("1"), date(2026, 12, 9)),
             "JPY": ExchangeRate(Decimal("0.22"), date(2026, 12, 9)),
@@ -140,7 +129,7 @@ class FakeFlightProvider:
                     )
                     results.append(
                         RouteSearchResult(
-                            monitor_id=request.monitor_id,
+                            destination_id=request.destination_id,
                             origin=origin,
                             destination=destination,
                             status="ok",

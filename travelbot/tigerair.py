@@ -219,11 +219,11 @@ class TigerairDailyPriceProvider:
         grouped: dict[tuple[str, str], list[_RouteRequest]] = {}
         results: dict[tuple[str, str, str], RouteSearchResult] = {}
         for item in expanded:
-            key = (item.request.monitor_id, item.origin, item.destination)
+            key = (item.request.destination_id, item.origin, item.destination)
             route = (item.origin, item.destination)
             if route not in SUPPORTED_ROUTES:
                 results[key] = RouteSearchResult(
-                    monitor_id=item.request.monitor_id,
+                    destination_id=item.request.destination_id,
                     origin=item.origin,
                     destination=item.destination,
                     status="unsupported",
@@ -233,7 +233,7 @@ class TigerairDailyPriceProvider:
                 grouped.setdefault(route, []).append(item)
         if not grouped:
             return tuple(
-                results[(item.request.monitor_id, item.origin, item.destination)]
+                results[(item.request.destination_id, item.origin, item.destination)]
                 for item in expanded
             )
 
@@ -242,13 +242,13 @@ class TigerairDailyPriceProvider:
                 now.date(), now, daily_limit=MAX_MANUAL_QUERIES
             ):
                 for item in expanded:
-                    key = (item.request.monitor_id, item.origin, item.destination)
+                    key = (item.request.destination_id, item.origin, item.destination)
                     if key not in results:
                         results[key] = _route_status(
                             item, "quota_exhausted", "Daily manual query limit reached."
                         )
                 return tuple(
-                    results[(item.request.monitor_id, item.origin, item.destination)]
+                    results[(item.request.destination_id, item.origin, item.destination)]
                     for item in expanded
                 )
 
@@ -298,7 +298,7 @@ class TigerairDailyPriceProvider:
                     or used_today + needed > MAX_DAILY_REQUESTS
                 ):
                     for item in route_requests:
-                        results[(item.request.monitor_id, origin, destination)] = _route_status(
+                        results[(item.request.destination_id, origin, destination)] = _route_status(
                             item, "quota_exhausted", "Insufficient source request budget."
                         )
                     continue
@@ -311,7 +311,7 @@ class TigerairDailyPriceProvider:
                     )
                 except _QuotaExhausted as error:
                     for item in route_requests:
-                        results[(item.request.monitor_id, origin, destination)] = _route_status(
+                        results[(item.request.destination_id, origin, destination)] = _route_status(
                             item, "quota_exhausted", str(error)
                         )
                     continue
@@ -323,7 +323,7 @@ class TigerairDailyPriceProvider:
                         error,
                     )
                     for item in route_requests:
-                        results[(item.request.monitor_id, origin, destination)] = _route_status(
+                        results[(item.request.destination_id, origin, destination)] = _route_status(
                             item, "error", str(error)
                         )
                     continue
@@ -343,12 +343,12 @@ class TigerairDailyPriceProvider:
                             destination,
                             error,
                         )
-                        results[(item.request.monitor_id, origin, destination)] = _route_status(
+                        results[(item.request.destination_id, origin, destination)] = _route_status(
                             item, "error", f"Invalid daily-price pairing: {error}"
                         )
                         continue
-                    results[(item.request.monitor_id, origin, destination)] = RouteSearchResult(
-                        monitor_id=item.request.monitor_id,
+                    results[(item.request.destination_id, origin, destination)] = RouteSearchResult(
+                        destination_id=item.request.destination_id,
                         origin=origin,
                         destination=destination,
                         status="ok",
@@ -356,7 +356,7 @@ class TigerairDailyPriceProvider:
                     )
 
         return tuple(
-            results[(item.request.monitor_id, item.origin, item.destination)]
+            results[(item.request.destination_id, item.origin, item.destination)]
             for item in expanded
         )
 
@@ -372,7 +372,7 @@ def _route_status(
     message: str,
 ) -> RouteSearchResult:
     return RouteSearchResult(
-        monitor_id=item.request.monitor_id,
+        destination_id=item.request.destination_id,
         origin=item.origin,
         destination=item.destination,
         status=status,  # type: ignore[arg-type]

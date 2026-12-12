@@ -7,7 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from tests.helpers import make_offer, make_priced, make_settings
-from travelbot.config import Destination, ExchangeRate, Monitor
+from travelbot.config import Destination, ExchangeRate
 from travelbot.constants import (
     LINE_MAX_FLEX_JSON_BYTES,
     LINE_MAX_TEXT_UNITS,
@@ -15,6 +15,7 @@ from travelbot.constants import (
 )
 from travelbot.models import SearchRequest
 from travelbot.pricing import (
+    SEARCH_WINDOW_START_OFFSET_DAYS,
     _offer_detail_lines,
     build_offer_bubble,
     build_offer_carousel,
@@ -22,19 +23,15 @@ from travelbot.pricing import (
     build_status_bubble,
     carousel_alt_text,
     convert_to_twd,
-    effective_monitors,
     filter_offers,
     format_offer_text,
-    offer_identity,
 )
 
 
 class PricingTests(unittest.TestCase):
     def setUp(self) -> None:
         self.settings = make_settings(Path("."))
-        self.monitor = self.settings.monitors[0]
         self.request = SearchRequest(
-            monitor_id=self.monitor.id,
             destination_id="tokyo",
             origins=("TPE", "TSA"),
             destinations=("NRT", "HND"),
@@ -116,146 +113,54 @@ class PricingTests(unittest.TestCase):
         )
         self.assertEqual(self.filter([offer]), ())
 
-    def test_default_search_window_is_90_inclusive_days(self) -> None:
-        requests = build_search_requests(self.settings, today=date(2026, 12, 9))
+    def test_search_covers_every_destination_with_one_shared_date_range(self) -> None:
+        settings = make_settings(Path("."), search_days=90)
+        requests = build_search_requests(settings, today=date(2026, 12, 9))
         self.assertEqual(
             [request.destination_id for request in requests],
             ["tokyo", "osaka", "fukuoka", "okinawa"],
         )
-        self.assertEqual(requests[0].departure_start, date(2026, 12, 10))
-        self.assertEqual(requests[0].departure_end, date(2027, 3, 9))
+        first = requests[0]
+        self.assertEqual(first.departure_start, date(2027, 1, 8))
+        self.assertEqual(first.departure_end, date(2027, 4, 7))
         self.assertEqual(
-            (requests[0].departure_end - requests[0].departure_start).days + 1,
-            90,
+            (first.departure_end - first.departure_start).days + 1, 90
         )
+        for request in requests:
+            self.assertEqual(request.departure_start, first.departure_start)
+            self.assertEqual(request.departure_end, first.departure_end)
+            self.assertEqual(request.trip_days, settings.default_trip_days)
+            self.assertEqual(request.origins, settings.origin_airports)
 
-    def test_disabled_monitors_are_not_searched_and_days_override(self) -> None:
-        disabled = Monitor(
-            id="disabled",
-            enabled=False,
-            destination="tokyo",
-            max_price_twd=10000,
-            trip_days=3,
-            date_start=None,
-            date_end=None,
-        )
-        settings = make_settings(Path("."), monitors=(self.monitor, disabled))
-        requests = build_search_requests(
-            settings, trip_days_override=7, today=date(2026, 12, 9)
-        )
-        self.assertEqual(
-            [request.monitor_id for request in requests],
-            ["tokyo-5-days", "auto-osaka", "auto-fukuoka", "auto-okinawa"],
-        )
-        self.assertEqual(requests[0].trip_days, 7)
-
-    def test_disabled_monitor_destination_falls_back_to_defaults(self) -> None:
-        disabled = Monitor(
-            id="disabled",
-            enabled=False,
-            destination="tokyo",
-            max_price_twd=10000,
-            trip_days=3,
-            date_start=None,
-            date_end=None,
-        )
-        settings = make_settings(Path("."), monitors=(disabled,))
+    def test_search_days_from_environment_change_the_shared_window(self) -> None:
+        settings = make_settings(Path("."), search_days=60)
         requests = build_search_requests(settings, today=date(2026, 12, 9))
-        self.assertEqual(requests[0].monitor_id, "auto-tokyo")
-        self.assertEqual(requests[0].trip_days, 5)
-        self.assertEqual(requests[0].departure_start, date(2026, 12, 10))
-
-    def test_effective_monitors_keep_enabled_monitor_dates_and_defaults_elsewhere(
-        self,
-    ) -> None:
-        dated = Monitor(
-            id="osaka-window",
-            enabled=True,
-            destination="osaka",
-            max_price_twd=9000,
-            trip_days=4,
-            date_start=date(2027, 3, 1),
-            date_end=date(2027, 3, 31),
-        )
-        settings = make_settings(Path("."), monitors=(dated,))
-        effective = effective_monitors(settings)
+        first = requests[0]
+        self.assertEqual(first.departure_start, date(2027, 1, 8))
+        self.assertEqual(first.departure_end, date(2027, 3, 8))
         self.assertEqual(
-            [(monitor.id, monitor.trip_days) for monitor in effective],
-            [
-                ("auto-tokyo", 5),
-                ("osaka-window", 4),
-                ("auto-fukuoka", 5),
-                ("auto-okinawa", 5),
-            ],
-        )
-        self.assertIsNone(effective[0].date_start)
-        self.assertEqual(
-            (effective[1].date_start, effective[1].date_end),
-            (date(2027, 3, 1), date(2027, 3, 31)),
+            (first.departure_end - first.departure_start).days + 1, 60
         )
 
-    def test_effective_monitors_exclude_non_japan_destinations(self) -> None:
+    def test_search_window_starts_one_month_out_not_tomorrow(self) -> None:
+        settings = make_settings(Path("."))
+        requests = build_search_requests(settings, today=date(2026, 12, 9))
+        self.assertEqual(
+            requests[0].departure_start,
+            date(2026, 12, 9) + timedelta(days=SEARCH_WINDOW_START_OFFSET_DAYS),
+        )
+
+    def test_non_japan_destinations_are_searched_like_any_other(self) -> None:
         settings = make_settings(Path("."))
         settings.destinations["busan"] = Destination(
             id="busan", name="釜山", region="韓國", airports=("PUS",)
         )
-        effective = effective_monitors(settings)
-        self.assertEqual(
-            [monitor.destination for monitor in effective],
-            ["tokyo", "osaka", "fukuoka", "okinawa"],
-        )
-
-    def test_all_enabled_monitors_of_a_destination_are_searched(self) -> None:
-        short = Monitor(
-            id="tokyo-short",
-            enabled=True,
-            destination="tokyo",
-            max_price_twd=12000,
-            trip_days=3,
-            date_start=date(2027, 1, 10),
-            date_end=date(2027, 1, 12),
-        )
-        long = Monitor(
-            id="tokyo-long",
-            enabled=True,
-            destination="tokyo",
-            max_price_twd=15000,
-            trip_days=7,
-            date_start=date(2027, 2, 1),
-            date_end=date(2027, 2, 2),
-        )
-        settings = make_settings(Path("."), monitors=(short, long))
-        effective = effective_monitors(settings)
-        self.assertEqual(
-            [monitor.id for monitor in effective],
-            ["tokyo-short", "tokyo-long", "auto-osaka", "auto-fukuoka", "auto-okinawa"],
-        )
         requests = build_search_requests(settings, today=date(2026, 12, 9))
         self.assertEqual(
-            [request.monitor_id for request in requests[:2]],
-            ["tokyo-short", "tokyo-long"],
+            [request.destination_id for request in requests],
+            ["tokyo", "osaka", "fukuoka", "okinawa", "busan"],
         )
-        self.assertEqual(requests[0].trip_days, 3)
-        self.assertEqual(
-            (requests[0].departure_start, requests[0].departure_end),
-            (date(2027, 1, 10), date(2027, 1, 12)),
-        )
-        self.assertEqual(requests[1].trip_days, 7)
-        self.assertEqual(
-            (requests[1].departure_start, requests[1].departure_end),
-            (date(2027, 2, 1), date(2027, 2, 2)),
-        )
-
-    def test_identity_uses_route_dates_and_airline_not_price(self) -> None:
-        offer = make_offer()
-        self.assertEqual(offer_identity(offer), offer_identity(make_offer(total_price=Decimal("1"))))
-        self.assertNotEqual(
-            offer_identity(offer), offer_identity(make_offer(airline="Other Air"))
-        )
-        self.assertNotEqual(
-            offer_identity(offer),
-            offer_identity(make_offer(departure_date=date(2027, 1, 11))),
-        )
+        self.assertEqual(requests[4].destinations, ("PUS",))
 
     def test_notification_has_directional_prices_disclaimer_source_and_link(self) -> None:
         offer = make_offer(
@@ -362,10 +267,10 @@ class OfferBubbleTests(unittest.TestCase):
         self.assertEqual(len(carousel["contents"]), 2)
         self.assertEqual(carousel["contents"][0]["type"], "bubble")
 
-    def test_alt_text_names_the_region_count_and_lowest_price(self) -> None:
+    def test_alt_text_names_the_destination_count_and_lowest_price(self) -> None:
         other = make_priced(make_offer(destination="KIX", total_price=Decimal("12000")))
-        alt = carousel_alt_text("日本", (self.priced, other))
-        self.assertEqual(alt, "日本低價機票提醒：2 筆，最低 NT$10,000")
+        alt = carousel_alt_text("東京", (self.priced, other))
+        self.assertEqual(alt, "東京低價機票提醒：2 筆，最低 NT$10,000")
 
     def test_bubble_stays_small_enough_for_an_eight_page_carousel(self) -> None:
         start = date(2027, 1, 10)

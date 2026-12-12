@@ -91,7 +91,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                         "message": {
                             "id": "message-1",
                             "type": "text",
-                            "text": "立即查詢 5",
+                            "text": "立即查詢",
                         },
                     }
                 ]
@@ -123,7 +123,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                         "type": "message",
                         "replyToken": "reply-1",
                         "source": {"type": "user", "userId": "U-other"},
-                        "message": {"type": "text", "text": "立即查詢 5"},
+                        "message": {"type": "text", "text": "立即查詢"},
                     }
                 ]
             }

@@ -12,7 +12,6 @@ class UnconfiguredProviderTests(unittest.IsolatedAsyncioTestCase):
     async def test_default_provider_never_returns_fares(self) -> None:
         provider = UnconfiguredFlightProvider()
         request = SearchRequest(
-            monitor_id="tokyo",
             destination_id="tokyo",
             origins=("TPE", "TSA"),
             destinations=("NRT", "HND"),

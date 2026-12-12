@@ -5,18 +5,22 @@ class CommandError(ValueError):
     pass
 
 
-def parse_immediate_command(text: str, default_trip_days: int) -> int | None:
+IMMEDIATE_QUERY_COMMAND = "立即查詢"
+UNSUPPORTED_ARGUMENT_MESSAGE = (
+    "「立即查詢」已不再支援天數參數；查詢條件固定與每日推播相同，請直接傳送「立即查詢」。"
+)
+
+
+def parse_immediate_command(text: str) -> bool | None:
+    """Recognize the immediate-query command.
+
+    Returns True for the exact command, None when the text is not the
+    command at all, and raises CommandError for the retired arguments form
+    so its sender learns the query conditions are now fixed.
+    """
     parts = text.strip().split()
-    if not parts or parts[0] != "立即查詢":
+    if not parts or parts[0] != IMMEDIATE_QUERY_COMMAND:
         return None
-    if len(parts) == 1:
-        return default_trip_days
-    if len(parts) != 2 or not parts[1].isascii() or not parts[1].isdecimal():
-        raise CommandError("請使用「立即查詢」或「立即查詢 5」格式。")
-    try:
-        days = int(parts[1])
-    except ValueError as error:
-        raise CommandError("旅遊天數請輸入 1 至 60 天。") from error
-    if not 1 <= days <= 60:
-        raise CommandError("旅遊天數請輸入 1 至 60 天。")
-    return days
+    if len(parts) > 1:
+        raise CommandError(UNSUPPORTED_ARGUMENT_MESSAGE)
+    return True

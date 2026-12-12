@@ -5,8 +5,9 @@ LINE_MAX_MESSAGE_OBJECTS = 5
 LINE_MAX_ALT_TEXT_UNITS = 1500
 LINE_MAX_FLEX_JSON_BYTES = 50 * 1024
 LINE_MAX_URI_CHARS = 10_000
-# A single carousel carries at most this many ticket pages; more offers are
-# split into additional carousel messages instead of being dropped.
+# A single carousel carries at most this many ticket pages. A destination
+# with more deliverable combinations shows only its cheapest pages up to
+# this cap; the rest are not displayed.
 CAROUSEL_MAX_PAGES = 8
 # Application-level outgoing-message cap checked before delivery. What to do
 # when a query exceeds it is deliberately undecided; the check point exists so

@@ -8,7 +8,6 @@ from typing import Literal
 
 @dataclass(frozen=True)
 class SearchRequest:
-    monitor_id: str
     destination_id: str
     origins: tuple[str, ...]
     destinations: tuple[str, ...]
@@ -66,7 +65,7 @@ class PricedOffer:
 
 @dataclass(frozen=True)
 class RouteSearchResult:
-    monitor_id: str
+    destination_id: str
     origin: str
     destination: str
     status: Literal["ok", "error", "unsupported", "quota_exhausted"]
@@ -79,9 +78,8 @@ class OutboundMessage:
     """One LINE message: plain text, or a Flex carousel via `flex`.
 
     `text` doubles as the Flex altText (notification-list preview) when
-    `flex` is set. `offers` carries every ticket page in the carousel so the
-    delivery path can record all of them for dedup; `offer` keeps the
-    cheapest page for ordering and counting.
+    `flex` is set. `offers` carries every ticket page in the carousel;
+    `offer` keeps the cheapest page for ordering and counting.
     """
 
     text: str

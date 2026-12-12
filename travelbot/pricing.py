@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from urllib.parse import parse_qs, urlparse
 
-from .config import ExchangeRate, Monitor, Settings
+from .config import ExchangeRate, Settings
 from .models import (
     DailyPriceItinerary,
     PricedOffer,
@@ -13,79 +13,35 @@ from .models import (
 
 RATE_MAX_AGE_DAYS = 30
 OVERSIZED_OFFER_WARNING = "{count} 筆每日價格因訂票連結超過 LINE 長度限制，已略過並留待下次搜尋。"
-JAPAN_REGION = "日本"
-AUTO_MONITOR_PREFIX = "auto-"
-# Kept only so synthesized monitors satisfy the Monitor shape; offer filtering
-# no longer applies a budget cap (results are per-location lowest price only).
-FALLBACK_MAX_PRICE_TWD = 12000
-
-
-def effective_monitors(settings: Settings) -> tuple[Monitor, ...]:
-    """Monitors covering every Tigerair-searchable (Japan) destination.
-
-    Every enabled monitor of a Japan destination is kept with its own
-    trip_days and date range (the provider unions their date ranges and
-    pairs each trip length separately). A Japan destination without any
-    enabled monitor gets a synthesized fallback monitor (default_trip_days,
-    rolling 90-day window), so widening the search scope never depends on
-    which monitors happen to be enabled. Monitors of non-Japan destinations
-    are excluded: Tigerair offers no searchable routes for them.
-    """
-    enabled_by_destination: dict[str, list[Monitor]] = {}
-    for monitor in settings.monitors:
-        if monitor.enabled:
-            enabled_by_destination.setdefault(monitor.destination, []).append(monitor)
-    effective: list[Monitor] = []
-    for destination in settings.destinations.values():
-        if destination.region != JAPAN_REGION:
-            continue
-        monitors = enabled_by_destination.get(destination.id)
-        if monitors:
-            effective.extend(monitors)
-            continue
-        effective.append(
-            Monitor(
-                id=f"{AUTO_MONITOR_PREFIX}{destination.id}",
-                enabled=True,
-                destination=destination.id,
-                max_price_twd=FALLBACK_MAX_PRICE_TWD,
-                trip_days=settings.default_trip_days,
-                date_start=None,
-                date_end=None,
-            )
-        )
-    return tuple(effective)
+# The search window starts this many days after "today": only trips a month
+# out or later are interesting, so nearer departures are skipped entirely.
+SEARCH_WINDOW_START_OFFSET_DAYS = 30
 
 
 def build_search_requests(
     settings: Settings,
-    trip_days_override: int | None = None,
     today: date | None = None,
 ) -> tuple[SearchRequest, ...]:
+    """One search request per configured destination, all sharing the same
+    date range: starting a fixed offset after today and covering
+    `settings.search_days` departure dates (inclusive of both ends)."""
     local_today = today or datetime.now(settings.timezone).date()
-    requests: list[SearchRequest] = []
-    for monitor in effective_monitors(settings):
-        destination = settings.destinations[monitor.destination]
-        if monitor.date_start is not None and monitor.date_end is not None:
-            start, end = monitor.date_start, monitor.date_end
-        else:
-            start = local_today + timedelta(days=1)
-            end = start + timedelta(days=settings.search_window_days - 1)
-        requests.append(
-            SearchRequest(
-                monitor_id=monitor.id,
-                destination_id=destination.id,
-                origins=settings.origin_airports,
-                destinations=destination.airports,
-                departure_start=start,
-                departure_end=end,
-                trip_days=trip_days_override or monitor.trip_days,
-                adults=1,
-                round_trip=True,
-                nonstop=True,
-            )
+    start = local_today + timedelta(days=SEARCH_WINDOW_START_OFFSET_DAYS)
+    end = start + timedelta(days=settings.search_days - 1)
+    return tuple(
+        SearchRequest(
+            destination_id=destination.id,
+            origins=settings.origin_airports,
+            destinations=destination.airports,
+            departure_start=start,
+            departure_end=end,
+            trip_days=settings.default_trip_days,
+            adults=1,
+            round_trip=True,
+            nonstop=True,
         )
-    return tuple(requests)
+        for destination in settings.destinations.values()
+    )
 
 
 def exchange_rate_is_current(
@@ -190,19 +146,6 @@ def _is_valid_booking_url(offer: DailyPriceItinerary) -> bool:
         "currencyCode": "TWD",
     }
     return all(query.get(key) == [value] for key, value in expected.items())
-
-
-def offer_identity(offer: DailyPriceItinerary) -> str:
-    """Identity for a route/date pair; price and timestamps are intentionally excluded."""
-    return "|".join(
-        (
-            offer.origin.upper(),
-            offer.destination.upper(),
-            offer.departure_date.isoformat(),
-            offer.return_date.isoformat(),
-            offer.airline.casefold().strip(),
-        )
-    )
 
 
 def _format_amount(amount: Decimal, currency: str, twd: int) -> str:
@@ -323,8 +266,8 @@ def build_offer_carousel(
     return {"type": "carousel", "contents": list(bubbles)}
 
 
-def carousel_alt_text(region: str, offers: tuple[PricedOffer, ...]) -> str:
-    """Notification-list text for a region carousel; LINE allows 1,500 chars
+def carousel_alt_text(label: str, offers: tuple[PricedOffer, ...]) -> str:
+    """Notification-list text for a carousel; LINE allows 1,500 chars
     and the LINE client enforces that limit before sending."""
     lowest = offers[0].reference_total_twd
-    return f"{region}低價機票提醒：{len(offers)} 筆，最低 NT${lowest:,}"
+    return f"{label}低價機票提醒：{len(offers)} 筆，最低 NT${lowest:,}"
