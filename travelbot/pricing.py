@@ -14,7 +14,7 @@ from .models import (
 )
 
 RATE_MAX_AGE_DAYS = 30
-OVERSIZED_OFFER_WARNING = "{count} 筆每日價格因完整訊息／訂票連結超過 LINE 長度限制，已略過並留待下次搜尋。"
+OVERSIZED_OFFER_WARNING = "{count} 筆每日價格因訂票連結超過 LINE 長度限制，已略過並留待下次搜尋。"
 JAPAN_REGION = "日本"
 AUTO_MONITOR_PREFIX = "auto-"
 # Kept only so synthesized monitors satisfy the Monitor shape; offer filtering

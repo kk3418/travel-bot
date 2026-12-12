@@ -8,18 +8,21 @@ from typing import Callable
 
 from .config import Settings
 from .constants import (
+    CAROUSEL_MAX_PAGES,
     LINE_MAX_MESSAGE_OBJECTS,
-    LINE_MAX_TEXT_UNITS,
+    LINE_MAX_URI_CHARS,
     MAX_OUTGOING_MESSAGES,
-    utf16_code_units,
 )
 from .models import OutboundMessage, PricedOffer, RouteSearchResult, SearchOutcome
 from .pricing import (
     OVERSIZED_OFFER_WARNING,
+    build_offer_bubble,
+    build_offer_carousel,
     build_search_requests,
+    build_status_bubble,
+    carousel_alt_text,
     effective_monitors,
     filter_offers,
-    format_offer_text,
     offer_identity,
 )
 from .provider import FlightProvider, FlightProviderError, FlightSourceNotConfigured
@@ -187,57 +190,159 @@ class TravelBotService:
                 return (OutboundMessage(GLOBAL_ERROR_MESSAGE),)
             if outcome.status == "no_results":
                 return (OutboundMessage("查無符合條件的機票"),)
-        result_messages, status_messages, skipped = self._compose_location_messages(
-            outcome, outcome.offers, include_status=True
+        result_messages, status_messages, oversized = self._compose_region_carousels(
+            outcome, self._lowest_offer_per_location(outcome), include_status=True
         )
         messages: list[OutboundMessage] = [
             message
             for _, message in sorted(result_messages, key=lambda item: item[0])
         ]
         messages.extend(status_messages)
-        if skipped:
+        if oversized:
             logger.warning(
-                "Skipped %s lowest-price offers whose complete LINE message exceeds the text limit.",
-                len(skipped),
+                "Skipped %s immediate-query offers whose booking link exceeds the LINE uri limit.",
+                len(oversized),
             )
             messages.append(
-                OutboundMessage(OVERSIZED_OFFER_WARNING.format(count=len(skipped)))
+                OutboundMessage(OVERSIZED_OFFER_WARNING.format(count=len(oversized)))
             )
         if not messages:
             return (OutboundMessage("無法完整顯示查詢結果，請稍後再試。"),)
         return tuple(messages)
 
-    def _compose_location_messages(
+    def _destination_of_result(
+        self, result: RouteSearchResult
+    ) -> str | None:
+        monitor = self._monitors.get(result.monitor_id)
+        if monitor is not None:
+            return monitor.destination
+        return self._airports_to_destination.get(result.destination.upper())
+
+    def _compose_region_carousels(
         self,
         outcome: SearchOutcome,
         offers: tuple[PricedOffer, ...],
         *,
         include_status: bool,
     ) -> tuple[list[tuple[int, OutboundMessage]], list[OutboundMessage], list[PricedOffer]]:
-        """Per-location messages sorted lowest-price first, statuses last.
+        """Region-grouped carousel messages, cheapest-first, plus status texts.
 
-        `include_status=False` (scheduled push) emits only locations whose
-        lowest offer is part of `offers`; locations without deliverable offers
-        are silent there.
+        A region's offers form one swiping message; pages are cheapest-first
+        and a region with more than CAROUSEL_MAX_PAGES pages is split into
+        additional carousels without dropping or duplicating offers. Partial
+        route failures ride along as a trailing status bubble inside the same
+        carousel instead of a separate text message. `include_status=False`
+        (scheduled push) emits carousels only: locations without deliverable
+        offers are silent there.
+
+        Returns (result_messages, status_messages, oversized_offers);
+        oversized offers whose booking link cannot fit a LINE uri action are
+        reported back so callers can warn without notifying them.
         """
-        result_messages: list[tuple[int, OutboundMessage]] = []
-        status_messages: list[OutboundMessage] = []
-        skipped: list[PricedOffer] = []
-        for destination_id, name, results in self._location_groups(
-            outcome.route_results
-        ):
-            message, lowest = self._location_message(
-                destination_id, name, results, offers, include_status=include_status
-            )
-            if message is None:
-                if lowest is not None:
-                    skipped.append(lowest)
-                continue
-            if message.offer is not None:
-                result_messages.append((message.offer.reference_total_twd, message))
+        deliverable: list[PricedOffer] = []
+        oversized: list[PricedOffer] = []
+        for priced in offers:
+            if len(priced.offer.booking_url) > LINE_MAX_URI_CHARS:
+                oversized.append(priced)
             else:
-                status_messages.append(message)
-        return result_messages, status_messages, skipped
+                deliverable.append(priced)
+
+        result_messages: list[tuple[int, OutboundMessage]] = []
+        annotations = self._region_failure_annotations(outcome.route_results)
+        for region, region_offers in self._group_offers_by_region(
+            tuple(deliverable)
+        ):
+            chunks = [
+                region_offers[start : start + CAROUSEL_MAX_PAGES]
+                for start in range(0, len(region_offers), CAROUSEL_MAX_PAGES)
+            ]
+            annotation = annotations.get(region)
+            for index, chunk in enumerate(chunks):
+                bubbles = tuple(build_offer_bubble(priced) for priced in chunk)
+                if index == len(chunks) - 1 and annotation is not None:
+                    bubbles = bubbles + (build_status_bubble(annotation),)
+                message = OutboundMessage(
+                    text=carousel_alt_text(region, tuple(chunk)),
+                    offer=chunk[0],
+                    offers=tuple(chunk),
+                    flex=build_offer_carousel(bubbles),
+                )
+                result_messages.append((chunk[0].reference_total_twd, message))
+
+        status_messages: list[OutboundMessage] = []
+        if include_status:
+            candidate_airports = {
+                priced.offer.destination.upper() for priced in offers
+            }
+            for _, name, results in self._location_groups(outcome.route_results):
+                airports = {result.destination.upper() for result in results}
+                if candidate_airports & airports:
+                    # The location contributed a page (or its page was skipped
+                    # as oversized); no separate status text for it.
+                    continue
+                if any(result.status == "ok" for result in results):
+                    status_messages.append(
+                        OutboundMessage(NO_RESULTS_MESSAGE.format(location=name))
+                    )
+                elif any(
+                    result.status in FAILURE_DETAIL_TEXTS for result in results
+                ):
+                    status_messages.append(
+                        OutboundMessage(
+                            f"{name}：{'；'.join(_failure_details(results))}。"
+                        )
+                    )
+                else:
+                    status_messages.append(
+                        OutboundMessage(LOCATION_UNSUPPORTED_MESSAGE.format(location=name))
+                    )
+        return result_messages, status_messages, oversized
+
+    def _group_offers_by_region(
+        self, offers: tuple[PricedOffer, ...]
+    ) -> list[tuple[str, tuple[PricedOffer, ...]]]:
+        """Group offers by destination region; pages cheapest-first within a
+        region, regions ordered by their cheapest offer."""
+        by_region: dict[str, list[PricedOffer]] = {}
+        for priced in offers:
+            destination_id = self._airports_to_destination.get(
+                priced.offer.destination.upper()
+            )
+            if destination_id is None:
+                continue
+            region = self.settings.destinations[destination_id].region
+            by_region.setdefault(region, []).append(priced)
+        groups = [
+            (
+                region,
+                tuple(sorted(items, key=lambda priced: priced.reference_total_twd)),
+            )
+            for region, items in by_region.items()
+        ]
+        groups.sort(key=lambda pair: pair[1][0].reference_total_twd)
+        return groups
+
+    def _region_failure_annotations(
+        self, route_results: tuple[RouteSearchResult, ...]
+    ) -> dict[str, str]:
+        """Per-region ⚠️ annotation lines for failed routes (error/quota only;
+        unsupported routes stay silent)."""
+        details_by_region: dict[str, list[str]] = {}
+        for result in route_results:
+            if result.status not in FAILURE_DETAIL_TEXTS:
+                continue
+            destination_id = self._destination_of_result(result)
+            if destination_id is None:
+                continue
+            region = self.settings.destinations[destination_id].region
+            route = f"{result.origin.upper()} ⇄ {result.destination.upper()}"
+            details_by_region.setdefault(region, []).append(
+                f"{route}：{FAILURE_DETAIL_TEXTS[result.status]}"
+            )
+        return {
+            region: f"{FAILURE_ANNOTATION_PREFIX}{'；'.join(details)}。"
+            for region, details in details_by_region.items()
+        }
 
     def _location_groups(
         self, route_results: tuple[RouteSearchResult, ...]
@@ -246,12 +351,7 @@ class TravelBotService:
         ordered: list[str] = []
         groups: dict[str, list[RouteSearchResult]] = {}
         for result in route_results:
-            monitor = self._monitors.get(result.monitor_id)
-            destination_id = (
-                monitor.destination
-                if monitor is not None
-                else self._airports_to_destination.get(result.destination.upper())
-            )
+            destination_id = self._destination_of_result(result)
             if destination_id is None:
                 continue
             if destination_id not in groups:
@@ -266,63 +366,6 @@ class TravelBotService:
             )
             for destination_id in ordered
         ]
-
-    def _location_message(
-        self,
-        destination_id: str,
-        name: str,
-        results: tuple[RouteSearchResult, ...],
-        offers: tuple[PricedOffer, ...],
-        *,
-        include_status: bool = True,
-    ) -> tuple[OutboundMessage | None, PricedOffer | None]:
-        """One message per location: its lowest price, or a single status line.
-
-        Unsupported routes (TSA origins included) are deliberately silent:
-        Tigerair does not serve them, so they would only add noise. Route
-        failures merge into the same location message, keeping one message
-        per location no matter how its routes split between success and error.
-
-        Returns (message, lowest_offer); message is None when the location has
-        nothing deliverable (no offer in `offers`, or its lowest offer does
-        not fit the LINE text limit), or when statuses are excluded for the
-        scheduled push.
-        """
-        airports = {result.destination.upper() for result in results}
-        failures = [result for result in results if result.status in FAILURE_DETAIL_TEXTS]
-        location_offers = [
-            priced
-            for priced in offers
-            if priced.offer.destination.upper() in airports
-        ]
-        if location_offers:
-            lowest = min(
-                location_offers, key=lambda priced: priced.reference_total_twd
-            )
-            text = format_offer_text(lowest)
-            details = _failure_details(results)
-            if details:
-                text = "\n".join(
-                    (text, f"{FAILURE_ANNOTATION_PREFIX}{'；'.join(details)}。")
-                )
-            if utf16_code_units(text) > LINE_MAX_TEXT_UNITS:
-                return None, lowest
-            return OutboundMessage(text, offer=lowest), lowest
-        if any(result.status == "ok" for result in results):
-            if not include_status:
-                return None, None
-            return OutboundMessage(NO_RESULTS_MESSAGE.format(location=name)), None
-        if not include_status:
-            return None, None
-        if failures:
-            return (
-                OutboundMessage(f"{name}：{'；'.join(_failure_details(results))}。"),
-                None,
-            )
-        return (
-            OutboundMessage(LOCATION_UNSUPPORTED_MESSAGE.format(location=name)),
-            None,
-        )
 
     def _lowest_offer_per_location(
         self, outcome: SearchOutcome
@@ -386,9 +429,7 @@ class TravelBotService:
                 )
             first_batch = messages[:LINE_MAX_MESSAGE_OBJECTS]
             try:
-                await self.line.reply_messages(
-                    reply_token, tuple(message.text for message in first_batch)
-                )
+                await self.line.reply_messages(reply_token, first_batch)
             except LineApiError:
                 logger.exception("Immediate-query first reply batch failed; stopping delivery.")
                 return
@@ -450,20 +491,20 @@ class TravelBotService:
             if not pending:
                 self.store.finish_schedule_run(local_date, "no_new_offers", self.now())
                 return RunResult(status="no_new_offers")
-            result_messages, _, skipped = self._compose_location_messages(
+            result_messages, _, oversized = self._compose_region_carousels(
                 outcome, tuple(pending), include_status=False
             )
-            if skipped:
+            if oversized:
                 logger.warning(
-                    "Skipped %s scheduled offers whose complete LINE message exceeds the text limit.",
-                    len(skipped),
+                    "Skipped %s scheduled offers whose booking link exceeds the LINE uri limit.",
+                    len(oversized),
                 )
             messages: list[OutboundMessage] = [
                 message
                 for _, message in sorted(result_messages, key=lambda item: item[0])
             ]
             if not messages:
-                logger.error("No matching fare message fits the LINE text limit.")
+                logger.error("No matching fare message fits the LINE message limits.")
                 self.store.finish_schedule_run(local_date, "message_too_long", self.now())
                 return RunResult(status="message_too_long")
             if exceeds_message_limit(tuple(messages)):
@@ -484,7 +525,7 @@ class TravelBotService:
             sent_at = self.now()
             status = "notified_partial" if has_source_error else "notified"
             self.store.finish_schedule_run(local_date, status, sent_at)
-            delivered_count = sum(message.offer is not None for message in messages)
+            delivered_count = sum(len(message.offers) for message in messages)
             return RunResult(status=status, matches=delivered_count)
         except (LineApiError, FlightProviderError):
             logger.exception("Scheduled search could not complete.")
@@ -526,9 +567,7 @@ class TravelBotService:
         ):
             batch = messages[start : start + LINE_MAX_MESSAGE_OBJECTS]
             try:
-                await self.line.push_messages(
-                    recipient_id, tuple(message.text for message in batch)
-                )
+                await self.line.push_messages(recipient_id, batch)
             except LineApiError:
                 logger.exception(
                     "%s push batch %s/%s failed; stopping remaining batches.",
@@ -544,10 +583,13 @@ class TravelBotService:
         self, messages: tuple[OutboundMessage, ...], sent_at: datetime
     ) -> None:
         for message in messages:
-            if message.offer is not None:
+            delivered = message.offers or (
+                (message.offer,) if message.offer is not None else ()
+            )
+            for priced in delivered:
                 self.store.record_notified(
-                    offer_identity(message.offer.offer),
-                    message.offer.reference_total_twd,
+                    offer_identity(priced.offer),
+                    priced.reference_total_twd,
                     sent_at,
                 )
 

@@ -3,11 +3,19 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 from typing import Protocol
 
 import httpx
 
-from .constants import LINE_MAX_MESSAGE_OBJECTS, LINE_MAX_TEXT_UNITS, utf16_code_units
+from .constants import (
+    LINE_MAX_ALT_TEXT_UNITS,
+    LINE_MAX_FLEX_JSON_BYTES,
+    LINE_MAX_MESSAGE_OBJECTS,
+    LINE_MAX_TEXT_UNITS,
+    utf16_code_units,
+)
+from .models import OutboundMessage
 
 
 class LineApiError(RuntimeError):
@@ -33,9 +41,13 @@ class LineClient(Protocol):
 
     async def push(self, recipient_id: str, text: str) -> None: ...
 
-    async def reply_messages(self, reply_token: str, texts: tuple[str, ...]) -> None: ...
+    async def reply_messages(
+        self, reply_token: str, messages: tuple[OutboundMessage, ...]
+    ) -> None: ...
 
-    async def push_messages(self, recipient_id: str, texts: tuple[str, ...]) -> None: ...
+    async def push_messages(
+        self, recipient_id: str, messages: tuple[OutboundMessage, ...]
+    ) -> None: ...
 
 
 class HttpLineClient:
@@ -57,25 +69,29 @@ class HttpLineClient:
         return bool(self.channel_access_token)
 
     async def reply(self, reply_token: str, text: str) -> None:
-        await self.reply_messages(reply_token, (text,))
+        await self.reply_messages(reply_token, (OutboundMessage(text),))
 
-    async def reply_messages(self, reply_token: str, texts: tuple[str, ...]) -> None:
-        messages = _message_objects(texts)
+    async def reply_messages(
+        self, reply_token: str, messages: tuple[OutboundMessage, ...]
+    ) -> None:
+        objects = _message_objects(messages)
         await self._post(
             "/v2/bot/message/reply",
-            {"replyToken": reply_token, "messages": messages},
+            {"replyToken": reply_token, "messages": objects},
         )
 
     async def push(self, recipient_id: str, text: str) -> None:
-        await self.push_messages(recipient_id, (text,))
+        await self.push_messages(recipient_id, (OutboundMessage(text),))
 
-    async def push_messages(self, recipient_id: str, texts: tuple[str, ...]) -> None:
+    async def push_messages(
+        self, recipient_id: str, messages: tuple[OutboundMessage, ...]
+    ) -> None:
         if not recipient_id:
             raise LineApiError("LINE recipient is not configured.")
-        messages = _message_objects(texts)
+        objects = _message_objects(messages)
         await self._post(
             "/v2/bot/message/push",
-            {"to": recipient_id, "messages": messages},
+            {"to": recipient_id, "messages": objects},
         )
 
     async def _post(self, path: str, payload: dict[str, object]) -> None:
@@ -101,11 +117,34 @@ def _line_text(text: str) -> str:
     return text
 
 
-def _message_objects(texts: tuple[str, ...]) -> list[dict[str, str]]:
-    if not texts:
+def _line_alt_text(text: str) -> str:
+    if utf16_code_units(text) > LINE_MAX_ALT_TEXT_UNITS:
+        raise LineApiError(
+            "LINE flex altText exceeds the 1,500 UTF-16 code-unit limit."
+        )
+    return text
+
+
+def _message_object(message: OutboundMessage) -> dict[str, object]:
+    if message.flex is None:
+        return {"type": "text", "text": _line_text(message.text)}
+    flex_bytes = json.dumps(message.flex, ensure_ascii=False).encode("utf-8")
+    if len(flex_bytes) > LINE_MAX_FLEX_JSON_BYTES:
+        raise LineApiError(
+            "LINE flex message exceeds the 50 KB carousel JSON limit."
+        )
+    return {
+        "type": "flex",
+        "altText": _line_alt_text(message.text),
+        "contents": message.flex,
+    }
+
+
+def _message_objects(messages: tuple[OutboundMessage, ...]) -> list[dict[str, object]]:
+    if not messages:
         raise LineApiError("At least one LINE message is required.")
-    if len(texts) > LINE_MAX_MESSAGE_OBJECTS:
+    if len(messages) > LINE_MAX_MESSAGE_OBJECTS:
         raise LineApiError(
             f"A LINE request cannot contain more than {LINE_MAX_MESSAGE_OBJECTS} messages."
         )
-    return [{"type": "text", "text": _line_text(text)} for text in texts]
+    return [_message_object(message) for message in messages]

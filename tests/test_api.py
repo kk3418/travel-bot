@@ -108,7 +108,10 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(response.status_code, 200)
         await self.line.reply_event.wait()
-        self.assertEqual(self.line.replies, [("reply-1", SOURCE_UNCONFIGURED_MESSAGE)])
+        replies = self.line.replies
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0][0], "reply-1")
+        self.assertEqual(replies[0][1].text, SOURCE_UNCONFIGURED_MESSAGE)
         self.assertEqual(self.line.pushes, [])
 
     async def test_ignores_non_allowlisted_user(self) -> None:
@@ -196,7 +199,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         await self.line.reply_event.wait()
         self.assertEqual(self.line.replies[0][0], "reply-malformed")
-        self.assertIn("立即查詢", self.line.replies[0][1])
+        self.assertIn("立即查詢", self.line.replies[0][1].text)
         self.assertEqual(provider.requests, [])
 
 
