@@ -144,12 +144,9 @@ async def _handle_event(
     from .commands import CommandError, parse_immediate_command
 
     try:
-        days = parse_immediate_command(
-            str(message.get("text", "")), settings.default_trip_days
-        )
-        if days is None:
+        if not parse_immediate_command(str(message.get("text", ""))):
             return
-        await service.handle_immediate_query(reply_token, sender_id, days)
+        await service.handle_immediate_query(reply_token, sender_id)
     except CommandError as error:
         try:
             await line.reply(reply_token, str(error))

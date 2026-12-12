@@ -26,17 +26,6 @@ class Destination:
 
 
 @dataclass(frozen=True)
-class Monitor:
-    id: str
-    enabled: bool
-    destination: str
-    max_price_twd: int
-    trip_days: int
-    date_start: date | None
-    date_end: date | None
-
-
-@dataclass(frozen=True)
 class ExchangeRate:
     twd_per_unit: Decimal
     as_of: date
@@ -47,11 +36,10 @@ class Settings:
     root: Path
     timezone: ZoneInfo
     daily_at: time
-    search_window_days: int
+    search_days: int
     default_trip_days: int
     origin_airports: tuple[str, ...]
     destinations: dict[str, Destination]
-    monitors: tuple[Monitor, ...]
     exchange_rates_to_twd: dict[str, ExchangeRate]
     state_path: Path
     line_channel_secret: str
@@ -108,9 +96,18 @@ def load_settings(
         raise ConfigurationError(f"Unable to read destinations file: {error}") from error
 
     destinations = _parse_destinations(destination_data)
-    monitors = _parse_monitors(raw.get("monitors"), destinations)
     rates = _parse_exchange_rates(raw.get("exchange_rates_to_twd", {}))
     rates.setdefault("TWD", ExchangeRate(Decimal("1"), date.today()))
+
+    removed_keys = [key for key in ("monitors", "search_window_days") if key in raw]
+    if removed_keys:
+        raise ConfigurationError(
+            "Config keys no longer supported: "
+            + ", ".join(f"'{key}'" for key in removed_keys)
+            + ". Remove them from config.json; the search window is now set by the "
+            "TRAVEL_BOT_SEARCH_DAYS environment variable (days from the window's "
+            "start date)."
+        )
 
     try:
         timezone = ZoneInfo(raw.get("timezone", "Asia/Taipei"))
@@ -121,7 +118,11 @@ def load_settings(
     if not isinstance(schedule, dict):
         raise ConfigurationError("'schedule' must be an object.")
     daily_at = _parse_time(schedule.get("daily_at", "09:00"))
-    window_days = _positive_int(raw.get("search_window_days", 90), "search_window_days")
+    search_days = _bounded_int(
+        env.get("TRAVEL_BOT_SEARCH_DAYS", "90"),
+        "TRAVEL_BOT_SEARCH_DAYS",
+        maximum=366,
+    )
     default_trip_days = _positive_int(
         raw.get("default_trip_days", 5), "default_trip_days"
     )
@@ -137,11 +138,10 @@ def load_settings(
         root=root,
         timezone=timezone,
         daily_at=daily_at,
-        search_window_days=window_days,
+        search_days=search_days,
         default_trip_days=default_trip_days,
         origin_airports=origins,
         destinations=destinations,
-        monitors=monitors,
         exchange_rates_to_twd=rates,
         state_path=state_path,
         line_channel_secret=env.get("LINE_CHANNEL_SECRET", ""),
@@ -152,9 +152,12 @@ def load_settings(
 
 
 def _parse_destinations(value: Any) -> dict[str, Destination]:
-    if not isinstance(value, list):
-        raise ConfigurationError("The destinations file must contain a list.")
+    if not isinstance(value, list) or not value:
+        raise ConfigurationError(
+            "The destinations file must contain a non-empty list."
+        )
     parsed: dict[str, Destination] = {}
+    airport_owner: dict[str, str] = {}
     for item in value:
         if not isinstance(item, dict):
             raise ConfigurationError("Each destination must be an object.")
@@ -170,6 +173,15 @@ def _parse_destinations(value: Any) -> dict[str, Destination]:
             raise ConfigurationError(f"Duplicate destination id: {destination_id}")
         if not isinstance(region, str):
             raise ConfigurationError(f"Destination '{destination_id}' has invalid region.")
+        for airport in airports:
+            owner = airport_owner.get(airport)
+            if owner is not None:
+                raise ConfigurationError(
+                    f"Airport {airport} is listed under both '{owner}' and "
+                    f"'{destination_id}'; each airport may belong to one "
+                    "destination only."
+                )
+            airport_owner[airport] = destination_id
         parsed[destination_id] = Destination(
             id=destination_id,
             name=name,
@@ -177,68 +189,6 @@ def _parse_destinations(value: Any) -> dict[str, Destination]:
             airports=airports,
         )
     return parsed
-
-
-def _parse_monitors(value: Any, destinations: dict[str, Destination]) -> tuple[Monitor, ...]:
-    if not isinstance(value, list):
-        raise ConfigurationError("'monitors' must be a list.")
-    parsed: list[Monitor] = []
-    seen: set[str] = set()
-    for item in value:
-        if not isinstance(item, dict):
-            raise ConfigurationError("Each monitor must be an object.")
-        monitor_id = item.get("id")
-        if not isinstance(monitor_id, str) or not monitor_id.strip():
-            raise ConfigurationError("Each monitor needs a non-empty id.")
-        if monitor_id in seen:
-            raise ConfigurationError(f"Duplicate monitor id: {monitor_id}")
-        seen.add(monitor_id)
-        destination_id = item.get("destination")
-        if not isinstance(destination_id, str):
-            raise ConfigurationError(
-                f"Monitor '{monitor_id}' destination must be a string id."
-            )
-        if destination_id not in destinations:
-            raise ConfigurationError(
-                f"Monitor '{monitor_id}' refers to an unknown destination."
-            )
-        enabled = item.get("enabled")
-        if not isinstance(enabled, bool):
-            raise ConfigurationError(f"Monitor '{monitor_id}' needs boolean enabled.")
-        max_price = _positive_int(item.get("max_price_twd"), f"{monitor_id}.max_price_twd")
-        trip_days = _positive_int(item.get("trip_days"), f"{monitor_id}.trip_days")
-        if trip_days > 60:
-            raise ConfigurationError(f"Monitor '{monitor_id}' trip_days must not exceed 60.")
-        start, end = _parse_date_range(item.get("date_range"), monitor_id)
-        parsed.append(
-            Monitor(
-                id=monitor_id,
-                enabled=enabled,
-                destination=destination_id,
-                max_price_twd=max_price,
-                trip_days=trip_days,
-                date_start=start,
-                date_end=end,
-            )
-        )
-    return tuple(parsed)
-
-
-def _parse_date_range(value: Any, monitor_id: str) -> tuple[date | None, date | None]:
-    if value is None:
-        return None, None
-    if not isinstance(value, dict) or not value.get("start") or not value.get("end"):
-        raise ConfigurationError(
-            f"Monitor '{monitor_id}' date_range must have start and end, or be null."
-        )
-    try:
-        start = date.fromisoformat(value["start"])
-        end = date.fromisoformat(value["end"])
-    except (TypeError, ValueError) as error:
-        raise ConfigurationError(f"Monitor '{monitor_id}' has invalid date_range.") from error
-    if end < start:
-        raise ConfigurationError(f"Monitor '{monitor_id}' date_range end precedes start.")
-    return start, end
 
 
 def _parse_exchange_rates(value: Any) -> dict[str, ExchangeRate]:
@@ -280,6 +230,22 @@ def _positive_int(value: Any, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ConfigurationError(f"'{field}' must be a positive integer.")
     return value
+
+
+def _bounded_int(value: Any, field: str, *, maximum: int) -> int:
+    """Parse a positive-integer environment variable with an upper bound."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        try:
+            parsed = int(str(value))
+        except (TypeError, ValueError) as error:
+            raise ConfigurationError(f"'{field}' must be an integer.") from error
+    else:
+        parsed = value
+    if parsed <= 0 or parsed > maximum:
+        raise ConfigurationError(
+            f"'{field}' must be an integer between 1 and {maximum}."
+        )
+    return parsed
 
 
 def _parse_time(value: Any) -> time:

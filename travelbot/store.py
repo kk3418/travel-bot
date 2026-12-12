@@ -1,15 +1,55 @@
 from __future__ import annotations
 
+import logging
 import sqlite3
 import threading
 from datetime import date, datetime
 from pathlib import Path
 
-from .models import RouteSearchResult
+logger = logging.getLogger(__name__)
+
+# The dedup-history table only exists in the pre-overhaul schema; seeing it
+# means this database file predates the redesign and everything in it is
+# legacy data the redesign deliberately discards (dedup history, per-route
+# run logs keyed by the removed monitor id).
+_LEGACY_MARKER_TABLE = "notified_offers"
+_KNOWN_TABLES = (
+    "schedule_runs",
+    "notified_offers",
+    "webhook_events",
+    "source_budget_daily",
+    "schedule_route_runs",
+)
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS schedule_runs (
+    local_date TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS webhook_events (
+    event_id TEXT PRIMARY KEY,
+    seen_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS source_budget_daily (
+    local_date TEXT PRIMARY KEY,
+    upstream_requests INTEGER NOT NULL DEFAULT 0,
+    manual_queries INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+"""
 
 
 class NotificationStore:
-    """SQLite store for delivery idempotency, route status, and source budgets."""
+    """SQLite store for schedule idempotency, webhook dedup, and source budgets.
+
+    Older deployments kept per-offer dedup history and per-route run logs in
+    this file; both mechanisms are gone and their table shapes are
+    incompatible with the current code. On startup, the presence of the old
+    ``notified_offers`` table marks a legacy database: every known table is
+    dropped and recreated, discarding all data (a deliberate reset — nothing
+    in the old schema is worth migrating, and a half-migrated file would fail
+    at query time, not at startup). Fresh databases are created as usual.
+    """
 
     def __init__(self, path: Path | str) -> None:
         self.path = str(path)
@@ -23,40 +63,27 @@ class NotificationStore:
         with self._lock:
             self._connection.execute("PRAGMA journal_mode=WAL")
             self._connection.execute("PRAGMA foreign_keys=ON")
-            self._connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS schedule_runs (
-                    local_date TEXT PRIMARY KEY,
-                    status TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS notified_offers (
-                    identity TEXT PRIMARY KEY,
-                    lowest_price_twd INTEGER NOT NULL,
-                    last_notified_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS webhook_events (
-                    event_id TEXT PRIMARY KEY,
-                    seen_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS source_budget_daily (
-                    local_date TEXT PRIMARY KEY,
-                    upstream_requests INTEGER NOT NULL DEFAULT 0,
-                    manual_queries INTEGER NOT NULL DEFAULT 0,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS schedule_route_runs (
-                    local_date TEXT NOT NULL,
-                    monitor_id TEXT NOT NULL,
-                    origin TEXT NOT NULL,
-                    destination TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    error_message TEXT,
-                    updated_at TEXT NOT NULL,
-                    PRIMARY KEY(local_date, monitor_id, origin, destination)
-                );
-                """
-            )
+            self._reset_legacy_schema()
+            self._connection.executescript(_SCHEMA)
+
+    def _reset_legacy_schema(self) -> None:
+        """Drop and rebuild legacy tables when the pre-overhaul schema is found."""
+        if not self._table_exists(_LEGACY_MARKER_TABLE):
+            return
+        logger.warning(
+            "Legacy database schema detected at %s; dropping known tables and "
+            "recreating the schema (all existing data is discarded by design).",
+            self.path,
+        )
+        for table in _KNOWN_TABLES:
+            self._connection.execute(f"DROP TABLE IF EXISTS {table}")
+
+    def _table_exists(self, table: str) -> bool:
+        row = self._connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone()
+        return row is not None
 
     def claim_schedule_run(self, local_date: date, now: datetime) -> bool:
         """Claim at most one scheduled attempt per local calendar day."""
@@ -88,54 +115,6 @@ class NotificationStore:
                 (local_date.isoformat(),),
             ).fetchone()
             return None if row is None else str(row["status"])
-
-    def record_schedule_route_statuses(
-        self,
-        local_date: date,
-        results: tuple[RouteSearchResult, ...],
-        now: datetime,
-    ) -> None:
-        with self._lock:
-            self._connection.executemany(
-                """
-                INSERT INTO schedule_route_runs(
-                    local_date, monitor_id, origin, destination,
-                    status, error_message, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(local_date, monitor_id, origin, destination) DO UPDATE SET
-                    status = excluded.status,
-                    error_message = excluded.error_message,
-                    updated_at = excluded.updated_at
-                """,
-                [
-                    (
-                        local_date.isoformat(),
-                        result.monitor_id,
-                        result.origin,
-                        result.destination,
-                        result.status,
-                        result.error_message,
-                        now.isoformat(),
-                    )
-                    for result in results
-                ],
-            )
-
-    def schedule_route_statuses(
-        self, local_date: date
-    ) -> tuple[tuple[str, str, str, str, str], ...]:
-        with self._lock:
-            rows = self._connection.execute(
-                """
-                SELECT monitor_id, origin, destination, status,
-                       COALESCE(error_message, '')
-                FROM schedule_route_runs
-                WHERE local_date = ?
-                ORDER BY monitor_id, origin, destination
-                """,
-                (local_date.isoformat(),),
-            ).fetchall()
-            return tuple(tuple(str(value) for value in row) for row in rows)
 
     def claim_manual_query(
         self, local_date: date, now: datetime, *, daily_limit: int = 3
@@ -224,27 +203,6 @@ class NotificationStore:
             """,
             (local_date.isoformat(), now.isoformat()),
         )
-
-    def lowest_notified_price(self, identity: str) -> int | None:
-        with self._lock:
-            row = self._connection.execute(
-                "SELECT lowest_price_twd FROM notified_offers WHERE identity = ?",
-                (identity,),
-            ).fetchone()
-            return None if row is None else int(row["lowest_price_twd"])
-
-    def record_notified(self, identity: str, price_twd: int, now: datetime) -> None:
-        with self._lock:
-            self._connection.execute(
-                """
-                INSERT INTO notified_offers(identity, lowest_price_twd, last_notified_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(identity) DO UPDATE SET
-                    lowest_price_twd = MIN(lowest_price_twd, excluded.lowest_price_twd),
-                    last_notified_at = excluded.last_notified_at
-                """,
-                (identity, price_twd, now.isoformat()),
-            )
 
     def claim_webhook_event(self, event_id: str, now: datetime) -> bool:
         with self._lock:

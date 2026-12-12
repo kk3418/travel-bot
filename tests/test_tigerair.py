@@ -31,7 +31,7 @@ NOW = datetime(2026, 12, 11, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 
 
 def request(
-    monitor_id: str = "monitor",
+    destination_id: str = "japan",
     *,
     origins=("TPE",),
     destinations=("KIX",),
@@ -40,8 +40,7 @@ def request(
     days=5,
 ) -> SearchRequest:
     return SearchRequest(
-        monitor_id=monitor_id,
-        destination_id="japan",
+        destination_id=destination_id,
         origins=origins,
         destinations=destinations,
         departure_start=start,
@@ -216,21 +215,21 @@ class TigerairProviderTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.store.budget_usage(NOW.date()), (10, 0))
 
-    async def test_multiple_monitors_share_union_ranges_and_pair_their_own_trip_days(self) -> None:
-        first = request("short", start=date(2027, 1, 10), end=date(2027, 1, 12), days=3)
-        second = request("long", start=date(2027, 1, 20), end=date(2027, 1, 21), days=7)
+    async def test_requests_sharing_a_route_union_their_ranges_and_pair_their_own_trip_days(self) -> None:
+        first = request("dest-a", start=date(2027, 1, 10), end=date(2027, 1, 12), days=3)
+        second = request("dest-b", start=date(2027, 1, 20), end=date(2027, 1, 21), days=7)
         results = await self.provider.search((first, second), manual=False, now=NOW)
         self.assertEqual(len(self.transport.calls), 2)
         outbound_call, inbound_call = self.transport.calls
         self.assertEqual(outbound_call[2:], (date(2027, 1, 10), date(2027, 1, 21)))
         self.assertEqual(inbound_call[2:], (date(2027, 1, 13), date(2027, 1, 28)))
-        by_monitor = {result.monitor_id: result for result in results}
+        by_destination = {result.destination_id: result for result in results}
         self.assertEqual(
-            [offer.return_date for offer in by_monitor["short"].offers],
+            [offer.return_date for offer in by_destination["dest-a"].offers],
             [date(2027, 1, 13), date(2027, 1, 14), date(2027, 1, 15)],
         )
         self.assertEqual(
-            [offer.return_date for offer in by_monitor["long"].offers],
+            [offer.return_date for offer in by_destination["dest-b"].offers],
             [date(2027, 1, 27), date(2027, 1, 28)],
         )
 
@@ -259,21 +258,21 @@ class TigerairProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.transport.calls), 3)
         self.assertEqual(self.store.budget_usage(NOW.date()), (3, 0))
 
-    async def test_pairing_failure_is_isolated_to_its_monitor(self) -> None:
+    async def test_pairing_failure_is_isolated_to_its_request(self) -> None:
         original_pair = pair_daily_prices
 
-        def pair_with_one_bad_monitor(request, **kwargs):
-            if request.monitor_id == "bad":
+        def pair_with_one_bad_request(request, **kwargs):
+            if request.destination_id == "bad":
                 raise ValueError("bad pair")
             return original_pair(request, **kwargs)
 
-        with patch("travelbot.tigerair.pair_daily_prices", side_effect=pair_with_one_bad_monitor):
+        with patch("travelbot.tigerair.pair_daily_prices", side_effect=pair_with_one_bad_request):
             results = await self.provider.search(
                 (request("bad"), request("good")), manual=False, now=NOW
             )
-        by_monitor = {result.monitor_id: result for result in results}
-        self.assertEqual(by_monitor["bad"].status, "error")
-        self.assertEqual(by_monitor["good"].status, "ok")
+        by_destination = {result.destination_id: result for result in results}
+        self.assertEqual(by_destination["bad"].status, "error")
+        self.assertEqual(by_destination["good"].status, "ok")
         self.assertEqual(len(self.transport.calls), 2)
 
     async def test_fourth_manual_query_is_stopped_before_io(self) -> None:

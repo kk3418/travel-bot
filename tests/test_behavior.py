@@ -20,8 +20,8 @@ import uvicorn
 
 from tests.helpers import FakeLineClient, make_settings, message_text_content
 from travelbot.api import create_app
-from travelbot.config import Destination, Monitor, Settings
-from travelbot.service import SOURCE_UNCONFIGURED_MESSAGE, TravelBotService
+from travelbot.config import Destination, Settings
+from travelbot.service import QUOTA_EXHAUSTED_MESSAGE, TravelBotService
 from travelbot.store import NotificationStore
 from travelbot.tigerair import (
     DAILY_PRICES_SOURCE,
@@ -29,47 +29,33 @@ from travelbot.tigerair import (
     TigerairDailyPriceProvider,
 )
 
+
 NOW = datetime(2026, 12, 11, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
-DEPARTURE_DATE = date(2027, 1, 10)
+# The search window starts one month out: 2026-12-11 + 30 days.
+WINDOW_START = date(2027, 1, 10)
 RETURN_DATE = date(2027, 1, 15)
-
-
-def behavior_monitor(monitor_id: str, destination_id: str) -> Monitor:
-    return Monitor(
-        id=monitor_id,
-        enabled=True,
-        destination=destination_id,
-        max_price_twd=12000,
-        trip_days=5,
-        date_start=DEPARTURE_DATE,
-        date_end=DEPARTURE_DATE,
-    )
 
 
 def behavior_settings(
     root: Path,
     *,
     destinations: dict[str, Destination],
-    monitors: tuple[Monitor, ...],
     origins: tuple[str, ...] = ("TPE",),
+    search_days: int = 1,
 ) -> Settings:
-    settings = make_settings(root, monitors=monitors)
+    settings = make_settings(root)
     return replace(
         settings,
         origin_airports=origins,
         destinations=destinations,
-        monitors=monitors,
-        search_window_days=1,
+        search_days=search_days,
     )
 
 
 def single_route_settings(root: Path) -> Settings:
     return behavior_settings(
         root,
-        destinations={
-            "osaka": Destination("osaka", "大阪", "日本", ("KIX",)),
-        },
-        monitors=(behavior_monitor("osaka-5-days", "osaka"),),
+        destinations={"osaka": Destination("osaka", "大阪", "日本", ("KIX",))},
     )
 
 
@@ -209,7 +195,7 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
                         "message": {
                             "id": f"behavior-message-{event_number}",
                             "type": "text",
-                            "text": "立即查詢 5",
+                            "text": "立即查詢",
                         },
                     }
                 ]
@@ -259,16 +245,13 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(self.service, TravelBotService)
         self.assertIs(self.app.state.store, self.store)
         self.assertNotEqual(Path(self.store.path), Path("data/travelbot.sqlite3"))
-        self.store.record_notified("behavior-health-write", 1234, self.now)
-        self.assertEqual(
-            self.store.lowest_notified_price("behavior-health-write"), 1234
-        )
-        self.assertTrue(settings.state_path.is_file())
-        self.assertEqual(self.upstream.calls, [])
+        # The redesigned schema carries the three surviving mechanisms.
+        self.assertTrue(self.settings.state_path.is_file())
+        self.assertTrue(self.store.claim_webhook_event("behavior-health", self.now))
+        self.assertEqual(self.store.budget_usage(self.now.date()), (0, 0))
+        self.upstream.calls.clear()
 
-    async def test_ac4_ac5_webhook_immediate_query_returns_daily_price_message(
-        self,
-    ) -> None:
+    async def test_immediate_query_returns_daily_price_message_over_real_stack(self) -> None:
         await self.start_real_server(single_route_settings(self.root))
 
         texts = await self.send_immediate_query()
@@ -277,7 +260,6 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
         message = texts[0]
         self.assertIsNotNone(message.flex)
         content = message_text_content(message)
-        self.assertNotIn(SOURCE_UNCONFIGURED_MESSAGE, content)
         self.assertIn("TPE ⇄ KIX｜台灣虎航", content)
         self.assertIn("去程 2027-01-10｜3,000.00 TWD", content)
         self.assertIn("回程 2027-01-15｜4,000.00 TWD", content)
@@ -285,8 +267,7 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("每日價格指標，未確認含稅與可售總價", content)
         self.assertIn(f"來源：{DAILY_PRICES_SOURCE}", content)
         self.assertIn(f"查詢：{NOW.isoformat()}", content)
-        self.assertNotIn("查無符合條件的機票", content)
-        self.assertIn("日本低價機票提醒：1 筆，最低 NT$7,000", message.text)
+        self.assertEqual(message.text, "大阪低價機票提醒：1 筆，最低 NT$7,000")
 
         booking_url = message.flex["contents"][0]["footer"]["contents"][0]["action"]["uri"]
         parsed = urlparse(booking_url)
@@ -299,55 +280,65 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(query["returnDate"], ["2027-01-15"])
         self.assertEqual(query["adult"], ["1"])
         self.assertEqual(query["type"], ["roundTrip"])
+
+    async def test_search_window_starts_one_month_out_with_env_days(self) -> None:
+        # The shared date range begins 30 days after today and spans exactly
+        # the configured number of departure dates.
+        settings = behavior_settings(
+            self.root,
+            destinations={"osaka": Destination("osaka", "大阪", "日本", ("KIX",))},
+            search_days=3,
+        )
+        await self.start_real_server(settings)
+
+        await self.send_immediate_query()
+
         self.assertEqual(
             [call[:2] for call in self.upstream.calls],
             [("TPE", "KIX"), ("KIX", "TPE")],
         )
+        outbound_since, outbound_until = self.upstream.calls[0][2:]
+        self.assertEqual(outbound_since, WINDOW_START)
+        self.assertEqual(outbound_until, WINDOW_START + timedelta(days=2))
+        inbound_since, inbound_until = self.upstream.calls[1][2:]
+        self.assertEqual(inbound_since, WINDOW_START + timedelta(days=5))
+        self.assertEqual(inbound_until, WINDOW_START + timedelta(days=7))
 
-    async def test_ac3_ac6_non_japan_destinations_and_tsa_origins_are_not_queried_or_messaged(self) -> None:
+    async def test_unsupported_destinations_and_origins_never_hit_the_upstream(self) -> None:
+        # Every destination in the file is searched; Tigerair-covered routes
+        # are fetched, uncovered ones come back unsupported without spending
+        # request budget, and none of them produces a message or a status text.
         settings = behavior_settings(
             self.root,
             destinations={
                 "osaka": Destination("osaka", "大阪", "日本", ("KIX",)),
                 "busan": Destination("busan", "釜山", "韓國", ("PUS",)),
             },
-            monitors=(
-                behavior_monitor("osaka-5-days", "osaka"),
-                behavior_monitor("busan-5-days", "busan"),
-            ),
             origins=("TPE", "TSA"),
         )
         await self.start_real_server(settings)
 
         texts = await self.send_immediate_query()
-        combined = "\n".join(message_text_content(message) for message in texts)
 
         self.assertEqual(len(texts), 1)
+        combined = message_text_content(texts[0])
         self.assertIn("TPE ⇄ KIX｜台灣虎航", combined)
-        self.assertNotIn("尚無可用查價來源", combined)
         self.assertNotIn("TSA", combined)
         self.assertNotIn("PUS", combined)
         self.assertNotIn("釜山", combined)
-        self.assertNotIn(SOURCE_UNCONFIGURED_MESSAGE, combined)
-        self.assertNotIn("查無符合條件的機票", combined)
+        self.assertNotIn("查無符合條件", combined)
         self.assertEqual(
             [call[:2] for call in self.upstream.calls],
             [("TPE", "KIX"), ("KIX", "TPE")],
         )
-        self.assertFalse(
-            any(
-                origin == "TSA" or destination == "TSA" or "PUS" in (origin, destination)
-                for origin, destination, _, _ in self.upstream.calls
-            )
-        )
+        self.assertEqual(self.store.budget_usage(self.now.date()), (2, 1))
 
-    async def test_ac7_add2_route_failure_preserves_push_and_sqlite_details(self) -> None:
+    async def test_route_failure_rides_the_destination_carousel(self) -> None:
         settings = behavior_settings(
             self.root,
             destinations={
                 "japan": Destination("japan", "日本", "日本", ("NRT", "KIX")),
             },
-            monitors=(behavior_monitor("japan-5-days", "japan"),),
         )
         await self.start_real_server(settings)
         self.upstream.fail_routes.add(("TPE", "NRT"))
@@ -365,168 +356,97 @@ class TigerairBehaviorTests(unittest.IsolatedAsyncioTestCase):
             "⚠️ 部分航線未能完成查價：TPE ⇄ NRT：來源錯誤，暫時無法完成查價。",
             pushed,
         )
-        self.assertNotIn("查無符合條件的機票", pushed)
-        details = self.store.schedule_route_statuses(self.now.date())
-        nrt_details = [
-            detail
-            for detail in details
-            if detail[:3] == ("japan-5-days", "TPE", "NRT")
-        ]
-        self.assertEqual(len(nrt_details), 1)
-        self.assertEqual(nrt_details[0][3], "error")
-        self.assertIn("503 Service Unavailable", nrt_details[0][4])
-        self.assertIn(
-            ("japan-5-days", "TPE", "KIX", "ok", ""),
-            details,
-        )
         self.assertEqual(
             [call[:2] for call in self.upstream.calls],
             [("TPE", "NRT"), ("TPE", "KIX"), ("KIX", "TPE")],
         )
         self.assertEqual(self.store.budget_usage(self.now.date()), (3, 0))
 
-    async def test_ac5_add4_scheduled_dedup_lower_price_and_manual_history(self) -> None:
+    async def test_daily_push_repeats_unchanged_offers_day_after_day(self) -> None:
+        # The dedup history is gone: an unchanged price reappears on every
+        # day's push.
         await self.start_real_server(single_route_settings(self.root))
-        first_day = self.now
 
-        first = await self.service.run_daily_search(first_day)
-
+        first = await self.service.run_daily_search(self.now)
         self.assertEqual(first.status, "notified")
-        self.assertEqual(len(self.line.pushes), 1)
         self.assertIn("每日價格參考合計 NT$7,000", message_text_content(self.line.pushes[0][1]))
 
-        self.now = first_day + timedelta(days=1)
+        self.now = self.now + timedelta(days=1)
         second = await self.service.run_daily_search(self.now)
-
-        self.assertEqual(second.status, "no_new_offers")
-        self.assertEqual(len(self.line.pushes), 1)
-        self.assertEqual(self.store.schedule_status(self.now.date()), "no_new_offers")
-
-        immediate_texts = await self.send_immediate_query()
-
-        self.assertEqual(len(immediate_texts), 1)
-        self.assertIn("每日價格參考合計 NT$7,000", message_text_content(immediate_texts[0]))
-        self.assertEqual(len(self.line.pushes), 1)
-
-        self.upstream.amounts[("TPE", "KIX")] = 2500
-        self.upstream.amounts[("KIX", "TPE")] = 3500
-        self.now = first_day + timedelta(days=2)
-        third = await self.service.run_daily_search(self.now)
-
-        self.assertEqual(third.status, "notified")
+        self.assertEqual(second.status, "notified")
         self.assertEqual(len(self.line.pushes), 2)
-        self.assertIn("每日價格參考合計 NT$6,000", message_text_content(self.line.pushes[1][1]))
+        self.assertIn("每日價格參考合計 NT$7,000", message_text_content(self.line.pushes[1][1]))
         self.assertEqual(self.store.schedule_status(self.now.date()), "notified")
 
-    async def test_ac1_ac2_lowest_price_per_location_from_fallback_monitors(self) -> None:
-        """Tokyo NRT/HND compare into one lowest message; Osaka queried via fallback monitor."""
-        settings = behavior_settings(
-            self.root,
-            destinations={
-                "tokyo": Destination("tokyo", "東京", "日本", ("NRT", "HND")),
-                "osaka": Destination("osaka", "大阪", "日本", ("KIX",)),
-            },
-            monitors=(),
-        )
-        await self.start_real_server(settings)
-        self.upstream.amounts[("TPE", "HND")] = 2000
-        self.upstream.amounts[("HND", "TPE")] = 2500
+    async def test_immediate_query_resends_the_push_content_on_the_same_day(self) -> None:
+        await self.start_real_server(single_route_settings(self.root))
+        await self.service.run_daily_search(self.now)
+        pushed_count = len(self.line.pushes)
 
         texts = await self.send_immediate_query()
 
         self.assertEqual(len(texts), 1)
-        message = texts[0]
-        self.assertIsNotNone(message.flex)
-        pages = message.flex["contents"]
-        self.assertEqual(len(pages), 2)
-        tokyo_page, osaka_page = str(pages[0]), str(pages[1])
-        self.assertIn("TPE ⇄ HND", tokyo_page)
-        self.assertIn("去程 2026-12-12｜2,000.00 TWD", tokyo_page)
-        self.assertIn("回程 2026-12-17｜2,500.00 TWD", tokyo_page)
-        self.assertIn("每日價格參考合計 NT$4,500", tokyo_page)
-        self.assertIn("TPE ⇄ KIX", osaka_page)
-        self.assertIn("每日價格參考合計 NT$7,000", osaka_page)
-        self.assertNotIn("TPE ⇄ NRT", tokyo_page + osaka_page)
-        self.assertNotIn("查無符合條件的機票", tokyo_page + osaka_page)
-        self.assertEqual(
-            [call[:2] for call in self.upstream.calls],
-            [
-                ("TPE", "NRT"),
-                ("NRT", "TPE"),
-                ("TPE", "HND"),
-                ("HND", "TPE"),
-                ("TPE", "KIX"),
-                ("KIX", "TPE"),
-            ],
-        )
-        self.assertEqual(self.store.budget_usage(self.now.date()), (6, 1))
+        self.assertIsNotNone(texts[0].flex)
+        self.assertIn("每日價格參考合計 NT$7,000", message_text_content(texts[0]))
+        self.assertEqual(len(self.line.pushes), pushed_count)
 
-    async def test_ac5_location_without_prices_reports_no_results_per_location(self) -> None:
+    async def test_empty_destination_stays_silent_in_the_immediate_reply(self) -> None:
+        # Osaka returns no prices; the immediate query is push content only,
+        # so there is no per-destination "no results" text — Tokyo's carousel
+        # is the whole reply.
         settings = behavior_settings(
             self.root,
             destinations={
-                "tokyo": Destination("tokyo", "東京", "日本", ("NRT", "HND")),
+                "tokyo": Destination("tokyo", "東京", "日本", ("NRT",)),
                 "osaka": Destination("osaka", "大阪", "日本", ("KIX",)),
             },
-            monitors=(),
         )
         await self.start_real_server(settings)
         self.upstream.empty_routes.update({("TPE", "KIX"), ("KIX", "TPE")})
 
         texts = await self.send_immediate_query()
 
-        self.assertEqual(len(texts), 2)
-        self.assertIn("TPE ⇄ NRT", message_text_content(texts[0]))
-        self.assertIn("每日價格參考合計 NT$7,000", message_text_content(texts[0]))
-        self.assertEqual(texts[1].text, "大阪：查無符合條件的機票。")
-        self.assertNotIn("尚無可用查價來源", "\n".join(message_text_content(m) for m in texts))
-        self.assertEqual(
-            [call[:2] for call in self.upstream.calls],
-            [
-                ("TPE", "NRT"),
-                ("NRT", "TPE"),
-                ("TPE", "HND"),
-                ("HND", "TPE"),
-                ("TPE", "KIX"),
-                ("KIX", "TPE"),
-            ],
-        )
+        self.assertEqual(len(texts), 1)
+        content = message_text_content(texts[0])
+        self.assertIn("TPE ⇄ NRT", content)
+        self.assertIn("東京低價機票提醒：1 筆", texts[0].text)
+        self.assertNotIn("查無符合條件", content)
+        self.assertNotIn("大阪", content)
 
-    async def test_ac8_add3_fourth_manual_query_and_restart_stop_before_io(self) -> None:
+    async def test_destination_with_twelve_combinations_shows_only_cheapest_eight(self) -> None:
+        settings = behavior_settings(
+            self.root,
+            destinations={"osaka": Destination("osaka", "大阪", "日本", ("KIX",))},
+            search_days=12,
+        )
+        await self.start_real_server(settings)
+
+        texts = await self.send_immediate_query()
+
+        self.assertEqual(len(texts), 1)
+        pages = texts[0].flex["contents"]
+        self.assertEqual(len(pages), 8)
+        content = message_text_content(texts[0])
+        self.assertIn("去程 2027-01-10", content)
+        self.assertIn("去程 2027-01-17", content)
+        self.assertNotIn("去程 2027-01-18", content)
+        self.assertNotIn("去程 2027-01-21", content)
+        self.assertEqual(texts[0].text, "大阪低價機票提醒：8 筆，最低 NT$7,000")
+
+    async def test_fourth_manual_query_hits_the_quota_wall_before_any_io(self) -> None:
         await self.start_real_server(single_route_settings(self.root))
 
-        first = await self.send_immediate_query()
-        second = await self.send_immediate_query()
+        for _ in range(3):
+            texts = await self.send_immediate_query()
+            self.assertIn("每日價格參考合計 NT$7,000", message_text_content(texts[0]))
 
-        self.assertIn("每日價格參考合計 NT$7,000", message_text_content(first[0]))
-        self.assertIn("每日價格參考合計 NT$7,000", message_text_content(second[0]))
-        self.assertEqual(len(self.upstream.calls), 4)
-        self.assertEqual(self.store.budget_usage(self.now.date()), (4, 2))
-
-        original_provider = self.provider
-        original_upstream = self.upstream
-        await original_provider.close()
-        restarted_upstream = IsolatedTigerairUpstream(self)
-        restarted_provider = TigerairDailyPriceProvider(
-            self.store, restarted_upstream.transport
-        )
-        self.replacement_providers.append(restarted_provider)
-        self.app.state.provider = restarted_provider
-        self.service.provider = restarted_provider
-
-        third = await self.send_immediate_query()
-        self.assertIn("每日價格參考合計 NT$7,000", message_text_content(third[0]))
-        self.assertEqual(len(restarted_upstream.calls), 2)
-        calls_before_fourth = len(restarted_upstream.calls)
-
+        calls_before_fourth = len(self.upstream.calls)
         fourth = await self.send_immediate_query()
 
         self.assertEqual(len(fourth), 1)
-        self.assertIn("TPE ⇄ KIX：查價額度已用盡", fourth[0].text)
-        self.assertNotIn("查無符合條件的機票", fourth[0].text)
+        self.assertEqual(fourth[0].text, QUOTA_EXHAUSTED_MESSAGE)
         self.assertNotIn("每日價格參考合計", fourth[0].text)
-        self.assertEqual(len(restarted_upstream.calls), calls_before_fourth)
-        self.assertEqual(len(original_upstream.calls), 4)
+        self.assertEqual(len(self.upstream.calls), calls_before_fourth)
         self.assertEqual(self.store.budget_usage(self.now.date()), (6, 3))
 
 
