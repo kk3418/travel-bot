@@ -223,6 +223,21 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.line.reply_requests), 2)
         self.assertIn("NT$7,000", message_text_content(self.line.reply_requests[1][1][0]))
 
+    async def test_scheduled_search_with_only_unsupported_routes_records_no_matches(self) -> None:
+        # A destinations file the configured source covers nowhere is a
+        # no-matches day, not a source-configuration problem.
+        provider = FakeFlightProvider()
+        provider.route_results = tuple(
+            RouteSearchResult(destination_id, origin, airport, "unsupported")
+            for destination_id, destination in self.settings.destinations.items()
+            for origin in self.settings.origin_airports
+            for airport in destination.airports
+        )
+        result = await self.service(provider).run_daily_search(self.now)
+        self.assertEqual(result.status, "no_matches")
+        self.assertEqual(self.line.pushes, [])
+        self.assertEqual(self.store.schedule_status(self.now.date()), "no_matches")
+
     async def test_immediate_query_without_candidates_reports_no_push_content(self) -> None:
         outcome = await self.service(FakeFlightProvider()).search()
         self.assertEqual(outcome.status, "no_results")

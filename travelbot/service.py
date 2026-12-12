@@ -146,14 +146,17 @@ class TravelBotService:
                             error_message=f"Offer filtering failed: {error}",
                         )
 
-        status = "unconfigured"
         if matched:
             status = "results"
         elif any(
             result.status in {"error", "quota_exhausted"} for result in route_results
         ):
             status = "error"
-        elif any(result.status == "ok" for result in route_results):
+        else:
+            # No deliverable offer anywhere: either every covered route came
+            # back empty, or the configured source covers none of the listed
+            # destinations (all unsupported). Both are "no matches" for the
+            # day — not a source-configuration problem.
             status = "no_results"
         return SearchOutcome(
             status=status,  # type: ignore[arg-type]

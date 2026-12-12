@@ -99,6 +99,45 @@ class SettingsTests(unittest.TestCase):
             with self.assertRaises(ConfigurationError):
                 load_settings(path, environ={})
 
+    def test_rejects_airport_listed_under_two_destinations(self) -> None:
+        # Two destinations sharing an airport would make one of them own
+        # every offer and the other never receive a message.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "data").mkdir()
+            (root / "data" / "destinations.json").write_text(
+                json.dumps(
+                    [
+                        {"id": "osaka", "name": "大阪", "airports": ["KIX"]},
+                        {"id": "kansai", "name": "關西", "airports": ["KIX", "UKB"]},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            path = root / "config.json"
+            path.write_text(
+                json.dumps({"destinations_file": "data/destinations.json"}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigurationError) as raised:
+                load_settings(path, environ={})
+            self.assertIn("KIX", str(raised.exception))
+            self.assertIn("osaka", str(raised.exception))
+            self.assertIn("kansai", str(raised.exception))
+
+    def test_rejects_empty_destination_list(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "data").mkdir()
+            (root / "data" / "destinations.json").write_text("[]", encoding="utf-8")
+            path = root / "config.json"
+            path.write_text(
+                json.dumps({"destinations_file": "data/destinations.json"}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigurationError):
+                load_settings(path, environ={})
+
     def test_rejects_timezone_offset_in_daily_clock_setting(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

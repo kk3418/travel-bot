@@ -152,9 +152,12 @@ def load_settings(
 
 
 def _parse_destinations(value: Any) -> dict[str, Destination]:
-    if not isinstance(value, list):
-        raise ConfigurationError("The destinations file must contain a list.")
+    if not isinstance(value, list) or not value:
+        raise ConfigurationError(
+            "The destinations file must contain a non-empty list."
+        )
     parsed: dict[str, Destination] = {}
+    airport_owner: dict[str, str] = {}
     for item in value:
         if not isinstance(item, dict):
             raise ConfigurationError("Each destination must be an object.")
@@ -170,6 +173,15 @@ def _parse_destinations(value: Any) -> dict[str, Destination]:
             raise ConfigurationError(f"Duplicate destination id: {destination_id}")
         if not isinstance(region, str):
             raise ConfigurationError(f"Destination '{destination_id}' has invalid region.")
+        for airport in airports:
+            owner = airport_owner.get(airport)
+            if owner is not None:
+                raise ConfigurationError(
+                    f"Airport {airport} is listed under both '{owner}' and "
+                    f"'{destination_id}'; each airport may belong to one "
+                    "destination only."
+                )
+            airport_owner[airport] = destination_id
         parsed[destination_id] = Destination(
             id=destination_id,
             name=name,
