@@ -9,10 +9,6 @@ LINE_MAX_URI_CHARS = 10_000
 # with more deliverable combinations shows only its cheapest pages up to
 # this cap; the rest are not displayed.
 CAROUSEL_MAX_PAGES = 8
-# Application-level outgoing-message cap checked before delivery. What to do
-# when a query exceeds it is deliberately undecided; the check point exists so
-# a policy can be attached later without re-plumbing both send paths.
-MAX_OUTGOING_MESSAGES = 10
 
 
 def utf16_code_units(value: str) -> int:

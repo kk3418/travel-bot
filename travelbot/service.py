@@ -11,7 +11,6 @@ from .constants import (
     CAROUSEL_MAX_PAGES,
     LINE_MAX_MESSAGE_OBJECTS,
     LINE_MAX_URI_CHARS,
-    MAX_OUTGOING_MESSAGES,
 )
 from .models import OutboundMessage, PricedOffer, RouteSearchResult, SearchOutcome
 from .pricing import (
@@ -39,16 +38,6 @@ FAILURE_DETAIL_TEXTS = {
     "quota_exhausted": "查價額度已用盡，本次尚未完成查詢",
 }
 FAILURE_ANNOTATION_PREFIX = "⚠️ 部分航線未能完成查價："
-
-
-def exceeds_message_limit(messages: tuple[OutboundMessage, ...]) -> bool:
-    """Outgoing-message cap check performed before any delivery.
-
-    Returns True when a query would send more than MAX_OUTGOING_MESSAGES
-    messages. The over-limit policy is deliberately undecided; callers only
-    log the condition, delivery behavior is unchanged.
-    """
-    return len(messages) > MAX_OUTGOING_MESSAGES
 
 
 @dataclass(frozen=True)
@@ -373,13 +362,6 @@ class TravelBotService:
                 return
             outcome = await search_task
             slow_messages = self.format_outcome_messages(outcome)
-            if exceeds_message_limit(slow_messages):
-                logger.warning(
-                    "Immediate query produced %s messages, above the %s-message outgoing limit; "
-                    "no over-limit policy is configured yet, delivering as-is.",
-                    len(slow_messages),
-                    MAX_OUTGOING_MESSAGES,
-                )
             await self._push_message_batches(
                 recipient_id,
                 slow_messages,
@@ -387,13 +369,6 @@ class TravelBotService:
             )
         else:
             messages = self.format_outcome_messages(outcome)
-            if exceeds_message_limit(messages):
-                logger.warning(
-                    "Immediate query produced %s messages, above the %s-message outgoing limit; "
-                    "no over-limit policy is configured yet, delivering as-is.",
-                    len(messages),
-                    MAX_OUTGOING_MESSAGES,
-                )
             first_batch = messages[:LINE_MAX_MESSAGE_OBJECTS]
             try:
                 await self.line.reply_messages(reply_token, first_batch)
@@ -458,13 +433,6 @@ class TravelBotService:
                     return RunResult(status="message_too_long")
                 self.store.finish_schedule_run(local_date, "no_matches", self.now())
                 return RunResult(status="no_matches")
-            if exceeds_message_limit(messages):
-                logger.warning(
-                    "Scheduled search produced %s messages, above the %s-message outgoing limit; "
-                    "no over-limit policy is configured yet, delivering as-is.",
-                    len(messages),
-                    MAX_OUTGOING_MESSAGES,
-                )
             pushed = await self._push_message_batches(
                 self.settings.line_user_id,
                 messages,

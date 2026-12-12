@@ -28,7 +28,6 @@ from travelbot.service import (
     QUOTA_EXHAUSTED_MESSAGE,
     SOURCE_UNCONFIGURED_MESSAGE,
     TravelBotService,
-    exceeds_message_limit,
 )
 from travelbot.store import NotificationStore
 from travelbot.tigerair import build_booking_url
@@ -651,18 +650,6 @@ class DestinationCarouselCompositionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(combined.count(priced.offer.booking_url), 1)
         total_pages = sum(len(message.flex["contents"]) for message in messages)
         self.assertEqual(total_pages, 3)
-
-
-class ExceedsMessageLimitTests(unittest.TestCase):
-    @staticmethod
-    def messages(count: int) -> tuple[OutboundMessage, ...]:
-        return tuple(OutboundMessage(f"message-{index}") for index in range(count))
-
-    def test_checkpoint_is_false_up_to_the_limit_and_true_beyond_it(self) -> None:
-        self.assertFalse(exceeds_message_limit(self.messages(0)))
-        self.assertFalse(exceeds_message_limit(self.messages(4)))
-        self.assertFalse(exceeds_message_limit(self.messages(10)))
-        self.assertTrue(exceeds_message_limit(self.messages(11)))
 
 
 if __name__ == "__main__":
