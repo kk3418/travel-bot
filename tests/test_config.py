@@ -3,150 +3,185 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from datetime import date, time
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from travelbot.config import ConfigurationError, load_settings
 
 
 ROOT = Path(__file__).resolve().parents[1]
+BASE_CONFIG = {
+    "timezone": "Asia/Taipei",
+    "schedule": {"daily_at": "09:00"},
+    "origin": "TPE",
+    "destination": "FUK",
+    "date_start": "2027-02-08",
+    "date_end": "2027-02-22",
+    "trip_days": 6,
+    "airlines": ["CI", "BR", "JL", "CX", "JX", "IT"],
+    "state_file": "data/travelbot.sqlite3",
+}
 
 
 def write_config(root: Path, config: dict) -> Path:
-    (root / "data").mkdir(exist_ok=True)
-    (root / "data" / "destinations.json").write_text(
-        json.dumps([{"id": "tokyo", "name": "東京", "airports": ["NRT"]}]),
-        encoding="utf-8",
-    )
     path = root / "config.json"
     path.write_text(json.dumps(config), encoding="utf-8")
     return path
 
 
 class SettingsTests(unittest.TestCase):
-    def test_loads_full_destination_list_with_defaults(self) -> None:
+    def test_loads_example_single_route_config(self) -> None:
         settings = load_settings(ROOT / "config.example.json", environ={})
-        self.assertEqual(len(settings.destinations), 11)
-        expected_airports = {
-            "tokyo": ("NRT", "HND"),
-            "osaka": ("KIX",),
-            "fukuoka": ("FUK",),
-            "okinawa": ("OKA",),
-            "busan": ("PUS",),
-            "bangkok": ("BKK", "DMK"),
-            "chiang-mai": ("CNX",),
-            "shanghai": ("PVG", "SHA"),
-            "shenzhen": ("SZX",),
-            "chongqing": ("CKG",),
-            "hong-kong": ("HKG",),
-        }
+        self.assertEqual(settings.origin, "TPE")
+        self.assertEqual(settings.destination, "FUK")
+        self.assertEqual(settings.date_start, date(2027, 2, 8))
+        self.assertEqual(settings.date_end, date(2027, 2, 22))
+        self.assertEqual(settings.trip_days, 6)
         self.assertEqual(
-            {key: value.airports for key, value in settings.destinations.items()},
-            expected_airports,
+            settings.airlines, ("CI", "BR", "JL", "CX", "JX", "IT")
         )
-        self.assertEqual(settings.origin_airports, ("TPE", "TSA"))
-        self.assertEqual(settings.default_trip_days, 5)
-        # No monitor machinery and no price cap exist anywhere in settings.
-        self.assertFalse(hasattr(settings, "monitors"))
-        self.assertFalse(hasattr(settings, "search_window_days"))
-
-    def test_search_days_default_to_90_and_follow_the_environment(self) -> None:
-        settings = load_settings(ROOT / "config.example.json", environ={})
-        self.assertEqual(settings.search_days, 90)
-        custom = load_settings(
-            ROOT / "config.example.json",
-            environ={"TRAVEL_BOT_SEARCH_DAYS": "120"},
+        self.assertEqual(settings.timezone, ZoneInfo("Asia/Taipei"))
+        self.assertEqual(settings.daily_at, time(9, 0))
+        self.assertEqual(
+            settings.state_path, ROOT / "data/travelbot.sqlite3"
         )
-        self.assertEqual(custom.search_days, 120)
+        self.assertFalse(hasattr(settings, "destinations"))
+        self.assertFalse(hasattr(settings, "search_days"))
 
-    def test_search_days_rejects_non_integer_or_out_of_range_values(self) -> None:
-        for value in ("abc", "0", "-5", "367", "1.5", ""):
-            with self.subTest(value=value):
-                with self.assertRaises(ConfigurationError):
-                    load_settings(
-                        ROOT / "config.example.json",
-                        environ={"TRAVEL_BOT_SEARCH_DAYS": value},
-                    )
+    def test_normalizes_airport_and_airline_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = dict(BASE_CONFIG)
+            config.update(
+                {
+                    "origin": " tpe ",
+                    "destination": "fuk",
+                    "airlines": ["ci", "BR", "ci", "J9"],
+                }
+            )
+            settings = load_settings(write_config(root, config), environ={})
+            self.assertEqual(settings.origin, "TPE")
+            self.assertEqual(settings.destination, "FUK")
+            self.assertEqual(settings.airlines, ("CI", "BR", "J9"))
+
+    def test_missing_configuration_file_fails(self) -> None:
+        with self.assertRaises(ConfigurationError):
+            load_settings(Path("/nonexistent/config.json"), environ={})
 
     def test_removed_config_keys_fail_fast_with_removal_instructions(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            for legacy in ("monitors", "search_window_days"):
+            for legacy in (
+                "destinations_file",
+                "origin_airports",
+                "default_trip_days",
+                "exchange_rates_to_twd",
+                "search_window_days",
+                "monitors",
+            ):
                 with self.subTest(legacy=legacy):
-                    path = write_config(root, {legacy: [] if legacy == "monitors" else 90})
+                    config = dict(BASE_CONFIG)
+                    config[legacy] = [] if legacy == "monitors" else 1
                     with self.assertRaises(ConfigurationError) as raised:
-                        load_settings(path, environ={})
+                        load_settings(write_config(root, config), environ={})
                     self.assertIn(legacy, str(raised.exception))
-                    self.assertIn("TRAVEL_BOT_SEARCH_DAYS", str(raised.exception))
+                    self.assertIn("single route", str(raised.exception))
 
-    def test_rejects_duplicate_destination_id(self) -> None:
+    def test_rejects_invalid_airports(self) -> None:
+        cases = (
+            ("origin", "TP"),
+            ("origin", "TP1"),
+            ("destination", ""),
+            ("destination", "FUKK"),
+            ("destination", 123),
+        )
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    config = dict(BASE_CONFIG)
+                    config[field] = value
+                    with self.assertRaises(ConfigurationError):
+                        load_settings(
+                            write_config(Path(temp_dir), config), environ={}
+                        )
+
+    def test_rejects_same_origin_and_destination(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            (root / "data").mkdir()
-            (root / "data" / "destinations.json").write_text(
-                json.dumps(
-                    [
-                        {"id": "tokyo", "name": "東京", "airports": ["NRT"]},
-                        {"id": "tokyo", "name": "東京二號", "airports": ["HND"]},
-                    ]
-                ),
-                encoding="utf-8",
-            )
-            path = root / "config.json"
-            path.write_text(
-                json.dumps({"destinations_file": "data/destinations.json"}),
-                encoding="utf-8",
-            )
+            config = dict(BASE_CONFIG)
+            config["destination"] = "TPE"
             with self.assertRaises(ConfigurationError):
-                load_settings(path, environ={})
+                load_settings(write_config(Path(temp_dir), config), environ={})
 
-    def test_rejects_airport_listed_under_two_destinations(self) -> None:
-        # Two destinations sharing an airport would make one of them own
-        # every offer and the other never receive a message.
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            (root / "data").mkdir()
-            (root / "data" / "destinations.json").write_text(
-                json.dumps(
-                    [
-                        {"id": "osaka", "name": "大阪", "airports": ["KIX"]},
-                        {"id": "kansai", "name": "關西", "airports": ["KIX", "UKB"]},
-                    ]
-                ),
-                encoding="utf-8",
-            )
-            path = root / "config.json"
-            path.write_text(
-                json.dumps({"destinations_file": "data/destinations.json"}),
-                encoding="utf-8",
-            )
-            with self.assertRaises(ConfigurationError) as raised:
-                load_settings(path, environ={})
-            self.assertIn("KIX", str(raised.exception))
-            self.assertIn("osaka", str(raised.exception))
-            self.assertIn("kansai", str(raised.exception))
+    def test_rejects_invalid_date_ranges(self) -> None:
+        cases = (
+            {"date_start": "2027-02-23", "date_end": "2027-02-22"},
+            {"date_start": "2027-02-08", "date_end": "2027-03-11"},
+            {"date_start": "not-a-date"},
+            {"date_end": "2027/02/22"},
+        )
+        for overrides in cases:
+            with self.subTest(overrides=overrides):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    config = dict(BASE_CONFIG)
+                    config.update(overrides)
+                    with self.assertRaises(ConfigurationError):
+                        load_settings(
+                            write_config(Path(temp_dir), config), environ={}
+                        )
 
-    def test_rejects_empty_destination_list(self) -> None:
+    def test_accepts_31_day_inclusive_range(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            (root / "data").mkdir()
-            (root / "data" / "destinations.json").write_text("[]", encoding="utf-8")
-            path = root / "config.json"
-            path.write_text(
-                json.dumps({"destinations_file": "data/destinations.json"}),
-                encoding="utf-8",
-            )
-            with self.assertRaises(ConfigurationError):
-                load_settings(path, environ={})
+            config = dict(BASE_CONFIG)
+            config.update({"date_start": "2027-02-01", "date_end": "2027-03-03"})
+            settings = load_settings(write_config(Path(temp_dir), config), environ={})
+            self.assertEqual((settings.date_end - settings.date_start).days + 1, 31)
+
+    def test_rejects_invalid_trip_days(self) -> None:
+        for value in (1, 61, 0, -1, "6", True, 6.0):
+            with self.subTest(value=value):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    config = dict(BASE_CONFIG)
+                    config["trip_days"] = value
+                    with self.assertRaises(ConfigurationError):
+                        load_settings(
+                            write_config(Path(temp_dir), config), environ={}
+                        )
+
+    def test_accepts_trip_days_boundaries(self) -> None:
+        for value in (2, 60):
+            with self.subTest(value=value):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    config = dict(BASE_CONFIG)
+                    config["trip_days"] = value
+                    settings = load_settings(
+                        write_config(Path(temp_dir), config), environ={}
+                    )
+                    self.assertEqual(settings.trip_days, value)
+
+    def test_rejects_invalid_airlines(self) -> None:
+        for value in ([], ["C"], ["CAL"], ["C1X"], ["CI", 123], "CI"):
+            with self.subTest(value=value):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    config = dict(BASE_CONFIG)
+                    config["airlines"] = value
+                    with self.assertRaises(ConfigurationError):
+                        load_settings(
+                            write_config(Path(temp_dir), config), environ={}
+                        )
 
     def test_rejects_timezone_offset_in_daily_clock_setting(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            path = write_config(
-                root,
-                {"destinations_file": "data/destinations.json", "schedule": {"daily_at": "09:00+08:00"}},
-            )
+            config = dict(BASE_CONFIG)
+            config["schedule"] = {"daily_at": "09:00+08:00"}
             with self.assertRaises(ConfigurationError):
-                load_settings(path, environ={})
+                load_settings(write_config(Path(temp_dir), config), environ={})
+
+    def test_state_file_is_relative_to_config_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            settings = load_settings(write_config(root, BASE_CONFIG), environ={})
+            self.assertEqual(settings.state_path, root / "data/travelbot.sqlite3")
 
 
 if __name__ == "__main__":

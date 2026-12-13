@@ -1,75 +1,67 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
-from decimal import Decimal
+from datetime import date, datetime, time, timedelta
 from typing import Literal
 
 
 @dataclass(frozen=True)
-class SearchRequest:
-    destination_id: str
-    origins: tuple[str, ...]
-    destinations: tuple[str, ...]
-    departure_start: date
-    departure_end: date
-    trip_days: int
-    adults: int = 1
-    round_trip: bool = True
-    nonstop: bool = True
+class SearchPlan:
+    """The single route and departure dates to search."""
 
-
-@dataclass(frozen=True)
-class DailyPricePoint:
-    date: date
-    amount: Decimal
-    currency: str
-
-
-@dataclass(frozen=True)
-class DailyPriceBatch:
     origin: str
     destination: str
-    prices: dict[date, DailyPricePoint]
-    source: str
-    queried_at: datetime
+    departure_dates: tuple[date, ...]
+    trip_days: int
+    airlines: tuple[str, ...]
+
+    def return_date(self, departure_date: date) -> date:
+        return departure_date + timedelta(days=self.trip_days - 1)
 
 
 @dataclass(frozen=True)
-class DailyPriceItinerary:
+class FlightOffer:
+    """One bookable round-trip fare visible in Google Flights.
+
+    fast-flights only exposes the outbound segment and the total round-trip
+    price; `return_date` is derived from the query, not from the payload.
+    """
+
     origin: str
     destination: str
     departure_date: date
     return_date: date
-    outbound_amount: Decimal
-    outbound_currency: str
-    inbound_amount: Decimal
-    inbound_currency: str
     airline: str
+    airline_code: str
+    departure_time: time
+    arrival_time: time
+    duration_minutes: int
+    total_price_twd: int
+    booking_url: str
     source: str
     queried_at: datetime
-    booking_url: str
 
 
 @dataclass(frozen=True)
-class PricedOffer:
-    offer: DailyPriceItinerary
-    outbound_twd: int
-    inbound_twd: int
-    reference_total_twd: int
-
-    @property
-    def total_price_twd(self) -> int:
-        return self.reference_total_twd
+class DateSearchResult:
+    departure_date: date
+    return_date: date
+    status: Literal["ok", "no_results", "error"]
+    offers: tuple[FlightOffer, ...] = ()
+    error_message: str | None = None
 
 
 @dataclass(frozen=True)
-class RouteSearchResult:
-    destination_id: str
-    origin: str
-    destination: str
-    status: Literal["ok", "error", "unsupported", "quota_exhausted"]
-    offers: tuple[DailyPriceItinerary, ...] = ()
+class SearchOutcome:
+    status: Literal[
+        "unconfigured",
+        "quota_exhausted",
+        "error",
+        "no_results",
+        "results",
+    ]
+    offers: tuple[FlightOffer, ...] = ()
+    failed_dates: tuple[date, ...] = ()
     error_message: str | None = None
 
 
@@ -83,14 +75,6 @@ class OutboundMessage:
     """
 
     text: str
-    offer: PricedOffer | None = None
+    offer: FlightOffer | None = None
     flex: dict[str, object] | None = None
-    offers: tuple[PricedOffer, ...] = ()
-
-
-@dataclass(frozen=True)
-class SearchOutcome:
-    status: Literal["unconfigured", "error", "no_results", "results"]
-    offers: tuple[PricedOffer, ...] = ()
-    route_results: tuple[RouteSearchResult, ...] = ()
-    error_message: str | None = None
+    offers: tuple[FlightOffer, ...] = ()

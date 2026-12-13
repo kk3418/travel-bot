@@ -1,0 +1,271 @@
+from __future__ import annotations
+
+import unittest
+from datetime import date, datetime, time
+from zoneinfo import ZoneInfo
+
+from fast_flights.model import (
+    Airline,
+    Airport,
+    CarbonEmission,
+    Flights,
+    JsMetadata,
+    SimpleDatetime,
+    SingleFlight,
+)
+from fast_flights.parser import ResultList
+from fast_flights.pb.flights_pb2 import Info
+
+from travelbot.fast_flights_provider import FastFlightsProvider, build_query
+from travelbot.models import SearchPlan
+
+NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+PLAN = SearchPlan(
+    origin="TPE",
+    destination="FUK",
+    departure_dates=(date(2027, 2, 8),),
+    trip_days=6,
+    airlines=("IT", "CI"),
+)
+FAKE_HTML = '<html><script class="ds:1"></script></html>'
+
+
+def make_flights(
+    *,
+    code: str = "IT",
+    name: str = "台灣虎航",
+    price: int = 16780,
+    departure_date: tuple[int, int, int] = (2027, 2, 8),
+    departure_time: tuple[int | None, ...] = (8, 30),
+    arrival_time: tuple[int | None, ...] = (12, 0),
+    airlines: list[str] | None = None,
+    from_code: str = "TPE",
+    to_code: str = "FUK",
+) -> Flights:
+    return Flights(
+        type=code,
+        price=price,
+        airlines=airlines if airlines is not None else [name],
+        flights=[
+            SingleFlight(
+                from_airport=Airport(code=from_code, name=from_code),
+                to_airport=Airport(code=to_code, name=to_code),
+                departure=SimpleDatetime(
+                    date=departure_date, time=departure_time
+                ),
+                arrival=SimpleDatetime(
+                    date=departure_date, time=arrival_time
+                ),
+                duration=210,
+                plane_type="A320",
+            )
+        ],
+        carbon=CarbonEmission(typical_on_route=100, emission=100),
+    )
+
+
+def make_result_list(
+    flights: list[Flights],
+    *,
+    airlines: list[tuple[str, str]] | None = None,
+) -> ResultList:
+    result = ResultList()
+    metadata = airlines or [
+        ("IT", "台灣虎航"),
+        ("CI", "中華航空"),
+        ("BR", "長榮航空"),
+    ]
+    result.metadata = JsMetadata(
+        alliances=[],
+        airlines=[Airline(code=code, name=name) for code, name in metadata],
+    )
+    result.extend(flights)
+    return result
+
+
+class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_build_query_has_two_legs_and_allowlist(self) -> None:
+        query = build_query(PLAN, date(2027, 2, 8), date(2027, 2, 13))
+        info = Info.FromString(query.to_bytes())
+        self.assertEqual(info.trip, 1)
+        self.assertEqual(len(info.data), 2)
+        outbound, inbound = info.data
+        self.assertEqual(outbound.date, "2027-02-08")
+        self.assertEqual(outbound.from_airport.airport, "TPE")
+        self.assertEqual(outbound.to_airport.airport, "FUK")
+        self.assertEqual(outbound.max_stops, 0)
+        self.assertEqual(list(outbound.airlines), ["IT", "CI"])
+        self.assertEqual(inbound.date, "2027-02-13")
+        self.assertEqual(inbound.from_airport.airport, "FUK")
+        self.assertEqual(inbound.to_airport.airport, "TPE")
+        self.assertEqual(inbound.max_stops, 0)
+        self.assertEqual(list(inbound.airlines), ["IT", "CI"])
+        self.assertIn("hl=zh-TW", query.url())
+        self.assertIn("curr=TWD", query.url())
+        self.assertIn("tfs=", query.url())
+
+    async def test_search_returns_filtered_offer_with_return_date(self) -> None:
+        provider = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=lambda _: make_result_list([make_flights()]),
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(PLAN, now=NOW)
+        self.assertEqual(len(results), 1)
+        result = results[0]
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.return_date, date(2027, 2, 13))
+        self.assertEqual(len(result.offers), 1)
+        offer = result.offers[0]
+        self.assertEqual(offer.airline, "台灣虎航")
+        self.assertEqual(offer.airline_code, "IT")
+        self.assertEqual(offer.total_price_twd, 16780)
+        self.assertEqual(offer.return_date, date(2027, 2, 13))
+        self.assertEqual(offer.source, "Google Flights（fast-flights）")
+        self.assertTrue(offer.booking_url.startswith("https://www.google.com/"))
+        self.assertEqual(offer.queried_at, NOW)
+
+    async def test_search_drops_non_allowlisted_and_unverifiable_airlines(self) -> None:
+        parsed = make_result_list(
+            [
+                make_flights(code="IT", name="台灣虎航", price=16000),
+                make_flights(code="BR", name="長榮航空", price=15000),
+                make_flights(
+                    code="IT",
+                    name="台灣虎航",
+                    price=14000,
+                    airlines=["台灣虎航", "亞洲航空"],
+                ),
+            ]
+        )
+        provider = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=lambda _: parsed,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(PLAN, now=NOW)
+        offers = results[0].offers
+        self.assertEqual([offer.airline_code for offer in offers], ["IT"])
+        self.assertEqual(offers[0].total_price_twd, 16000)
+
+    async def test_search_drops_multi_airline_type(self) -> None:
+        parsed = make_result_list(
+            [
+                make_flights(
+                    code="multi",
+                    name="台灣虎航",
+                    airlines=["台灣虎航", "中華航空"],
+                )
+            ]
+        )
+        provider = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=lambda _: parsed,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(PLAN, now=NOW)
+        self.assertEqual(results[0].status, "no_results")
+
+    async def test_search_deduplicates_identical_offers(self) -> None:
+        parsed = make_result_list([make_flights(), make_flights()])
+        provider = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=lambda _: parsed,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(PLAN, now=NOW)
+        self.assertEqual(len(results[0].offers), 1)
+
+    async def test_empty_or_missing_metadata_is_no_results(self) -> None:
+        provider = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=lambda _: ResultList(),
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(PLAN, now=NOW)
+        self.assertEqual(results[0].status, "no_results")
+
+    async def test_parser_type_error_is_no_results_without_retry(self) -> None:
+        calls = 0
+
+        def parse(_: str) -> ResultList:
+            nonlocal calls
+            calls += 1
+            raise TypeError("'NoneType' object is not subscriptable")
+
+        provider = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=parse,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(PLAN, now=NOW)
+        self.assertEqual(results[0].status, "no_results")
+        self.assertEqual(calls, 1)
+
+    async def test_challenge_page_retries_then_reports_error(self) -> None:
+        calls = 0
+
+        def fetch(_: object) -> str:
+            nonlocal calls
+            calls += 1
+            return "<html><title>Verifying...</title></html>"
+
+        provider = FastFlightsProvider(
+            fetch_html=fetch,
+            parse_html=lambda _: self.fail("parse should not run"),
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+            max_attempts=2,
+        )
+        results = await provider.search(PLAN, now=NOW)
+        self.assertEqual(results[0].status, "error")
+        self.assertEqual(calls, 2)
+
+    async def test_transient_error_retries_and_succeeds(self) -> None:
+        calls = 0
+
+        def fetch(_: object) -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("temporary network error")
+            return FAKE_HTML
+
+        provider = FastFlightsProvider(
+            fetch_html=fetch,
+            parse_html=lambda _: make_result_list([make_flights()]),
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+            max_attempts=2,
+        )
+        results = await provider.search(PLAN, now=NOW)
+        self.assertEqual(results[0].status, "ok")
+        self.assertEqual(calls, 2)
+
+    async def test_nonstop_airport_and_date_mismatches_are_skipped(self) -> None:
+        parsed = make_result_list(
+            [
+                make_flights(from_code="TSA"),
+                make_flights(to_code="NRT"),
+                make_flights(departure_date=(2027, 2, 9)),
+                make_flights(price=0),
+            ]
+        )
+        provider = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=lambda _: parsed,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(PLAN, now=NOW)
+        self.assertEqual(results[0].status, "no_results")
+
+
+if __name__ == "__main__":
+    unittest.main()

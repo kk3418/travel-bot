@@ -2,15 +2,28 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from datetime import date, time
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 ROOT = Path(__file__).resolve().parent.parent
+AIRLINE_CODE_PATTERN = re.compile(r"^[A-Z0-9]{2}$")
+AIRPORT_CODE_PATTERN = re.compile(r"^[A-Z]{3}$")
+MAX_DATE_RANGE_DAYS = 31
+MIN_TRIP_DAYS = 2
+MAX_TRIP_DAYS = 60
+REMOVED_CONFIG_KEYS = (
+    "destinations_file",
+    "origin_airports",
+    "default_trip_days",
+    "exchange_rates_to_twd",
+    "search_window_days",
+    "monitors",
+)
 
 
 class ConfigurationError(ValueError):
@@ -18,29 +31,16 @@ class ConfigurationError(ValueError):
 
 
 @dataclass(frozen=True)
-class Destination:
-    id: str
-    name: str
-    region: str
-    airports: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class ExchangeRate:
-    twd_per_unit: Decimal
-    as_of: date
-
-
-@dataclass(frozen=True)
 class Settings:
     root: Path
     timezone: ZoneInfo
     daily_at: time
-    search_days: int
-    default_trip_days: int
-    origin_airports: tuple[str, ...]
-    destinations: dict[str, Destination]
-    exchange_rates_to_twd: dict[str, ExchangeRate]
+    origin: str
+    destination: str
+    date_start: date
+    date_end: date
+    trip_days: int
+    airlines: tuple[str, ...]
     state_path: Path
     line_channel_secret: str
     line_channel_access_token: str
@@ -70,7 +70,9 @@ def load_settings(
     environ: Mapping[str, str] | None = None,
 ) -> Settings:
     env = environ if environ is not None else os.environ
-    path = Path(config_path or env.get("TRAVEL_BOT_CONFIG", ROOT / "config.json"))
+    path = Path(
+        config_path or env.get("TRAVEL_BOT_CONFIG", ROOT / "config.json")
+    )
     if not path.is_absolute():
         path = (Path.cwd() / path).resolve()
     if not path.is_file():
@@ -85,30 +87,17 @@ def load_settings(
     if not isinstance(raw, dict):
         raise ConfigurationError("The root of config.json must be an object.")
 
-    root = path.parent
-    destinations_file = raw.get("destinations_file", "data/destinations.json")
-    if not isinstance(destinations_file, str) or not destinations_file:
-        raise ConfigurationError("'destinations_file' must be a non-empty path.")
-    destinations_path = root / destinations_file
-    try:
-        destination_data = json.loads(destinations_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise ConfigurationError(f"Unable to read destinations file: {error}") from error
-
-    destinations = _parse_destinations(destination_data)
-    rates = _parse_exchange_rates(raw.get("exchange_rates_to_twd", {}))
-    rates.setdefault("TWD", ExchangeRate(Decimal("1"), date.today()))
-
-    removed_keys = [key for key in ("monitors", "search_window_days") if key in raw]
+    removed_keys = [key for key in REMOVED_CONFIG_KEYS if key in raw]
     if removed_keys:
         raise ConfigurationError(
             "Config keys no longer supported: "
             + ", ".join(f"'{key}'" for key in removed_keys)
-            + ". Remove them from config.json; the search window is now set by the "
-            "TRAVEL_BOT_SEARCH_DAYS environment variable (days from the window's "
-            "start date)."
+            + ". Remove them from config.json; the bot now searches a single route "
+            "configured by origin, destination, date_start, date_end, trip_days "
+            "and airlines."
         )
 
+    root = path.parent
     try:
         timezone = ZoneInfo(raw.get("timezone", "Asia/Taipei"))
     except (ZoneInfoNotFoundError, TypeError) as error:
@@ -118,19 +107,35 @@ def load_settings(
     if not isinstance(schedule, dict):
         raise ConfigurationError("'schedule' must be an object.")
     daily_at = _parse_time(schedule.get("daily_at", "09:00"))
-    search_days = _bounded_int(
-        env.get("TRAVEL_BOT_SEARCH_DAYS", "90"),
-        "TRAVEL_BOT_SEARCH_DAYS",
-        maximum=366,
-    )
-    default_trip_days = _positive_int(
-        raw.get("default_trip_days", 5), "default_trip_days"
-    )
-    if default_trip_days > 60:
-        raise ConfigurationError("default_trip_days must not exceed 60.")
 
-    origins = _airport_codes(raw.get("origin_airports", ["TPE", "TSA"]), "origin_airports")
-    state_path = Path(raw.get("state_file", "data/travelbot.sqlite3"))
+    origin = _airport_code(raw.get("origin"), "origin")
+    destination = _airport_code(raw.get("destination"), "destination")
+    if origin == destination:
+        raise ConfigurationError(
+            "'origin' and 'destination' must be different airports."
+        )
+
+    date_start = _date(raw.get("date_start"), "date_start")
+    date_end = _date(raw.get("date_end"), "date_end")
+    if date_start > date_end:
+        raise ConfigurationError("'date_start' must not be after 'date_end'.")
+    if (date_end - date_start).days + 1 > MAX_DATE_RANGE_DAYS:
+        raise ConfigurationError(
+            f"date range must be at most {MAX_DATE_RANGE_DAYS} days (inclusive)."
+        )
+
+    trip_days = _int_in_range(
+        raw.get("trip_days"),
+        "trip_days",
+        minimum=MIN_TRIP_DAYS,
+        maximum=MAX_TRIP_DAYS,
+    )
+    airlines = _airline_codes(raw.get("airlines"))
+
+    state_value = raw.get("state_file", "data/travelbot.sqlite3")
+    if not isinstance(state_value, str) or not state_value.strip():
+        raise ConfigurationError("'state_file' must be a non-empty path.")
+    state_path = Path(state_value)
     if not state_path.is_absolute():
         state_path = root / state_path
 
@@ -138,11 +143,12 @@ def load_settings(
         root=root,
         timezone=timezone,
         daily_at=daily_at,
-        search_days=search_days,
-        default_trip_days=default_trip_days,
-        origin_airports=origins,
-        destinations=destinations,
-        exchange_rates_to_twd=rates,
+        origin=origin,
+        destination=destination,
+        date_start=date_start,
+        date_end=date_end,
+        trip_days=trip_days,
+        airlines=airlines,
         state_path=state_path,
         line_channel_secret=env.get("LINE_CHANNEL_SECRET", ""),
         line_channel_access_token=env.get("LINE_CHANNEL_ACCESS_TOKEN", ""),
@@ -151,101 +157,56 @@ def load_settings(
     )
 
 
-def _parse_destinations(value: Any) -> dict[str, Destination]:
+def _airport_code(value: Any, field: str) -> str:
+    if not isinstance(value, str):
+        raise ConfigurationError(f"'{field}' must be a 3-letter IATA airport code.")
+    code = value.strip().upper()
+    if not AIRPORT_CODE_PATTERN.fullmatch(code):
+        raise ConfigurationError(f"'{field}' must be a 3-letter IATA airport code.")
+    return code
+
+
+def _airline_codes(value: Any) -> tuple[str, ...]:
     if not isinstance(value, list) or not value:
         raise ConfigurationError(
-            "The destinations file must contain a non-empty list."
+            "'airlines' must be a non-empty list of 2-character IATA airline codes."
         )
-    parsed: dict[str, Destination] = {}
-    airport_owner: dict[str, str] = {}
-    for item in value:
-        if not isinstance(item, dict):
-            raise ConfigurationError("Each destination must be an object.")
-        destination_id = item.get("id")
-        name = item.get("name")
-        region = item.get("region", "")
-        airports = _airport_codes(item.get("airports"), f"{destination_id}.airports")
-        if not isinstance(destination_id, str) or not destination_id.strip():
-            raise ConfigurationError("Each destination needs a non-empty id.")
-        if not isinstance(name, str) or not name.strip():
-            raise ConfigurationError(f"Destination '{destination_id}' needs a name.")
-        if destination_id in parsed:
-            raise ConfigurationError(f"Duplicate destination id: {destination_id}")
-        if not isinstance(region, str):
-            raise ConfigurationError(f"Destination '{destination_id}' has invalid region.")
-        for airport in airports:
-            owner = airport_owner.get(airport)
-            if owner is not None:
-                raise ConfigurationError(
-                    f"Airport {airport} is listed under both '{owner}' and "
-                    f"'{destination_id}'; each airport may belong to one "
-                    "destination only."
-                )
-            airport_owner[airport] = destination_id
-        parsed[destination_id] = Destination(
-            id=destination_id,
-            name=name,
-            region=region,
-            airports=airports,
-        )
-    return parsed
-
-
-def _parse_exchange_rates(value: Any) -> dict[str, ExchangeRate]:
-    if not isinstance(value, dict):
-        raise ConfigurationError("'exchange_rates_to_twd' must be an object.")
-    rates: dict[str, ExchangeRate] = {}
-    for currency, data in value.items():
-        if not isinstance(currency, str) or len(currency) != 3 or not currency.isalpha():
-            raise ConfigurationError(f"Invalid currency code: {currency!r}")
-        if not isinstance(data, dict):
-            raise ConfigurationError(
-                f"Exchange rate {currency} must contain twd_per_unit and as_of."
-            )
-        try:
-            rate = Decimal(str(data["twd_per_unit"]))
-            as_of = date.fromisoformat(data["as_of"])
-        except (KeyError, InvalidOperation, TypeError, ValueError) as error:
-            raise ConfigurationError(f"Invalid exchange rate for {currency}.") from error
-        if not rate.is_finite() or rate <= 0:
-            raise ConfigurationError(f"Exchange rate for {currency} must be positive.")
-        rates[currency.upper()] = ExchangeRate(rate, as_of)
-    return rates
-
-
-def _airport_codes(value: Any, field: str) -> tuple[str, ...]:
-    if not isinstance(value, list) or not value:
-        raise ConfigurationError(f"'{field}' must be a non-empty list of IATA codes.")
     codes: list[str] = []
-    for code in value:
-        if not isinstance(code, str) or len(code) != 3 or not code.isalpha():
-            raise ConfigurationError(f"'{field}' contains an invalid IATA code: {code!r}")
-        normalized = code.upper()
-        if normalized not in codes:
-            codes.append(normalized)
+    for item in value:
+        if not isinstance(item, str):
+            raise ConfigurationError(
+                "'airlines' must be a non-empty list of 2-character IATA airline codes."
+            )
+        code = item.strip().upper()
+        if not AIRLINE_CODE_PATTERN.fullmatch(code):
+            raise ConfigurationError(
+                "'airlines' must contain only 2-character IATA airline codes "
+                "(letters or digits)."
+            )
+        if code not in codes:
+            codes.append(code)
     return tuple(codes)
 
 
-def _positive_int(value: Any, field: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ConfigurationError(f"'{field}' must be a positive integer.")
-    return value
+def _date(value: Any, field: str) -> date:
+    if not isinstance(value, str):
+        raise ConfigurationError(f"'{field}' must use YYYY-MM-DD.")
+    try:
+        return date.fromisoformat(value)
+    except ValueError as error:
+        raise ConfigurationError(f"'{field}' must use YYYY-MM-DD.") from error
 
 
-def _bounded_int(value: Any, field: str, *, maximum: int) -> int:
-    """Parse a positive-integer environment variable with an upper bound."""
+def _int_in_range(value: Any, field: str, *, minimum: int, maximum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        try:
-            parsed = int(str(value))
-        except (TypeError, ValueError) as error:
-            raise ConfigurationError(f"'{field}' must be an integer.") from error
-    else:
-        parsed = value
-    if parsed <= 0 or parsed > maximum:
         raise ConfigurationError(
-            f"'{field}' must be an integer between 1 and {maximum}."
+            f"'{field}' must be an integer between {minimum} and {maximum}."
         )
-    return parsed
+    if value < minimum or value > maximum:
+        raise ConfigurationError(
+            f"'{field}' must be an integer between {minimum} and {maximum}."
+        )
+    return value
 
 
 def _parse_time(value: Any) -> time:

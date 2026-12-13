@@ -12,15 +12,15 @@ from .constants import (
     LINE_MAX_MESSAGE_OBJECTS,
     LINE_MAX_URI_CHARS,
 )
-from .models import OutboundMessage, PricedOffer, RouteSearchResult, SearchOutcome
+from .models import DateSearchResult, OutboundMessage, SearchOutcome
 from .pricing import (
     OVERSIZED_OFFER_WARNING,
     build_offer_bubble,
     build_offer_carousel,
-    build_search_requests,
+    build_search_plan,
     build_status_bubble,
     carousel_alt_text,
-    filter_offers,
+    select_outcome,
 )
 from .provider import FlightProvider, FlightProviderError, FlightSourceNotConfigured
 from .store import NotificationStore
@@ -33,11 +33,7 @@ NO_PUSH_CONTENT_MESSAGE = "今日無符合條件的推播內容。"
 QUOTA_EXHAUSTED_MESSAGE = "查價額度已用盡，請明天再試。"
 GLOBAL_ERROR_MESSAGE = "查詢暫時無法完成，請稍後再試。"
 REPLY_TIMEOUT_SECONDS = 40
-FAILURE_DETAIL_TEXTS = {
-    "error": "來源錯誤，暫時無法完成查價",
-    "quota_exhausted": "查價額度已用盡，本次尚未完成查詢",
-}
-FAILURE_ANNOTATION_PREFIX = "⚠️ 部分航線未能完成查價："
+FAILURE_ANNOTATION_PREFIX = "⚠️ 部分日期查價失敗"
 
 
 @dataclass(frozen=True)
@@ -60,11 +56,6 @@ class TravelBotService:
         self.line = line
         self.store = store
         self._clock = clock or (lambda: datetime.now(self.settings.timezone))
-        self._airports_to_destination = {
-            airport: destination.id
-            for destination in settings.destinations.values()
-            for airport in destination.airports
-        }
 
     def now(self) -> datetime:
         current = self._clock()
@@ -75,272 +66,128 @@ class TravelBotService:
     async def search(self, *, manual: bool = False) -> SearchOutcome:
         if not self.provider.configured:
             return SearchOutcome(status="unconfigured")
-        requests = build_search_requests(self.settings, today=self.now().date())
-        if not requests:
+
+        current = self.now()
+        plan = build_search_plan(self.settings, today=current.date())
+        if not plan.departure_dates:
             return SearchOutcome(status="no_results")
 
+        if manual and not self.store.claim_manual_query(
+            current.date(), current, daily_limit=3
+        ):
+            return SearchOutcome(status="quota_exhausted")
+
         try:
-            provider_results = await self.provider.search(
-                requests, manual=manual, now=self.now()
-            )
+            provider_results = await self.provider.search(plan, now=current)
         except FlightSourceNotConfigured:
             return SearchOutcome(status="unconfigured")
         except Exception as error:
             logger.exception("Flight provider search failed.")
             return SearchOutcome(status="error", error_message=str(error))
 
-        by_key = {
-            (result.destination_id, result.origin, result.destination): result
+        by_date = {
+            result.departure_date: result
             for result in provider_results
+            if result.departure_date in plan.departure_dates
         }
-        matched: list[PricedOffer] = []
-        route_results: list[RouteSearchResult] = []
-        for request in requests:
-            for origin in request.origins:
-                for destination in request.destinations:
-                    key = (request.destination_id, origin, destination)
-                    result = by_key.get(key)
-                    if result is None:
-                        result = RouteSearchResult(
-                            destination_id=request.destination_id,
-                            origin=origin,
-                            destination=destination,
-                            status="error",
-                            error_message="Provider omitted a requested route.",
-                        )
-                    route_results.append(result)
-                    if result.status != "ok":
-                        continue
-                    try:
-                        matched.extend(
-                            filter_offers(
-                                result.offers,
-                                request,
-                                self.settings,
-                                today=self.now().date(),
-                            )
-                        )
-                    except Exception as error:
-                        logger.warning(
-                            "Offer filtering failed for %s-%s: %s",
-                            origin,
-                            destination,
-                            error,
-                        )
-                        route_results[-1] = RouteSearchResult(
-                            destination_id=request.destination_id,
-                            origin=origin,
-                            destination=destination,
-                            status="error",
-                            error_message=f"Offer filtering failed: {error}",
-                        )
-
-        if matched:
-            status = "results"
-        elif any(
-            result.status in {"error", "quota_exhausted"} for result in route_results
-        ):
-            status = "error"
-        else:
-            # No deliverable offer anywhere: either every covered route came
-            # back empty, or the configured source covers none of the listed
-            # destinations (all unsupported). Both are "no matches" for the
-            # day — not a source-configuration problem.
-            status = "no_results"
-        return SearchOutcome(
-            status=status,  # type: ignore[arg-type]
-            offers=tuple(sorted(matched, key=lambda item: item.reference_total_twd)),
-            route_results=tuple(route_results),
-        )
+        normalized: list[DateSearchResult] = []
+        for departure_date in plan.departure_dates:
+            result = by_date.get(departure_date)
+            if result is None:
+                result = DateSearchResult(
+                    departure_date=departure_date,
+                    return_date=plan.return_date(departure_date),
+                    status="error",
+                    error_message="Provider omitted a requested date.",
+                )
+            normalized.append(result)
+        return select_outcome(tuple(normalized), max_offers=CAROUSEL_MAX_PAGES)
 
     def format_push_messages(
         self, outcome: SearchOutcome
     ) -> tuple[OutboundMessage, ...]:
-        """Messages the scheduled push would send for this outcome.
-
-        One carousel per destination with any deliverable offer: pages are
-        that destination's cheapest combinations, low price first, at most
-        CAROUSEL_MAX_PAGES; costlier combinations beyond the cap are not
-        shown. Route failures of a destination that got a message ride the
-        same carousel as a trailing status bubble. Empty when there is
-        nothing to push.
-        """
-        result_messages, oversized = self._compose_destination_carousels(outcome)
-        if oversized:
+        """One carousel of the cheapest dates, with a trailing failure page."""
+        if outcome.status != "results":
+            return ()
+        messages, dropped = self._compose_messages(outcome)
+        if dropped:
             logger.warning(
-                "Skipped %s offers whose booking link exceeds the LINE message limits.",
-                len(oversized),
+                "Skipped %s offers that did not fit the LINE message limits.",
+                dropped,
             )
-        return tuple(result_messages)
+        return messages
 
     def format_outcome_messages(
         self, outcome: SearchOutcome
     ) -> tuple[OutboundMessage, ...]:
-        """Immediate-query reply: exactly what the daily push would send.
-
-        Falls back to a single text when there are no pushable carousels:
-        the outcome's own failure story decides which text — quota, error, or
-        plain no-content.
-        """
-        if not outcome.route_results:
-            if outcome.status == "unconfigured":
-                return (OutboundMessage(SOURCE_UNCONFIGURED_MESSAGE),)
-            if outcome.status == "error":
-                return (OutboundMessage(GLOBAL_ERROR_MESSAGE),)
-            if outcome.status == "no_results":
-                return (OutboundMessage(NO_PUSH_CONTENT_MESSAGE),)
-        messages, oversized = self._compose_destination_carousels(outcome)
-        if oversized:
-            logger.warning(
-                "Skipped %s immediate-query offers whose booking link exceeds "
-                "the LINE message limits.",
-                len(oversized),
+        """Immediate-query reply: same content as the daily push, or a status text."""
+        if outcome.status == "results":
+            messages, dropped = self._compose_messages(outcome)
+            if dropped:
+                logger.warning(
+                    "Skipped %s immediate-query offers that did not fit LINE limits.",
+                    dropped,
+                )
+            if messages:
+                return messages
+            return (
+                OutboundMessage(
+                    OVERSIZED_OFFER_WARNING.format(count=len(outcome.offers))
+                ),
             )
-            messages.append(
-                OutboundMessage(OVERSIZED_OFFER_WARNING.format(count=len(oversized)))
-            )
-        if messages:
-            return tuple(messages)
-        statuses = {result.status for result in outcome.route_results}
-        if "error" in statuses:
-            return (OutboundMessage(GLOBAL_ERROR_MESSAGE),)
-        if "quota_exhausted" in statuses:
+        if outcome.status == "unconfigured":
+            return (OutboundMessage(SOURCE_UNCONFIGURED_MESSAGE),)
+        if outcome.status == "quota_exhausted":
             return (OutboundMessage(QUOTA_EXHAUSTED_MESSAGE),)
+        if outcome.status == "error":
+            return (OutboundMessage(GLOBAL_ERROR_MESSAGE),)
         return (OutboundMessage(NO_PUSH_CONTENT_MESSAGE),)
 
-    def _compose_destination_carousels(
+    def _compose_messages(
         self, outcome: SearchOutcome
-    ) -> tuple[list[OutboundMessage], list[PricedOffer]]:
-        """Per-destination carousel messages, cheapest-first, plus dropped offers.
+    ) -> tuple[tuple[OutboundMessage, ...], int]:
+        deliverable = [
+            offer
+            for offer in outcome.offers
+            if len(offer.booking_url) <= LINE_MAX_URI_CHARS
+        ]
+        dropped = len(outcome.offers) - len(deliverable)
+        top = tuple(deliverable[:CAROUSEL_MAX_PAGES])
+        if not top:
+            return (), dropped
 
-        A destination's cheapest CAROUSEL_MAX_PAGES deliverable combinations
-        become one swiping message (links that cannot fit a LINE uri action
-        are dropped before the cap, so the eight shown pages are the eight
-        cheapest deliverable ones). Route failures of destinations that got a
-        message ride along as a trailing status bubble inside it.
-
-        Returns (messages ordered by each one's cheapest page, offers
-        dropped for undeliverable links); a message whose whole payload
-        cannot fit the LINE flex limit even after shedding its most
-        expensive pages never reaches the return list, and its surviving
-        pages are reported back as dropped.
-        """
-        deliverable: list[PricedOffer] = []
-        oversized: list[PricedOffer] = []
-        for priced in outcome.offers:
-            if len(priced.offer.booking_url) > LINE_MAX_URI_CHARS:
-                oversized.append(priced)
-            else:
-                deliverable.append(priced)
-
-        # Airports of every candidate offer, including pages dropped as
-        # oversized: those destinations participated in the batch, so their
-        # route failures belong on the destination carousel's status bubble.
-        participating_airports = frozenset(
-            priced.offer.destination.upper() for priced in outcome.offers
-        )
-        annotations = self._destination_failure_annotations(
-            outcome.route_results, participating_airports
-        )
-        messages: list[OutboundMessage] = []
-        for destination_id, offers in self._group_offers_by_destination(
-            tuple(deliverable)
-        ):
-            destination = self.settings.destinations[destination_id]
-            annotation = annotations.get(destination_id)
+        status_bubble: tuple[dict[str, object], ...] = ()
+        if outcome.failed_dates:
             status_bubble = (
-                (build_status_bubble(annotation),) if annotation is not None else ()
+                build_status_bubble(
+                    f"{FAILURE_ANNOTATION_PREFIX}（{len(outcome.failed_dates)} 天）"
+                ),
             )
-            top = tuple(sorted(offers, key=lambda priced: priced.reference_total_twd))
-            top = top[:CAROUSEL_MAX_PAGES]
-            bubbles = [build_offer_bubble(priced) for priced in top]
-            while bubbles and not flex_payload_fits(
-                build_offer_carousel(tuple(bubbles) + status_bubble)
-            ):
-                # Shed the most expensive page first; the requirement caps a
-                # destination at one message, so pages that cannot fit are
-                # not displayed rather than re-batched.
-                bubbles.pop()
-            if not bubbles:
-                # Even the cheapest page alone cannot fit the flex limit.
-                oversized.extend(top)
-                logger.warning(
-                    "Destination %s produced no message fitting the LINE flex limit.",
-                    destination.name,
-                )
-                continue
-            if len(bubbles) < len(top):
-                logger.warning(
-                    "Destination %s dropped its %s costliest page(s) to fit the LINE flex limit.",
-                    destination.name,
-                    len(top) - len(bubbles),
-                )
-            pages = top[: len(bubbles)]
-            payload = build_offer_carousel(tuple(bubbles) + status_bubble)
-            messages.append(
+        bubbles = [build_offer_bubble(offer) for offer in top]
+        while bubbles and not flex_payload_fits(
+            build_offer_carousel(tuple(bubbles) + status_bubble)
+        ):
+            bubbles.pop()
+        if not bubbles:
+            return (), dropped + len(top)
+        if len(bubbles) < len(top):
+            dropped += len(top) - len(bubbles)
+            logger.warning(
+                "Dropped %s offer(s) to fit the LINE flex limit.",
+                len(top) - len(bubbles),
+            )
+        pages = top[: len(bubbles)]
+        return (
+            (
                 OutboundMessage(
-                    text=carousel_alt_text(destination.name, pages),
+                    text=carousel_alt_text(pages),
                     offer=pages[0],
                     offers=pages,
-                    flex=payload,
-                )
-            )
-        messages.sort(key=lambda message: message.offer.reference_total_twd)  # type: ignore[union-attr]
-        return messages, oversized
-
-    def _group_offers_by_destination(
-        self, offers: tuple[PricedOffer, ...]
-    ) -> list[tuple[str, tuple[PricedOffer, ...]]]:
-        """Group offers by destination id; groups ordered by their cheapest offer."""
-        by_destination: dict[str, list[PricedOffer]] = {}
-        for priced in offers:
-            destination_id = self._airports_to_destination.get(
-                priced.offer.destination.upper()
-            )
-            if destination_id is None:
-                continue
-            by_destination.setdefault(destination_id, []).append(priced)
-        groups = [
-            (
-                destination_id,
-                tuple(sorted(items, key=lambda priced: priced.reference_total_twd)),
-            )
-            for destination_id, items in by_destination.items()
-        ]
-        groups.sort(key=lambda pair: pair[1][0].reference_total_twd)
-        return groups
-
-    def _destination_failure_annotations(
-        self,
-        route_results: tuple[RouteSearchResult, ...],
-        participating_airports: frozenset[str],
-    ) -> dict[str, str]:
-        """Per-destination ⚠️ annotation lines for failed routes (error/quota only;
-        unsupported routes stay silent).
-
-        Only destinations that participated in the batch are annotated — they
-        contributed a page, or their page was dropped as oversized. A
-        destination without any candidate offer gets no message at all, so
-        its failures surface nowhere (push and immediate query show push
-        content only).
-        """
-        details_by_destination: dict[str, list[str]] = {}
-        for result in route_results:
-            if result.status not in FAILURE_DETAIL_TEXTS:
-                continue
-            destination = self.settings.destinations.get(result.destination_id)
-            if destination is None:
-                continue
-            if not participating_airports.intersection(destination.airports):
-                continue
-            route = f"{result.origin.upper()} ⇄ {result.destination.upper()}"
-            details_by_destination.setdefault(result.destination_id, []).append(
-                f"{route}：{FAILURE_DETAIL_TEXTS[result.status]}"
-            )
-        return {
-            destination_id: f"{FAILURE_ANNOTATION_PREFIX}{'；'.join(details)}。"
-            for destination_id, details in details_by_destination.items()
-        }
+                    flex=build_offer_carousel(tuple(bubbles) + status_bubble),
+                ),
+            ),
+            dropped,
+        )
 
     async def handle_immediate_query(
         self,
@@ -386,14 +233,9 @@ class TravelBotService:
     ) -> RunResult:
         """One round of the daily push.
 
-        The default `scheduled=True` invocation speaks *for* the daily
-        schedule: it claims the day's single slot (the cron trigger and the
-        missed-run catch-up both come through here) and records the outcome
-        in `schedule_runs`. `scheduled=False` is a manual, off-the-books
-        round — a human asking for the push content right now. It neither
-        claims nor writes the day's record, so it never silences a later
-        scheduled run, and nothing stops it from being repeated (its only
-        idempotency is the shared search lock).
+        `scheduled=True` claims the day's single slot and records the outcome.
+        `scheduled=False` is a manual push: it does not claim the schedule but
+        does consume the immediate-query quota.
         """
         current = (now or self.now()).astimezone(self.settings.timezone)
         local_date = current.date()
@@ -415,46 +257,25 @@ class TravelBotService:
             return RunResult(status="line_unconfigured")
 
         try:
-            # A manual round is a human-initiated query like the LINE
-            # immediate query: it counts against the daily manual-query quota,
-            # so repeated rounds cannot drain the shared upstream budget the
-            # scheduled round depends on.
             outcome = await self.search(manual=not scheduled)
-            has_source_error = any(
-                result.status in {"error", "quota_exhausted"}
-                for result in outcome.route_results
-            )
             if outcome.status == "error":
-                status = (
-                    "quota_exhausted"
-                    if any(
-                        result.status == "quota_exhausted"
-                        for result in outcome.route_results
-                    )
-                    and not any(
-                        result.status == "error" for result in outcome.route_results
-                    )
-                    else "provider_error"
-                )
-                finish(status, self.now())
-                return RunResult(status=status)
+                finish("provider_error", self.now())
+                return RunResult(status="provider_error")
             if outcome.status == "unconfigured":
                 finish("source_unconfigured", self.now())
                 return RunResult(status="source_unconfigured")
+            if outcome.status == "quota_exhausted":
+                finish("quota_exhausted", self.now())
+                return RunResult(status="quota_exhausted")
             if outcome.status == "no_results":
                 finish("no_matches", self.now())
                 return RunResult(status="no_matches")
 
             messages = self.format_push_messages(outcome)
             if not messages:
-                if outcome.status == "results":
-                    # Matches existed but none of them produced a deliverable
-                    # message (undeliverable booking links / flex limits).
-                    logger.error("No matching fare message fits the LINE message limits.")
-                    finish("message_too_long", self.now())
-                    return RunResult(status="message_too_long")
-                finish("no_matches", self.now())
-                return RunResult(status="no_matches")
+                logger.error("No matching fare message fits the LINE message limits.")
+                finish("message_too_long", self.now())
+                return RunResult(status="message_too_long")
             pushed = await self._push_message_batches(
                 self.settings.line_user_id,
                 messages,
@@ -463,11 +284,15 @@ class TravelBotService:
             if not pushed:
                 finish("delivery_error", self.now())
                 return RunResult(status="delivery_error")
-            sent_at = self.now()
-            status = "notified_partial" if has_source_error else "notified"
-            finish(status, sent_at)
+            finish(
+                "notified_partial" if outcome.failed_dates else "notified",
+                self.now(),
+            )
             delivered_count = sum(len(message.offers) for message in messages)
-            return RunResult(status=status, matches=delivered_count)
+            return RunResult(
+                status="notified_partial" if outcome.failed_dates else "notified",
+                matches=delivered_count,
+            )
         except (LineApiError, FlightProviderError):
             logger.exception("%s could not complete.", label)
             finish("delivery_error", self.now())

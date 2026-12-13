@@ -1,193 +1,111 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
-from decimal import Decimal, ROUND_HALF_UP
-from urllib.parse import parse_qs, urlparse
+from datetime import date, timedelta
 
-from .config import ExchangeRate, Settings
-from .models import (
-    DailyPriceItinerary,
-    PricedOffer,
-    SearchRequest,
+from .config import Settings
+from .models import DateSearchResult, FlightOffer, SearchOutcome, SearchPlan
+
+OVERSIZED_OFFER_WARNING = (
+    "{count} 筆機票因訂票連結超過 LINE 長度限制，已略過。"
 )
 
-RATE_MAX_AGE_DAYS = 30
-OVERSIZED_OFFER_WARNING = "{count} 筆每日價格因訂票連結超過 LINE 長度限制，已略過並留待下次搜尋。"
-# The search window starts this many days after "today": only trips a month
-# out or later are interesting, so nearer departures are skipped entirely.
-SEARCH_WINDOW_START_OFFSET_DAYS = 30
 
-
-def build_search_requests(
-    settings: Settings,
-    today: date | None = None,
-) -> tuple[SearchRequest, ...]:
-    """One search request per configured destination, all sharing the same
-    date range: starting a fixed offset after today and covering
-    `settings.search_days` departure dates (inclusive of both ends)."""
-    local_today = today or datetime.now(settings.timezone).date()
-    start = local_today + timedelta(days=SEARCH_WINDOW_START_OFFSET_DAYS)
-    end = start + timedelta(days=settings.search_days - 1)
-    return tuple(
-        SearchRequest(
-            destination_id=destination.id,
-            origins=settings.origin_airports,
-            destinations=destination.airports,
-            departure_start=start,
-            departure_end=end,
-            trip_days=settings.default_trip_days,
-            adults=1,
-            round_trip=True,
-            nonstop=True,
-        )
-        for destination in settings.destinations.values()
-    )
-
-
-def exchange_rate_is_current(
-    rate: ExchangeRate, today: date, max_age_days: int = RATE_MAX_AGE_DAYS
-) -> bool:
-    age = (today - rate.as_of).days
-    return 0 <= age <= max_age_days
-
-
-def convert_to_twd(
-    price: Decimal,
-    currency: str,
-    rates: dict[str, ExchangeRate],
-    today: date,
-) -> int | None:
-    currency = currency.upper()
-    if currency == "TWD":
-        rate = Decimal("1")
+def build_search_plan(settings: Settings, today: date | None = None) -> SearchPlan:
+    """Build the single-route plan, skipping departure dates before today."""
+    local_today = today or date.today()
+    start = max(settings.date_start, local_today)
+    if start > settings.date_end:
+        departure_dates: tuple[date, ...] = ()
     else:
-        exchange_rate = rates.get(currency)
-        if exchange_rate is None or not exchange_rate_is_current(exchange_rate, today):
-            return None
-        rate = exchange_rate.twd_per_unit
-    converted = (price * rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-    return int(converted)
-
-
-def filter_offers(
-    offers: tuple[DailyPriceItinerary, ...] | list[DailyPriceItinerary],
-    request: SearchRequest,
-    settings: Settings,
-    today: date | None = None,
-) -> tuple[PricedOffer, ...]:
-    local_today = today or datetime.now(settings.timezone).date()
-    matched: list[PricedOffer] = []
-    for offer in offers:
-        if not _is_valid_offer(offer, request):
-            continue
-        outbound_twd = convert_to_twd(
-            offer.outbound_amount,
-            offer.outbound_currency,
-            settings.exchange_rates_to_twd,
-            local_today,
-        )
-        inbound_twd = convert_to_twd(
-            offer.inbound_amount,
-            offer.inbound_currency,
-            settings.exchange_rates_to_twd,
-            local_today,
-        )
-        if outbound_twd is None or inbound_twd is None:
-            continue
-        reference_total = outbound_twd + inbound_twd
-        matched.append(
-            PricedOffer(
-                offer=offer,
-                outbound_twd=outbound_twd,
-                inbound_twd=inbound_twd,
-                reference_total_twd=reference_total,
-            )
-        )
-    return tuple(sorted(matched, key=lambda item: item.reference_total_twd))
-
-
-def _is_valid_offer(offer: DailyPriceItinerary, request: SearchRequest) -> bool:
-    if offer.origin.upper() not in request.origins:
-        return False
-    if offer.destination.upper() not in request.destinations:
-        return False
-    if not request.departure_start <= offer.departure_date <= request.departure_end:
-        return False
-    if offer.return_date != offer.departure_date + timedelta(days=request.trip_days):
-        return False
-    if request.adults != 1 or request.round_trip is not True or request.nonstop is not True:
-        return False
-    if not offer.airline.strip() or not offer.source.strip():
-        return False
-    for amount in (offer.outbound_amount, offer.inbound_amount):
-        if not amount.is_finite() or amount <= 0:
-            return False
-    for currency in (offer.outbound_currency, offer.inbound_currency):
-        if not isinstance(currency, str) or len(currency) != 3 or not currency.isalpha():
-            return False
-    if offer.queried_at.tzinfo is None or offer.queried_at.utcoffset() is None:
-        return False
-    return _is_valid_booking_url(offer)
-
-
-def _is_valid_booking_url(offer: DailyPriceItinerary) -> bool:
-    parsed = urlparse(offer.booking_url)
-    if parsed.scheme != "https" or parsed.hostname != "booking.tigerairtw.com":
-        return False
-    query = parse_qs(parsed.query)
-    expected = {
-        "outbound": f"{offer.origin.upper()}-{offer.destination.upper()}",
-        "departureDate": offer.departure_date.isoformat(),
-        "inbound": f"{offer.destination.upper()}-{offer.origin.upper()}",
-        "returnDate": offer.return_date.isoformat(),
-        "adult": "1",
-        "type": "roundTrip",
-        "language": "zh-TW",
-        "currencyCode": "TWD",
-    }
-    return all(query.get(key) == [value] for key, value in expected.items())
-
-
-def _format_amount(amount: Decimal, currency: str, twd: int) -> str:
-    normalized = f"{amount:,.2f} {currency.upper()}"
-    if currency.upper() == "TWD":
-        return normalized
-    return f"{normalized}（約 NT${twd:,}）"
-
-
-def _offer_detail_lines(priced: PricedOffer) -> tuple[str, ...]:
-    """Shared offer fields: route/airline, per-direction amounts, reference
-    total, disclaimer, and source timestamp. The Flex bubble is built from
-    these lines in production; `format_offer_text` renders the same lines as
-    the legacy text layout that tests use as the parity reference."""
-    offer = priced.offer
-    outbound = _format_amount(
-        offer.outbound_amount, offer.outbound_currency, priced.outbound_twd
+        count = (settings.date_end - start).days + 1
+        departure_dates = tuple(start + timedelta(days=offset) for offset in range(count))
+    return SearchPlan(
+        origin=settings.origin,
+        destination=settings.destination,
+        departure_dates=departure_dates,
+        trip_days=settings.trip_days,
+        airlines=settings.airlines,
     )
-    inbound = _format_amount(
-        offer.inbound_amount, offer.inbound_currency, priced.inbound_twd
+
+
+def select_outcome(
+    results: tuple[DateSearchResult, ...],
+    *,
+    max_offers: int = 8,
+) -> SearchOutcome:
+    """Pick the cheapest offer per departure date, then the cheapest dates."""
+    daily_best: dict[date, FlightOffer] = {}
+    failed_dates: list[date] = []
+    for result in results:
+        if result.status == "error":
+            failed_dates.append(result.departure_date)
+            continue
+        if result.status != "ok" or not result.offers:
+            continue
+        cheapest = min(result.offers, key=offer_sort_key)
+        daily_best[result.departure_date] = cheapest
+
+    offers = tuple(
+        sorted(daily_best.values(), key=offer_sort_key)[: max(0, max_offers)]
     )
+    if offers:
+        status = "results"
+    elif failed_dates:
+        status = "error"
+    else:
+        status = "no_results"
+    return SearchOutcome(
+        status=status,
+        offers=offers,
+        failed_dates=tuple(sorted(failed_dates)),
+    )
+
+
+def offer_sort_key(offer: FlightOffer) -> tuple[object, ...]:
+    """Stable ordering: price, departure date, departure time, airline."""
     return (
-        f"{offer.origin.upper()} ⇄ {offer.destination.upper()}｜{offer.airline}",
-        f"去程 {offer.departure_date.isoformat()}｜{outbound}",
-        f"回程 {offer.return_date.isoformat()}｜{inbound}",
-        f"每日價格參考合計 NT${priced.reference_total_twd:,}",
-        "每日價格指標，未確認含稅與可售總價",
+        offer.total_price_twd,
+        offer.departure_date,
+        offer.departure_time,
+        offer.airline,
+    )
+
+
+def _format_time(value: object) -> str:
+    return value.strftime("%H:%M")  # type: ignore[union-attr]
+
+
+def _format_duration(minutes: int) -> str:
+    hours, remainder = divmod(minutes, 60)
+    if hours and remainder:
+        return f"{hours} 小時 {remainder} 分"
+    if hours:
+        return f"{hours} 小時"
+    return f"{remainder} 分"
+
+
+def _offer_detail_lines(offer: FlightOffer) -> tuple[str, ...]:
+    return (
+        f"{offer.origin} ⇄ {offer.destination}｜{offer.airline}",
+        (
+            f"去程 {offer.departure_date.isoformat()}｜"
+            f"{_format_time(offer.departure_time)}–{_format_time(offer.arrival_time)}"
+            f"（{_format_duration(offer.duration_minutes)}）"
+        ),
+        f"回程 {offer.return_date.isoformat()}",
+        f"來回總價 NT${offer.total_price_twd:,}",
+        "來回總價含稅／費，回程航班明細以 Google Flights 為準",
         f"來源：{offer.source}｜查詢：{offer.queried_at.isoformat()}",
     )
 
 
-def format_offer_text(priced: PricedOffer) -> str:
-    """Legacy text layout, kept as the parity reference for tests.
-
-    Production messages are Flex bubbles built from the same detail lines;
-    nothing on the send path renders this layout anymore.
-    """
+def format_offer_text(offer: FlightOffer) -> str:
+    """Legacy text layout, kept as the parity reference for tests."""
     return "\n".join(
         (
-            "✈️ 每日價格指標（已查證直飛航線）：",
-            *_offer_detail_lines(priced),
-            f"訂票連結（航空公司官網）：{priced.offer.booking_url}",
+            "✈️ 低價機票提醒：",
+            *_offer_detail_lines(offer),
+            f"查看 Google Flights：{offer.booking_url}",
         )
     )
 
@@ -196,24 +114,23 @@ def _bubble_text(text: str, **options: object) -> dict[str, object]:
     return {"type": "text", "text": text, "wrap": True, **options}
 
 
-def build_offer_bubble(priced: PricedOffer) -> dict[str, object]:
-    """One Flex bubble per offer, carrying every text-layout field; the booking
-    link becomes a footer button instead of a text line."""
+def build_offer_bubble(offer: FlightOffer) -> dict[str, object]:
+    """One Flex bubble per offer, carrying every text-layout field."""
     (
         route_airline,
         outbound_line,
-        inbound_line,
+        return_line,
         total_line,
         disclaimer,
         source_line,
-    ) = _offer_detail_lines(priced)
+    ) = _offer_detail_lines(offer)
     return {
         "type": "bubble",
         "header": {
             "type": "box",
             "layout": "vertical",
             "contents": [
-                _bubble_text("✈️ 每日價格指標", weight="bold", size="lg"),
+                _bubble_text("✈️ 低價機票提醒", weight="bold", size="lg"),
             ],
         },
         "body": {
@@ -223,7 +140,7 @@ def build_offer_bubble(priced: PricedOffer) -> dict[str, object]:
             "contents": [
                 _bubble_text(route_airline, weight="bold"),
                 _bubble_text(outbound_line),
-                _bubble_text(inbound_line),
+                _bubble_text(return_line),
                 _bubble_text(total_line, weight="bold"),
                 _bubble_text(disclaimer, size="xs", color="#999999"),
                 _bubble_text(source_line, size="xs", color="#999999"),
@@ -238,8 +155,8 @@ def build_offer_bubble(priced: PricedOffer) -> dict[str, object]:
                     "style": "primary",
                     "action": {
                         "type": "uri",
-                        "label": "前往官網訂票",
-                        "uri": priced.offer.booking_url,
+                        "label": "查看 Google Flights",
+                        "uri": offer.booking_url,
                     },
                 }
             ],
@@ -248,8 +165,7 @@ def build_offer_bubble(priced: PricedOffer) -> dict[str, object]:
 
 
 def build_status_bubble(text: str) -> dict[str, object]:
-    """Non-ticket trailing bubble for annotations that travel with a carousel
-    (partial route failures) instead of a separate text message."""
+    """Non-ticket trailing bubble for partial-date failures."""
     return {
         "type": "bubble",
         "body": {
@@ -266,8 +182,13 @@ def build_offer_carousel(
     return {"type": "carousel", "contents": list(bubbles)}
 
 
-def carousel_alt_text(label: str, offers: tuple[PricedOffer, ...]) -> str:
-    """Notification-list text for a carousel; LINE allows 1,500 chars
-    and the LINE client enforces that limit before sending."""
-    lowest = offers[0].reference_total_twd
-    return f"{label}低價機票提醒：{len(offers)} 筆，最低 NT${lowest:,}"
+def carousel_alt_text(offers: tuple[FlightOffer, ...]) -> str:
+    """Notification-list text for a carousel; LINE allows 1,500 chars."""
+    if not offers:
+        raise ValueError("A carousel needs at least one offer.")
+    first = offers[0]
+    lowest = min(offer.total_price_twd for offer in offers)
+    return (
+        f"{first.origin} ⇄ {first.destination} 低價機票提醒："
+        f"{len(offers)} 天，最低 NT${lowest:,}"
+    )

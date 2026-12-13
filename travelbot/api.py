@@ -11,12 +11,12 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from .config import Settings
+from .fast_flights_provider import FastFlightsProvider
 from .line import HttpLineClient, LineApiError, LineClient, verify_signature
 from .provider import FlightProvider
 from .scheduler import DailyScheduler
 from .service import TravelBotService
 from .store import NotificationStore
-from .tigerair import HttpDailyPriceTransport, TigerairDailyPriceProvider
 
 logger = logging.getLogger(__name__)
 MAX_WEBHOOK_BODY_BYTES = 1_000_000
@@ -31,9 +31,7 @@ def create_app(
 ) -> FastAPI:
     notification_store = store or NotificationStore(settings.state_path)
     if provider is None:
-        flight_provider = TigerairDailyPriceProvider(
-            notification_store, HttpDailyPriceTransport()
-        )
+        flight_provider: FlightProvider = FastFlightsProvider()
     else:
         flight_provider = provider
     line = line_client or HttpLineClient(settings.line_channel_access_token)

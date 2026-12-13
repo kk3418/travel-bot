@@ -13,10 +13,11 @@ import httpx
 
 from tests.helpers import FakeFlightProvider, FakeLineClient, make_settings
 from travelbot.api import create_app
+from travelbot.config import load_settings
+from travelbot.fast_flights_provider import FastFlightsProvider
 from travelbot.provider import UnconfiguredFlightProvider
 from travelbot.service import SOURCE_UNCONFIGURED_MESSAGE
 from travelbot.store import NotificationStore
-from travelbot.tigerair import TigerairDailyPriceProvider
 
 
 class TrackingStore(NotificationStore):
@@ -58,14 +59,38 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["flight_source"], "unconfigured")
 
-    async def test_default_app_assembles_tigerair_provider_without_network(self) -> None:
+    async def test_example_config_builds_app_and_health(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        settings = load_settings(root / "config.example.json", environ={})
+        store = NotificationStore(":memory:")
+        try:
+            app = create_app(
+                settings,
+                provider=FakeFlightProvider(),
+                line_client=FakeLineClient(),
+                store=store,
+                start_scheduler=False,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test",
+            ) as client:
+                response = await client.get("/health")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["status"], "ok")
+            self.assertEqual(settings.origin, "TPE")
+            self.assertEqual(settings.destination, "FUK")
+        finally:
+            store.close()
+
+    async def test_default_app_assembles_fast_flights_provider_without_network(self) -> None:
         app = create_app(
             self.settings,
             line_client=self.line,
             store=self.store,
             start_scheduler=False,
         )
-        self.assertIsInstance(app.state.provider, TigerairDailyPriceProvider)
+        self.assertIsInstance(app.state.provider, FastFlightsProvider)
         self.assertTrue(app.state.provider.configured)
         await app.state.provider.close()
 
@@ -168,7 +193,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         await asyncio.wait_for(self.store.event_processed.wait(), timeout=1)
         self.assertEqual(self.line.replies, [])
-        self.assertEqual(provider.requests, [])
+        self.assertEqual(provider.plans, [])
 
     async def test_malformed_immediate_command_gets_usage_without_search(self) -> None:
         provider = FakeFlightProvider()
@@ -200,7 +225,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         await self.line.reply_event.wait()
         self.assertEqual(self.line.replies[0][0], "reply-malformed")
         self.assertIn("立即查詢", self.line.replies[0][1].text)
-        self.assertEqual(provider.requests, [])
+        self.assertEqual(provider.plans, [])
 
 
 if __name__ == "__main__":
