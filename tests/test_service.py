@@ -237,6 +237,58 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.line.pushes, [])
         self.assertEqual(self.store.schedule_status(self.now.date()), "no_matches")
 
+    async def test_manual_round_pushes_without_claiming_the_daily_slot(self) -> None:
+        # A human-triggered round (scheduled=False) delivers the push content
+        # but stays off the books: no claim, no schedule_runs record, and the
+        # day's scheduled run still fires afterwards.
+        provider = FakeFlightProvider((make_offer(total_price=Decimal("7000")),))
+        service = self.service(provider)
+        manual = await service.run_daily_search(self.now, scheduled=False)
+        self.assertEqual(manual.status, "notified")
+        self.assertIsNone(self.store.schedule_status(self.now.date()))
+        self.assertEqual(len(self.line.pushes), 1)
+        scheduled = await service.run_daily_search(self.now)
+        self.assertEqual(scheduled.status, "notified")
+        self.assertEqual(len(self.line.pushes), 2)
+        self.assertEqual(self.store.schedule_status(self.now.date()), "notified")
+
+    async def test_failed_manual_round_stays_off_the_schedule_record(self) -> None:
+        provider = FakeFlightProvider((make_offer(),))
+        self.line.fail_push_request_at = 1
+        result = await self.service(provider).run_daily_search(
+            self.now, scheduled=False
+        )
+        self.assertEqual(result.status, "delivery_error")
+        self.assertIsNone(self.store.schedule_status(self.now.date()))
+
+    async def test_manual_round_after_scheduled_run_does_not_overwrite_the_record(self) -> None:
+        # The scheduled round already recorded today; a later manual round —
+        # failing OR succeeding — must leave that record alone.
+        provider = FakeFlightProvider((make_offer(),))
+        service = self.service(provider)
+        first = await service.run_daily_search(self.now)
+        self.assertEqual(first.status, "notified")
+        self.line.fail_push_request_at = 2  # the manual round's push request
+        manual = await service.run_daily_search(self.now, scheduled=False)
+        self.assertEqual(manual.status, "delivery_error")
+        self.assertEqual(self.store.schedule_status(self.now.date()), "notified")
+        self.line.fail_push_request_at = None
+        successful = await service.run_daily_search(self.now, scheduled=False)
+        self.assertEqual(successful.status, "notified")
+        self.assertEqual(self.store.schedule_status(self.now.date()), "notified")
+
+    async def test_manual_round_counts_as_a_manual_query(self) -> None:
+        # A manual round is a human-initiated query: it must go through the
+        # provider's manual path (the 3/day quota that also guards the LINE
+        # immediate query), so repeated rounds cannot drain the upstream
+        # budget the scheduled round depends on.
+        provider = FakeFlightProvider((make_offer(),))
+        service = self.service(provider)
+        await service.run_daily_search(self.now, scheduled=False)
+        self.assertEqual(provider.manual_flags, [True])
+        await service.run_daily_search(self.now)
+        self.assertEqual(provider.manual_flags, [True, False])
+
     async def test_immediate_query_without_candidates_reports_no_push_content(self) -> None:
         outcome = await self.service(FakeFlightProvider()).search()
         self.assertEqual(outcome.status, "no_results")

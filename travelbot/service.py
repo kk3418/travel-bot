@@ -381,23 +381,45 @@ class TravelBotService:
                 context="immediate query",
             )
 
-    async def run_daily_search(self, now: datetime | None = None) -> RunResult:
+    async def run_daily_search(
+        self, now: datetime | None = None, *, scheduled: bool = True
+    ) -> RunResult:
+        """One round of the daily push.
+
+        The default `scheduled=True` invocation speaks *for* the daily
+        schedule: it claims the day's single slot (the cron trigger and the
+        missed-run catch-up both come through here) and records the outcome
+        in `schedule_runs`. `scheduled=False` is a manual, off-the-books
+        round — a human asking for the push content right now. It neither
+        claims nor writes the day's record, so it never silences a later
+        scheduled run, and nothing stops it from being repeated (its only
+        idempotency is the shared search lock).
+        """
         current = (now or self.now()).astimezone(self.settings.timezone)
         local_date = current.date()
-        if not self.store.claim_schedule_run(local_date, current):
+        if scheduled and not self.store.claim_schedule_run(local_date, current):
             return RunResult(status="already_run")
+        label = "scheduled search" if scheduled else "manual push"
+
+        def finish(status: str, at: datetime) -> None:
+            if scheduled:
+                self.store.finish_schedule_run(local_date, status, at)
 
         if not self.provider.configured:
-            logger.warning("Scheduled search skipped: no flight source is configured.")
-            self.store.finish_schedule_run(local_date, "source_unconfigured", current)
+            logger.warning("%s skipped: no flight source is configured.", label)
+            finish("source_unconfigured", current)
             return RunResult(status="source_unconfigured")
         if not self.settings.line_user_id or not self.line.configured:
-            logger.warning("Scheduled search skipped: LINE push recipient/client is not configured.")
-            self.store.finish_schedule_run(local_date, "line_unconfigured", current)
+            logger.warning("%s skipped: LINE push recipient/client is not configured.", label)
+            finish("line_unconfigured", current)
             return RunResult(status="line_unconfigured")
 
         try:
-            outcome = await self.search()
+            # A manual round is a human-initiated query like the LINE
+            # immediate query: it counts against the daily manual-query quota,
+            # so repeated rounds cannot drain the shared upstream budget the
+            # scheduled round depends on.
+            outcome = await self.search(manual=not scheduled)
             has_source_error = any(
                 result.status in {"error", "quota_exhausted"}
                 for result in outcome.route_results
@@ -414,13 +436,13 @@ class TravelBotService:
                     )
                     else "provider_error"
                 )
-                self.store.finish_schedule_run(local_date, status, self.now())
+                finish(status, self.now())
                 return RunResult(status=status)
             if outcome.status == "unconfigured":
-                self.store.finish_schedule_run(local_date, "source_unconfigured", self.now())
+                finish("source_unconfigured", self.now())
                 return RunResult(status="source_unconfigured")
             if outcome.status == "no_results":
-                self.store.finish_schedule_run(local_date, "no_matches", self.now())
+                finish("no_matches", self.now())
                 return RunResult(status="no_matches")
 
             messages = self.format_push_messages(outcome)
@@ -429,30 +451,30 @@ class TravelBotService:
                     # Matches existed but none of them produced a deliverable
                     # message (undeliverable booking links / flex limits).
                     logger.error("No matching fare message fits the LINE message limits.")
-                    self.store.finish_schedule_run(local_date, "message_too_long", self.now())
+                    finish("message_too_long", self.now())
                     return RunResult(status="message_too_long")
-                self.store.finish_schedule_run(local_date, "no_matches", self.now())
+                finish("no_matches", self.now())
                 return RunResult(status="no_matches")
             pushed = await self._push_message_batches(
                 self.settings.line_user_id,
                 messages,
-                context="scheduled search",
+                context=label,
             )
             if not pushed:
-                self.store.finish_schedule_run(local_date, "delivery_error", self.now())
+                finish("delivery_error", self.now())
                 return RunResult(status="delivery_error")
             sent_at = self.now()
             status = "notified_partial" if has_source_error else "notified"
-            self.store.finish_schedule_run(local_date, status, sent_at)
+            finish(status, sent_at)
             delivered_count = sum(len(message.offers) for message in messages)
             return RunResult(status=status, matches=delivered_count)
         except (LineApiError, FlightProviderError):
-            logger.exception("Scheduled search could not complete.")
-            self.store.finish_schedule_run(local_date, "delivery_error", self.now())
+            logger.exception("%s could not complete.", label)
+            finish("delivery_error", self.now())
             return RunResult(status="delivery_error")
         except Exception:
-            logger.exception("Unexpected scheduled-search error.")
-            self.store.finish_schedule_run(local_date, "failed", self.now())
+            logger.exception("Unexpected %s error.", label)
+            finish("failed", self.now())
             return RunResult(status="failed")
 
     async def _push_message_batches(
