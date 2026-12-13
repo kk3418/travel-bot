@@ -312,8 +312,12 @@ class TravelBotService:
         except asyncio.CancelledError:
             # Graceful shutdown can cancel a scheduled/catch-up search. Record
             # it so the next start can reclaim the day instead of leaving a
-            # permanent 'running' row.
-            finish("interrupted", self.now())
+            # permanent 'running' row. The store can already be closed in the
+            # cron-job shutdown race; do not let that mask the cancellation.
+            try:
+                finish("interrupted", self.now())
+            except Exception:
+                logger.exception("Could not record interrupted schedule run.")
             raise
         except (LineApiError, FlightProviderError):
             logger.exception("%s could not complete.", label)

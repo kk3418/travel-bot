@@ -501,6 +501,28 @@ class DailyRunTests(ServiceTestsBase):
         self.assertEqual(self.store.schedule_status(NOW.date()), "notified")
         self.assertEqual(len(line.push_requests), 1)
 
+    async def test_cancel_after_store_close_does_not_mask_cancellation(self) -> None:
+        provider = SlowFakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, _, _ = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        task = asyncio.create_task(service.run_daily_search(NOW))
+        await asyncio.wait_for(provider.started.wait(), timeout=1)
+        self.store.close()
+        self.store = NotificationStore(":memory:")
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
     async def test_fast_reply_failure_falls_back_to_push(self) -> None:
         provider = FakeFlightProvider(
             (

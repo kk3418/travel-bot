@@ -64,9 +64,7 @@ class DailySchedulerTests(unittest.IsolatedAsyncioTestCase):
         fake_scheduler = FakeScheduler()
         with patch("travelbot.scheduler.AsyncIOScheduler", return_value=fake_scheduler):
             scheduler = DailyScheduler(settings, service)  # type: ignore[arg-type]
-            await scheduler.start()
-            # start() must return even though maybe_run_missed_schedule is
-            # blocked in the background.
+            await asyncio.wait_for(scheduler.start(), timeout=1)
             self.assertTrue(fake_scheduler.started)
             await asyncio.wait_for(service.catchup_started.wait(), timeout=1)
             self.assertFalse(scheduler._catchup_task.done())  # type: ignore[union-attr]
