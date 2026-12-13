@@ -262,8 +262,8 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.schedule_status(self.now.date()))
 
     async def test_manual_round_after_scheduled_run_does_not_overwrite_the_record(self) -> None:
-        # The scheduled round already recorded today; a later manual round
-        # must leave that record alone even when the manual round fails.
+        # The scheduled round already recorded today; a later manual round —
+        # failing OR succeeding — must leave that record alone.
         provider = FakeFlightProvider((make_offer(),))
         service = self.service(provider)
         first = await service.run_daily_search(self.now)
@@ -272,6 +272,22 @@ class TravelBotServiceTests(unittest.IsolatedAsyncioTestCase):
         manual = await service.run_daily_search(self.now, scheduled=False)
         self.assertEqual(manual.status, "delivery_error")
         self.assertEqual(self.store.schedule_status(self.now.date()), "notified")
+        self.line.fail_push_request_at = None
+        successful = await service.run_daily_search(self.now, scheduled=False)
+        self.assertEqual(successful.status, "notified")
+        self.assertEqual(self.store.schedule_status(self.now.date()), "notified")
+
+    async def test_manual_round_counts_as_a_manual_query(self) -> None:
+        # A manual round is a human-initiated query: it must go through the
+        # provider's manual path (the 3/day quota that also guards the LINE
+        # immediate query), so repeated rounds cannot drain the upstream
+        # budget the scheduled round depends on.
+        provider = FakeFlightProvider((make_offer(),))
+        service = self.service(provider)
+        await service.run_daily_search(self.now, scheduled=False)
+        self.assertEqual(provider.manual_flags, [True])
+        await service.run_daily_search(self.now)
+        self.assertEqual(provider.manual_flags, [True, False])
 
     async def test_immediate_query_without_candidates_reports_no_push_content(self) -> None:
         outcome = await self.service(FakeFlightProvider()).search()

@@ -399,22 +399,27 @@ class TravelBotService:
         local_date = current.date()
         if scheduled and not self.store.claim_schedule_run(local_date, current):
             return RunResult(status="already_run")
+        label = "scheduled search" if scheduled else "manual push"
 
         def finish(status: str, at: datetime) -> None:
             if scheduled:
                 self.store.finish_schedule_run(local_date, status, at)
 
         if not self.provider.configured:
-            logger.warning("Scheduled search skipped: no flight source is configured.")
+            logger.warning("%s skipped: no flight source is configured.", label)
             finish("source_unconfigured", current)
             return RunResult(status="source_unconfigured")
         if not self.settings.line_user_id or not self.line.configured:
-            logger.warning("Scheduled search skipped: LINE push recipient/client is not configured.")
+            logger.warning("%s skipped: LINE push recipient/client is not configured.", label)
             finish("line_unconfigured", current)
             return RunResult(status="line_unconfigured")
 
         try:
-            outcome = await self.search()
+            # A manual round is a human-initiated query like the LINE
+            # immediate query: it counts against the daily manual-query quota,
+            # so repeated rounds cannot drain the shared upstream budget the
+            # scheduled round depends on.
+            outcome = await self.search(manual=not scheduled)
             has_source_error = any(
                 result.status in {"error", "quota_exhausted"}
                 for result in outcome.route_results
@@ -453,7 +458,7 @@ class TravelBotService:
             pushed = await self._push_message_batches(
                 self.settings.line_user_id,
                 messages,
-                context="scheduled search" if scheduled else "manual push",
+                context=label,
             )
             if not pushed:
                 finish("delivery_error", self.now())
@@ -464,11 +469,11 @@ class TravelBotService:
             delivered_count = sum(len(message.offers) for message in messages)
             return RunResult(status=status, matches=delivered_count)
         except (LineApiError, FlightProviderError):
-            logger.exception("Scheduled search could not complete.")
+            logger.exception("%s could not complete.", label)
             finish("delivery_error", self.now())
             return RunResult(status="delivery_error")
         except Exception:
-            logger.exception("Unexpected scheduled-search error.")
+            logger.exception("Unexpected %s error.", label)
             finish("failed", self.now())
             return RunResult(status="failed")
 
