@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import logging
 import sqlite3
 import threading
 from datetime import date, datetime
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 # This app does not migrate old databases. Bumping the schema version drops
 # the known tables and recreates them; schedule/manual-query/webhook history is
@@ -57,8 +60,25 @@ class NotificationStore:
         version = int(self._connection.execute("PRAGMA user_version").fetchone()[0])
         if version == _SCHEMA_VERSION:
             return
+        existing = self._table_names()
+        if existing:
+            logger.warning(
+                "Resetting database schema at %s (user_version=%s); dropping "
+                "tables: %s.",
+                self.path,
+                version,
+                ", ".join(sorted(existing)),
+            )
         for table in _KNOWN_TABLES:
             self._connection.execute(f"DROP TABLE IF EXISTS {table}")
+
+    def _table_names(self) -> set[str]:
+        return {
+            str(row[0])
+            for row in self._connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
 
     def claim_schedule_run(self, local_date: date, now: datetime) -> bool:
         """Claim at most one scheduled attempt per local calendar day."""

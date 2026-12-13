@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time
 from typing import Any, Callable, Iterable
 
 import primp
@@ -35,7 +35,6 @@ class FastFlightsProvider:
         *,
         fetch_html: HtmlFetcher | None = None,
         parse_html: HtmlParser | None = None,
-        clock: Callable[[], datetime] | None = None,
         request_interval_seconds: float = 1.5,
         retry_delay_seconds: float = 2.0,
         per_request_timeout_seconds: float = 30.0,
@@ -45,7 +44,6 @@ class FastFlightsProvider:
             raise ValueError("max_attempts must be at least 1.")
         self._fetch_html = fetch_html or _default_fetch_html
         self._parse_html = parse_html or parse_fast_flights
-        self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._request_interval_seconds = max(0.0, request_interval_seconds)
         self._retry_delay_seconds = max(0.0, retry_delay_seconds)
         self._per_request_timeout_seconds = per_request_timeout_seconds
@@ -66,6 +64,16 @@ class FastFlightsProvider:
             if index and self._request_interval_seconds:
                 await asyncio.sleep(self._request_interval_seconds)
             results.append(await self._search_date(plan, departure_date, now))
+        statuses = [result.status for result in results]
+        logger.info(
+            "fast-flights search %s->%s: %d dates, %d ok, %d no_results, %d errors",
+            plan.origin,
+            plan.destination,
+            len(results),
+            statuses.count("ok"),
+            statuses.count("no_results"),
+            statuses.count("error"),
+        )
         return tuple(results)
 
     async def close(self) -> None:
@@ -334,19 +342,22 @@ def _time_from_tuple(value: Any) -> time | None:
     if not isinstance(value, (tuple, list)) or not value:
         return None
     try:
-        hour = int(value[0])
-        minute = int(value[1]) if len(value) > 1 and value[1] is not None else 0
+        hour = 0 if value[0] is None else int(value[0])
+        minute_value = value[1] if len(value) > 1 else None
+        minute = 0 if minute_value is None else int(minute_value)
         return time(hour, minute)
     except (TypeError, ValueError):
         return None
 
 
 def _default_fetch_html(query: Query) -> str:
+    # fast-flights uses a fresh primp client per query; keep the same pattern
+    # so the Rust client is never shared across worker threads. The client is
+    # short-lived and garbage-collected after the response is parsed.
     client = primp.Client(
         impersonate="chrome_145",
         impersonate_os="macos",
         referer=True,
-        cookie_store=True,
         timeout=20,
     )
     response = client.get(GOOGLE_FLIGHTS_URL, params=query.params())

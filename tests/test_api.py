@@ -7,11 +7,18 @@ import json
 import tempfile
 import unittest
 import asyncio
+from datetime import date
 from pathlib import Path
 
 import httpx
 
-from tests.helpers import FakeFlightProvider, FakeLineClient, make_settings
+from tests.helpers import (
+    FakeFlightProvider,
+    FakeLineClient,
+    make_date_result,
+    make_offer,
+    make_settings,
+)
 from travelbot.api import create_app
 from travelbot.config import load_settings
 from travelbot.fast_flights_provider import FastFlightsProvider
@@ -138,6 +145,76 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replies[0][0], "reply-1")
         self.assertEqual(replies[0][1].text, SOURCE_UNCONFIGURED_MESSAGE)
         self.assertEqual(self.line.pushes, [])
+
+    async def test_valid_immediate_query_returns_carousel(self) -> None:
+        settings = make_settings(
+            Path(self.temp_dir.name),
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        store = NotificationStore(":memory:")
+        line = FakeLineClient()
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        app = create_app(
+            settings,
+            provider=provider,
+            line_client=line,
+            store=store,
+            start_scheduler=False,
+        )
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test",
+            ) as client:
+                body = json.dumps(
+                    {
+                        "events": [
+                            {
+                                "type": "message",
+                                "webhookEventId": "event-carousel",
+                                "replyToken": "reply-carousel",
+                                "source": {"type": "user", "userId": "U-allowed"},
+                                "message": {
+                                    "id": "message-carousel",
+                                    "type": "text",
+                                    "text": "立即查詢",
+                                },
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                signature = base64.b64encode(
+                    hmac.new(
+                        settings.line_channel_secret.encode(),
+                        body,
+                        hashlib.sha256,
+                    ).digest()
+                ).decode()
+                response = await client.post(
+                    "/webhook",
+                    content=body,
+                    headers={
+                        "x-line-signature": signature,
+                        "content-type": "application/json",
+                    },
+                )
+            self.assertEqual(response.status_code, 200)
+            await asyncio.wait_for(line.reply_event.wait(), timeout=2)
+            self.assertEqual(len(line.reply_requests), 1)
+            message = line.reply_requests[0][1][0]
+            self.assertIsNotNone(message.flex)
+            self.assertIn("TPE ⇄ FUK", message.text)
+        finally:
+            store.close()
 
     async def test_ignores_non_allowlisted_user(self) -> None:
         secret = self.settings.line_channel_secret

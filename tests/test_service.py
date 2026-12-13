@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from datetime import date, datetime, time
 from pathlib import Path
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from tests.helpers import (
@@ -19,6 +20,7 @@ from travelbot.models import SearchOutcome
 from travelbot.service import (
     GLOBAL_ERROR_MESSAGE,
     NO_PUSH_CONTENT_MESSAGE,
+    QUERY_IN_PROGRESS_MESSAGE,
     QUOTA_EXHAUSTED_MESSAGE,
     SOURCE_UNCONFIGURED_MESSAGE,
     TravelBotService,
@@ -57,6 +59,30 @@ class ServiceTestsBase(unittest.IsolatedAsyncioTestCase):
             clock=lambda: NOW,
         )
         return service, provider, line
+
+
+class CountingProvider:
+    configured = True
+
+    def __init__(self, results: tuple) -> None:
+        self.results = results
+        self.active = 0
+        self.max_active = 0
+        self.calls = 0
+        self.first_started = asyncio.Event()
+        self.release_first = asyncio.Event()
+
+    async def search(self, plan, *, now):
+        self.calls += 1
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            if self.calls == 1:
+                self.first_started.set()
+                await self.release_first.wait()
+            return self.results
+        finally:
+            self.active -= 1
 
 
 class SearchTests(ServiceTestsBase):
@@ -170,6 +196,31 @@ class SearchTests(ServiceTestsBase):
             (await service.search(manual=True)).status, "quota_exhausted"
         )
 
+    async def test_concurrent_searches_are_serialized(self) -> None:
+        provider = CountingProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, _, _ = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        first = asyncio.create_task(service.search())
+        await asyncio.wait_for(provider.first_started.wait(), timeout=1)
+        second = asyncio.create_task(service.search())
+        await asyncio.sleep(0)
+        self.assertEqual(provider.active, 1)
+        self.assertEqual(provider.max_active, 1)
+        provider.release_first.set()
+        await asyncio.gather(first, second)
+        self.assertEqual(provider.max_active, 1)
+        self.assertEqual(provider.calls, 2)
+
     async def test_all_past_dates_is_no_results_without_calling_provider(self) -> None:
         provider = FakeFlightProvider()
         service, _, _ = self.make_service(
@@ -239,6 +290,57 @@ class FormattingTests(ServiceTestsBase):
         content = message_text_content(messages[0])
         self.assertIn("部分日期查價失敗（1 天）", content)
 
+    async def test_all_offers_with_oversized_urls_report_dropped_count(self) -> None:
+        service, _, _ = self.make_service()
+        outcome = SearchOutcome(
+            status="results",
+            offers=(
+                make_offer(booking_url="https://example.com/" + "x" * 10001),
+                make_offer(
+                    departure_date=date(2027, 2, 9),
+                    booking_url="https://example.com/" + "y" * 10001,
+                ),
+            ),
+        )
+        messages = service.format_outcome_messages(outcome)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("2 筆機票", messages[0].text)
+
+    async def test_oversized_url_is_skipped_and_next_date_fills_carousel(self) -> None:
+        results = tuple(
+            make_date_result(
+                date(2027, 2, 8 + offset),
+                return_date=date(2027, 2, 13 + offset),
+                offers=(
+                    make_offer(
+                        departure_date=date(2027, 2, 8 + offset),
+                        return_date=date(2027, 2, 13 + offset),
+                        total_price_twd=10000 + offset,
+                        booking_url=(
+                            "https://example.com/" + "x" * 10001
+                            if offset == 0
+                            else "https://www.google.com/travel/flights/search?tfs=ok"
+                        ),
+                    ),
+                ),
+            )
+            for offset in range(9)
+        )
+        provider = FakeFlightProvider(results)
+        service, _, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 16),
+        )
+        outcome = await service.search()
+        messages = service.format_push_messages(outcome)
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(len(messages[0].offers), 8)
+        self.assertEqual(
+            [offer.departure_date for offer in messages[0].offers],
+            [date(2027, 2, 9 + offset) for offset in range(8)],
+        )
+
     async def test_status_messages(self) -> None:
         service, _, _ = self.make_service()
         cases = (
@@ -251,6 +353,22 @@ class FormattingTests(ServiceTestsBase):
             with self.subTest(status=outcome.status):
                 messages = service.format_outcome_messages(outcome)
                 self.assertEqual(messages[0].text, expected)
+
+
+class SlowFakeFlightProvider:
+    """Returns after the test releases it; used to force the ACK slow path."""
+
+    configured = True
+
+    def __init__(self, results: tuple) -> None:
+        self.results = results
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def search(self, plan, *, now):
+        self.started.set()
+        await self.release.wait()
+        return self.results
 
 
 class DailyRunTests(ServiceTestsBase):
@@ -356,6 +474,62 @@ class DailyRunTests(ServiceTestsBase):
             line.reply_requests[0][1][0].text, QUOTA_EXHAUSTED_MESSAGE
         )
         self.assertEqual(len(provider.plans), 3)
+
+    async def test_slow_query_pushes_ack_and_result(self) -> None:
+        provider = SlowFakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, _, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        with patch("travelbot.service.REPLY_TIMEOUT_SECONDS", 0.0):
+            task = asyncio.create_task(
+                service.handle_immediate_query("reply-token", "user-id")
+            )
+            await asyncio.wait_for(provider.started.wait(), timeout=1)
+            provider.release.set()
+            await asyncio.wait_for(task, timeout=2)
+        self.assertEqual(len(line.reply_requests), 0)
+        self.assertEqual(len(line.push_requests), 2)
+        self.assertEqual(
+            line.push_requests[0][1][0].text, QUERY_IN_PROGRESS_MESSAGE
+        )
+        self.assertIn(
+            "TPE ⇄ FUK", message_text_content(line.push_requests[1][1][0])
+        )
+
+    async def test_slow_query_ack_failure_still_pushes_results(self) -> None:
+        provider = SlowFakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, _, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        line.fail_push_request_at = 1
+        with patch("travelbot.service.REPLY_TIMEOUT_SECONDS", 0.0):
+            task = asyncio.create_task(
+                service.handle_immediate_query("reply-token", "user-id")
+            )
+            await asyncio.wait_for(provider.started.wait(), timeout=1)
+            provider.release.set()
+            await asyncio.wait_for(task, timeout=2)
+        self.assertEqual(len(line.push_requests), 2)
+        self.assertEqual(len(line.pushes), 1)
+        self.assertIn("TPE ⇄ FUK", message_text_content(line.pushes[0][1]))
 
 
 if __name__ == "__main__":

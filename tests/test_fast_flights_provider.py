@@ -14,7 +14,7 @@ from fast_flights.model import (
     SingleFlight,
 )
 from fast_flights.parser import ResultList
-from fast_flights.pb.flights_pb2 import Info
+from fast_flights.pb.flights_pb2 import Info, Passenger, Seat
 
 from travelbot.fast_flights_provider import FastFlightsProvider, build_query
 from travelbot.models import SearchPlan
@@ -88,6 +88,8 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         query = build_query(PLAN, date(2027, 2, 8), date(2027, 2, 13))
         info = Info.FromString(query.to_bytes())
         self.assertEqual(info.trip, 1)
+        self.assertEqual(info.seat, Seat.ECONOMY)
+        self.assertEqual(list(info.passengers), [Passenger.ADULT])
         self.assertEqual(len(info.data), 2)
         outbound, inbound = info.data
         self.assertEqual(outbound.date, "2027-02-08")
@@ -125,6 +127,26 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(offer.source, "Google Flights（fast-flights）")
         self.assertTrue(offer.booking_url.startswith("https://www.google.com/"))
         self.assertEqual(offer.queried_at, NOW)
+
+    async def test_time_tuples_with_omitted_zero_components(self) -> None:
+        parsed = make_result_list(
+            [
+                make_flights(
+                    departure_time=(None, 31),
+                    arrival_time=(None, 55),
+                )
+            ]
+        )
+        provider = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=lambda _: parsed,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(PLAN, now=NOW)
+        offer = results[0].offers[0]
+        self.assertEqual(offer.departure_time, time(0, 31))
+        self.assertEqual(offer.arrival_time, time(0, 55))
 
     async def test_search_drops_non_allowlisted_and_unverifiable_airlines(self) -> None:
         parsed = make_result_list(

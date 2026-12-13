@@ -107,7 +107,11 @@ class NotificationStoreTests(unittest.TestCase):
             )
         connection.close()
 
-        store = self.store()
+        with self.assertLogs("travelbot.store", level="WARNING") as logs:
+            store = self.store()
+        self.assertTrue(
+            any("Resetting database schema" in line for line in logs.output)
+        )
         try:
             tables = {
                 row[0]

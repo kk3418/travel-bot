@@ -56,6 +56,7 @@ class TravelBotService:
         self.line = line
         self.store = store
         self._clock = clock or (lambda: datetime.now(self.settings.timezone))
+        self._search_lock = asyncio.Lock()
 
     def now(self) -> datetime:
         current = self._clock()
@@ -78,7 +79,8 @@ class TravelBotService:
             return SearchOutcome(status="quota_exhausted")
 
         try:
-            provider_results = await self.provider.search(plan, now=current)
+            async with self._search_lock:
+                provider_results = await self.provider.search(plan, now=current)
         except FlightSourceNotConfigured:
             return SearchOutcome(status="unconfigured")
         except Exception as error:
@@ -101,7 +103,9 @@ class TravelBotService:
                     error_message="Provider omitted a requested date.",
                 )
             normalized.append(result)
-        return select_outcome(tuple(normalized), max_offers=CAROUSEL_MAX_PAGES)
+        return select_outcome(
+            tuple(normalized), max_offers=len(plan.departure_dates)
+        )
 
     def format_push_messages(
         self, outcome: SearchOutcome
@@ -132,7 +136,9 @@ class TravelBotService:
                 return messages
             return (
                 OutboundMessage(
-                    OVERSIZED_OFFER_WARNING.format(count=len(outcome.offers))
+                    OVERSIZED_OFFER_WARNING.format(
+                        count=dropped or len(outcome.offers)
+                    )
                 ),
             )
         if outcome.status == "unconfigured":
@@ -200,13 +206,16 @@ class TravelBotService:
                 asyncio.shield(search_task), timeout=REPLY_TIMEOUT_SECONDS
             )
         except asyncio.TimeoutError:
+            # Reply tokens are short-lived and a 15-date search often exceeds
+            # 40 seconds. Use a push for the ACK; if that fails, keep the
+            # search running and still try to deliver the result.
             try:
-                await self.line.reply(reply_token, QUERY_IN_PROGRESS_MESSAGE)
+                await self.line.push(recipient_id, QUERY_IN_PROGRESS_MESSAGE)
             except LineApiError:
-                logger.exception("Immediate-query ACK reply failed; stopping delivery.")
-                search_task.cancel()
-                await asyncio.gather(search_task, return_exceptions=True)
-                return
+                logger.warning(
+                    "Immediate-query ACK push failed; continuing search and "
+                    "attempting result delivery."
+                )
             outcome = await search_task
             slow_messages = self.format_outcome_messages(outcome)
             await self._push_message_batches(
