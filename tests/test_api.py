@@ -7,8 +7,9 @@ import json
 import tempfile
 import unittest
 import asyncio
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -25,6 +26,9 @@ from travelbot.fast_flights_provider import FastFlightsProvider
 from travelbot.provider import UnconfiguredFlightProvider
 from travelbot.service import SOURCE_UNCONFIGURED_MESSAGE
 from travelbot.store import NotificationStore
+
+
+NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 
 
 class TrackingStore(NotificationStore):
@@ -168,6 +172,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             line_client=line,
             store=store,
             start_scheduler=False,
+            clock=lambda: NOW,
         )
         try:
             async with httpx.AsyncClient(

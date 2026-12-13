@@ -475,6 +475,53 @@ class DailyRunTests(ServiceTestsBase):
         )
         self.assertEqual(len(provider.plans), 3)
 
+    async def test_interrupted_schedule_can_be_reclaimed(self) -> None:
+        provider = SlowFakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, _, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        task = asyncio.create_task(service.run_daily_search(NOW))
+        await asyncio.wait_for(provider.started.wait(), timeout=1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(self.store.schedule_status(NOW.date()), "interrupted")
+        provider.release.set()
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(self.store.schedule_status(NOW.date()), "notified")
+        self.assertEqual(len(line.push_requests), 1)
+
+    async def test_fast_reply_failure_falls_back_to_push(self) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, _, line = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        line.fail_reply_request_at = 1
+        await service.handle_immediate_query("reply-token", "user-id")
+        self.assertEqual(len(line.reply_requests), 1)
+        self.assertEqual(len(line.push_requests), 1)
+        self.assertEqual(len(line.pushes), 1)
+        self.assertIn("TPE ⇄ FUK", message_text_content(line.pushes[0][1]))
+
     async def test_slow_query_pushes_ack_and_result(self) -> None:
         provider = SlowFakeFlightProvider(
             (

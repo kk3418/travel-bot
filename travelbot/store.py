@@ -81,7 +81,11 @@ class NotificationStore:
         }
 
     def claim_schedule_run(self, local_date: date, now: datetime) -> bool:
-        """Claim at most one scheduled attempt per local calendar day."""
+        """Claim at most one scheduled attempt per local calendar day.
+
+        A run interrupted by shutdown is recorded as ``interrupted`` and may
+        be reclaimed on the next start; a completed/errored run is not.
+        """
         with self._lock:
             cursor = self._connection.execute(
                 """
@@ -89,6 +93,16 @@ class NotificationStore:
                 VALUES (?, 'running', ?)
                 """,
                 (local_date.isoformat(), now.isoformat()),
+            )
+            if cursor.rowcount == 1:
+                return True
+            cursor = self._connection.execute(
+                """
+                UPDATE schedule_runs
+                SET status = 'running', updated_at = ?
+                WHERE local_date = ? AND status = 'interrupted'
+                """,
+                (now.isoformat(), local_date.isoformat()),
             )
             return cursor.rowcount == 1
 

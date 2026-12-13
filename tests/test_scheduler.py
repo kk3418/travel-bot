@@ -52,7 +52,7 @@ class DailySchedulerTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(fake_scheduler.started)
             self.assertEqual(len(fake_scheduler.jobs), 2)
             assert scheduler._catchup_task is not None
-            await scheduler._catchup_task
+            await asyncio.wait_for(scheduler._catchup_task, timeout=1)
             self.assertEqual(service.catchup_calls, 1)
             await scheduler.stop()
         self.assertTrue(fake_scheduler.stopped)
@@ -72,7 +72,7 @@ class DailySchedulerTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(scheduler._catchup_task.done())  # type: ignore[union-attr]
             service.catchup_release.set()
             assert scheduler._catchup_task is not None
-            await scheduler._catchup_task
+            await asyncio.wait_for(scheduler._catchup_task, timeout=1)
             await scheduler.stop()
 
 

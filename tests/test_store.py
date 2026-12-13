@@ -67,6 +67,18 @@ class NotificationStoreTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_interrupted_schedule_can_be_reclaimed(self) -> None:
+        store = self.store()
+        try:
+            local_date = date(2026, 12, 14)
+            self.assertTrue(store.claim_schedule_run(local_date, self.now))
+            store.finish_schedule_run(local_date, "interrupted", self.now)
+            self.assertTrue(store.claim_schedule_run(local_date, self.now))
+            store.finish_schedule_run(local_date, "notified", self.now)
+            self.assertFalse(store.claim_schedule_run(local_date, self.now))
+        finally:
+            store.close()
+
     def test_webhook_event_is_idempotent(self) -> None:
         store = self.store()
         try:

@@ -229,7 +229,14 @@ class TravelBotService:
             try:
                 await self.line.reply_messages(reply_token, first_batch)
             except LineApiError:
-                logger.exception("Immediate-query first reply batch failed; stopping delivery.")
+                logger.exception(
+                    "Immediate-query first reply batch failed; attempting push delivery."
+                )
+                await self._push_message_batches(
+                    recipient_id,
+                    messages,
+                    context="immediate query fallback",
+                )
                 return
             await self._push_message_batches(
                 recipient_id,
@@ -302,6 +309,12 @@ class TravelBotService:
                 status="notified_partial" if outcome.failed_dates else "notified",
                 matches=delivered_count,
             )
+        except asyncio.CancelledError:
+            # Graceful shutdown can cancel a scheduled/catch-up search. Record
+            # it so the next start can reclaim the day instead of leaving a
+            # permanent 'running' row.
+            finish("interrupted", self.now())
+            raise
         except (LineApiError, FlightProviderError):
             logger.exception("%s could not complete.", label)
             finish("delivery_error", self.now())

@@ -5,7 +5,7 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -28,6 +28,7 @@ def create_app(
     line_client: LineClient | None = None,
     store: NotificationStore | None = None,
     start_scheduler: bool = True,
+    clock: Callable[[], datetime] | None = None,
 ) -> FastAPI:
     notification_store = store or NotificationStore(settings.state_path)
     if provider is None:
@@ -35,7 +36,9 @@ def create_app(
     else:
         flight_provider = provider
     line = line_client or HttpLineClient(settings.line_channel_access_token)
-    service = TravelBotService(settings, flight_provider, line, notification_store)
+    service = TravelBotService(
+        settings, flight_provider, line, notification_store, clock=clock
+    )
     scheduler = DailyScheduler(settings, service)
     background_tasks: set[asyncio.Task[Any]] = set()
 
