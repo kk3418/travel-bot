@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Manual live behavior check for the single-route Google Flights bot.
+
+This is intentionally not discovered by unittest: it uses the real Google
+Flights endpoint. Run it from the repo root after installing dependencies:
+
+    .venv/bin/python scripts/live_behavior_check.py
+
+It creates a temp config and SQLite database, runs one 15-date daily search,
+and checks the recorded LINE payload. It never sends a real LINE message.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import tempfile
+from datetime import date, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from travelbot.config import ConfigurationError, load_settings
+from travelbot.fast_flights_provider import FastFlightsProvider
+from travelbot.line import _message_objects
+from travelbot.models import DateSearchResult, OutboundMessage, SearchPlan
+from travelbot.service import TravelBotService
+from travelbot.store import NotificationStore
+
+
+TAIPEI = ZoneInfo("Asia/Taipei")
+NOW = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
+BASE_CONFIG = {
+    "timezone": "Asia/Taipei",
+    "schedule": {"daily_at": "09:00"},
+    "origin": "TPE",
+    "destination": "FUK",
+    "date_start": "2027-02-08",
+    "date_end": "2027-02-22",
+    "trip_days": 6,
+    "airlines": ["CI", "BR", "JL", "CX", "JX", "IT"],
+    "state_file": "data/behavior-check.sqlite3",
+}
+
+
+class RecordingLine:
+    configured = True
+
+    def __init__(self) -> None:
+        self.replies: list[tuple[str, OutboundMessage]] = []
+        self.pushes: list[tuple[str, OutboundMessage]] = []
+
+    async def reply(self, reply_token: str, text: str) -> None:
+        await self.reply_messages(reply_token, (OutboundMessage(text),))
+
+    async def reply_messages(
+        self, reply_token: str, messages: tuple[OutboundMessage, ...]
+    ) -> None:
+        _message_objects(messages)
+        self.replies.extend((reply_token, message) for message in messages)
+
+    async def push(self, recipient_id: str, text: str) -> None:
+        await self.push_messages(recipient_id, (OutboundMessage(text),))
+
+    async def push_messages(
+        self, recipient_id: str, messages: tuple[OutboundMessage, ...]
+    ) -> None:
+        _message_objects(messages)
+        self.pushes.extend((recipient_id, message) for message in messages)
+
+
+class RecordingProvider:
+    """Delegates to the real provider, recording the plan and per-date results."""
+
+    def __init__(self, inner: FastFlightsProvider) -> None:
+        self.inner = inner
+        self.plans: list[SearchPlan] = []
+        self.results: tuple[DateSearchResult, ...] = ()
+
+    @property
+    def configured(self) -> bool:
+        return self.inner.configured
+
+    async def search(
+        self, plan: SearchPlan, *, now: datetime
+    ) -> tuple[DateSearchResult, ...]:
+        self.plans.append(plan)
+        self.results = await self.inner.search(plan, now=now)
+        return self.results
+
+    async def close(self) -> None:
+        await self.inner.close()
+
+
+def write_config(root: Path, **overrides: object) -> Path:
+    config = dict(BASE_CONFIG)
+    config.update(overrides)
+    path = root / "config.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    return path
+
+
+def message_text(message: OutboundMessage) -> str:
+    parts = [message.text]
+
+    def collect(node: object) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in {"text", "label", "uri"} and isinstance(value, str):
+                    parts.append(value)
+                else:
+                    collect(value)
+        elif isinstance(node, list):
+            for item in node:
+                collect(item)
+
+    if message.flex is not None:
+        collect(message.flex)
+    return " ".join(parts)
+
+
+async def run_daily_live() -> bool:
+    with tempfile.TemporaryDirectory() as temp_dir:
+        root = Path(temp_dir)
+        settings = load_settings(
+            write_config(root), environ={"LINE_USER_ID": "U-test"}
+        )
+        store = NotificationStore(settings.state_path)
+        provider = RecordingProvider(
+            FastFlightsProvider(
+                request_interval_seconds=1.5,
+                retry_delay_seconds=3.0,
+                max_attempts=2,
+            )
+        )
+        line = RecordingLine()
+        service = TravelBotService(
+            settings, provider, line, store, clock=lambda: NOW
+        )
+        try:
+            result = await service.run_daily_search(NOW)
+        finally:
+            store.close()
+
+    print(f"daily result: {result.status}, matches={result.matches}")
+    for item in provider.results:
+        print(
+            f"  {item.departure_date} {item.status} "
+            f"offers={[(o.airline_code, o.total_price_twd) for o in item.offers[:3]]}"
+        )
+    if not provider.results:
+        return result.status == "no_matches"
+    plan = provider.plans[0]
+    assert plan.departure_dates[0] == date(2027, 2, 8)
+    assert plan.departure_dates[-1] == date(2027, 2, 22)
+    assert plan.return_date(plan.departure_dates[0]) == date(2027, 2, 13)
+    assert plan.return_date(plan.departure_dates[-1]) == date(2027, 2, 27)
+    if result.status not in {"notified", "notified_partial"}:
+        return False
+    assert len(line.pushes) == 1
+    message = line.pushes[0][1]
+    assert message.offers
+    assert len(message.offers) <= 8
+    assert len({offer.departure_date for offer in message.offers}) == len(
+        message.offers
+    )
+    assert all(offer.airline_code in plan.airlines for offer in message.offers)
+    prices = [offer.total_price_twd for offer in message.offers]
+    assert prices == sorted(prices)
+    text = message_text(message)
+    for expected in ("TPE ⇄ FUK", "去程", "回程", "來回總價", "查看 Google Flights"):
+        assert expected in text, expected
+    print(f"carousel: {len(message.offers)} offers, prices={prices}")
+    print(text[:500])
+    return True
+
+
+async def run_immediate_live() -> bool:
+    with tempfile.TemporaryDirectory() as temp_dir:
+        root = Path(temp_dir)
+        settings = load_settings(
+            write_config(
+                root,
+                date_start="2027-02-08",
+                date_end="2027-02-09",
+            ),
+            environ={"LINE_USER_ID": "U-test"},
+        )
+        store = NotificationStore(settings.state_path)
+        provider = RecordingProvider(
+            FastFlightsProvider(
+                request_interval_seconds=1.5,
+                retry_delay_seconds=3.0,
+                max_attempts=2,
+            )
+        )
+        line = RecordingLine()
+        service = TravelBotService(
+            settings, provider, line, store, clock=lambda: NOW
+        )
+        try:
+            await service.handle_immediate_query("reply-1", "U-test")
+            second = await service.search(manual=True)
+            third = await service.search(manual=True)
+            fourth = await service.search(manual=True)
+        finally:
+            store.close()
+
+    print(
+        "immediate quota:",
+        second.status,
+        third.status,
+        fourth.status,
+        f"provider_calls={len(provider.plans)}",
+    )
+    assert line.replies, "immediate query did not record a reply"
+    assert "TPE ⇄ FUK" in message_text(line.replies[0][1])
+    assert second.status == "results"
+    assert third.status == "results"
+    assert fourth.status == "quota_exhausted"
+    assert len(provider.plans) == 3
+    return True
+
+
+async def run_past_dates_live() -> bool:
+    with tempfile.TemporaryDirectory() as temp_dir:
+        root = Path(temp_dir)
+        settings = load_settings(
+            write_config(
+                root,
+                date_start="2020-01-01",
+                date_end="2020-01-02",
+            ),
+            environ={"LINE_USER_ID": "U-test"},
+        )
+        store = NotificationStore(settings.state_path)
+        provider = RecordingProvider(
+            FastFlightsProvider(request_interval_seconds=0, retry_delay_seconds=0)
+        )
+        line = RecordingLine()
+        service = TravelBotService(
+            settings, provider, line, store, clock=lambda: NOW
+        )
+        try:
+            result = await service.run_daily_search(NOW)
+        finally:
+            store.close()
+    print(f"past-dates result: {result.status}, provider_calls={len(provider.plans)}")
+    assert result.status == "no_matches"
+    assert provider.plans == []
+    assert line.pushes == []
+    return True
+
+
+def run_invalid_config() -> bool:
+    with tempfile.TemporaryDirectory() as temp_dir:
+        root = Path(temp_dir)
+        path = write_config(root, trip_days=1, airlines=["CI", "CAL"])
+        try:
+            load_settings(path, environ={})
+        except ConfigurationError as error:
+            print(f"invalid config rejected: {error}")
+            return True
+    return False
+
+
+async def main() -> int:
+    checks = []
+    checks.append(("daily-live", await run_daily_live()))
+    checks.append(("immediate-live", await run_immediate_live()))
+    checks.append(("past-dates", await run_past_dates_live()))
+    checks.append(("invalid-config", run_invalid_config()))
+    print("\nchecks:")
+    for name, ok in checks:
+        print(f"  {name}: {'PASS' if ok else 'FAIL'}")
+    return 0 if all(ok for _, ok in checks) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(asyncio.run(main()))
