@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Callable
 
+from .commands import IMMEDIATE_QUERY_COMMAND
 from .config import Settings
 from .constants import (
     CAROUSEL_MAX_PAGES,
@@ -34,6 +35,11 @@ QUOTA_EXHAUSTED_MESSAGE = "查價額度已用盡，請明天再試。"
 GLOBAL_ERROR_MESSAGE = "查詢暫時無法完成，請稍後再試。"
 REPLY_TIMEOUT_SECONDS = 40
 FAILURE_ANNOTATION_PREFIX = "⚠️ 部分日期查價失敗"
+WELCOME_MESSAGE_TEMPLATE = (
+    "歡迎使用機票提醒 bot！\n"
+    "目前航線：{origin} ⇄ {destination}\n"
+    "傳送「" + IMMEDIATE_QUERY_COMMAND + "」或點下方按鈕，即可查詢。"
+)
 
 
 @dataclass(frozen=True)
@@ -57,6 +63,8 @@ class TravelBotService:
         self.store = store
         self._clock = clock or (lambda: datetime.now(self.settings.timezone))
         self._search_lock = asyncio.Lock()
+        self._cache: tuple[date, SearchOutcome] | None = None
+        self._skip_log_dates: dict[str, date] = {}
 
     def now(self) -> datetime:
         current = self._clock()
@@ -65,47 +73,83 @@ class TravelBotService:
         return current.astimezone(self.settings.timezone)
 
     async def search(self, *, manual: bool = False) -> SearchOutcome:
+        """Search once, reusing the day's cached result when available.
+
+        `manual` is kept for callers to express intent; the daily quota is
+        shared by scheduled and manual searches and is claimed only on a
+        cache miss.
+        """
+        current = self.now()
+        local_date = current.date()
+        cached = self._cached_outcome(local_date)
+        if cached is not None:
+            return cached
+
         if not self.provider.configured:
             return SearchOutcome(status="unconfigured")
 
-        current = self.now()
-        plan = build_search_plan(self.settings, today=current.date())
+        plan = build_search_plan(self.settings, today=local_date)
         if not plan.departure_dates:
             return SearchOutcome(status="no_results")
 
-        if manual and not self.store.claim_manual_query(
-            current.date(), current, daily_limit=3
-        ):
-            return SearchOutcome(status="quota_exhausted")
-
-        try:
-            async with self._search_lock:
+        async with self._search_lock:
+            # Another request may have populated the cache while we waited.
+            cached = self._cached_outcome(local_date)
+            if cached is not None:
+                return cached
+            if not self.store.claim_search(
+                local_date,
+                current,
+                daily_limit=self.settings.daily_search_limit,
+            ):
+                return SearchOutcome(status="quota_exhausted")
+            try:
                 provider_results = await self.provider.search(plan, now=current)
-        except FlightSourceNotConfigured:
-            return SearchOutcome(status="unconfigured")
-        except Exception as error:
-            logger.exception("Flight provider search failed.")
-            return SearchOutcome(status="error", error_message=str(error))
+            except FlightSourceNotConfigured:
+                return SearchOutcome(status="unconfigured")
+            except Exception as error:
+                logger.exception("Flight provider search failed.")
+                return SearchOutcome(status="error", error_message=str(error))
 
-        by_date = {
-            result.departure_date: result
-            for result in provider_results
-            if result.departure_date in plan.departure_dates
-        }
-        normalized: list[DateSearchResult] = []
-        for departure_date in plan.departure_dates:
-            result = by_date.get(departure_date)
-            if result is None:
-                result = DateSearchResult(
-                    departure_date=departure_date,
-                    return_date=plan.return_date(departure_date),
-                    status="error",
-                    error_message="Provider omitted a requested date.",
-                )
-            normalized.append(result)
-        return select_outcome(
-            tuple(normalized), max_offers=len(plan.departure_dates)
-        )
+            by_date = {
+                result.departure_date: result
+                for result in provider_results
+                if result.departure_date in plan.departure_dates
+            }
+            normalized: list[DateSearchResult] = []
+            for departure_date in plan.departure_dates:
+                result = by_date.get(departure_date)
+                if result is None:
+                    result = DateSearchResult(
+                        departure_date=departure_date,
+                        return_date=plan.return_date(departure_date),
+                        status="error",
+                        error_message="Provider omitted a requested date.",
+                    )
+                normalized.append(result)
+            outcome = select_outcome(
+                tuple(normalized), max_offers=len(plan.departure_dates)
+            )
+            if outcome.status == "results":
+                self._cache = (local_date, outcome)
+            return outcome
+
+    def _cached_outcome(self, local_date: date) -> SearchOutcome | None:
+        if self._cache is None:
+            return None
+        cached_date, outcome = self._cache
+        if cached_date != local_date:
+            self._cache = None
+            return None
+        return outcome
+
+    def _log_skip_once(
+        self, key: str, local_date: date, message: str, *args: object
+    ) -> None:
+        if self._skip_log_dates.get(key) == local_date:
+            return
+        logger.warning(message, *args)
+        self._skip_log_dates[key] = local_date
 
     def format_push_messages(
         self, outcome: SearchOutcome
@@ -244,20 +288,48 @@ class TravelBotService:
                 context="immediate query",
             )
 
+    async def handle_follow(self, reply_token: str) -> None:
+        message = WELCOME_MESSAGE_TEMPLATE.format(
+            origin=self.settings.origin,
+            destination=self.settings.destination,
+        )
+        try:
+            await self.line.reply(reply_token, message)
+        except LineApiError:
+            logger.warning("Follow welcome reply failed.", exc_info=True)
+
     async def run_daily_search(
         self, now: datetime | None = None, *, scheduled: bool = True
     ) -> RunResult:
         """One round of the daily push.
 
-        `scheduled=True` claims the day's single slot and records the outcome.
-        `scheduled=False` is a manual push: it does not claim the schedule but
-        does consume the immediate-query quota.
+        The scheduled run and manual pushes share the same daily search
+        budget and result cache. A scheduled run claims the day's single slot
+        only after recipients and the LINE client are usable.
         """
         current = (now or self.now()).astimezone(self.settings.timezone)
         local_date = current.date()
+        label = "scheduled search" if scheduled else "manual push"
+        recipients = self.settings.line_allowed_user_ids
+
+        if not recipients:
+            self._log_skip_once(
+                "no_recipients",
+                local_date,
+                "%s skipped: no allowlisted LINE recipients.",
+                label,
+            )
+            return RunResult(status="no_recipients")
+        if not self.line.configured:
+            self._log_skip_once(
+                "line_unconfigured",
+                local_date,
+                "%s skipped: LINE client is not configured.",
+                label,
+            )
+            return RunResult(status="line_unconfigured")
         if scheduled and not self.store.claim_schedule_run(local_date, current):
             return RunResult(status="already_run")
-        label = "scheduled search" if scheduled else "manual push"
 
         def finish(status: str, at: datetime) -> None:
             if scheduled:
@@ -267,10 +339,6 @@ class TravelBotService:
             logger.warning("%s skipped: no flight source is configured.", label)
             finish("source_unconfigured", current)
             return RunResult(status="source_unconfigured")
-        if not self.settings.line_user_id or not self.line.configured:
-            logger.warning("%s skipped: LINE push recipient/client is not configured.", label)
-            finish("line_unconfigured", current)
-            return RunResult(status="line_unconfigured")
 
         try:
             outcome = await self.search(manual=not scheduled)
@@ -292,23 +360,31 @@ class TravelBotService:
                 logger.error("No matching fare message fits the LINE message limits.")
                 finish("message_too_long", self.now())
                 return RunResult(status="message_too_long")
-            pushed = await self._push_message_batches(
-                self.settings.line_user_id,
-                messages,
-                context=label,
-            )
-            if not pushed:
+
+            delivered = 0
+            failed = 0
+            for recipient in recipients:
+                pushed = await self._push_message_batches(
+                    recipient,
+                    messages,
+                    context=f"{label} -> {_mask_user_id(recipient)}",
+                )
+                if pushed:
+                    delivered += 1
+                else:
+                    failed += 1
+            if delivered == 0:
                 finish("delivery_error", self.now())
                 return RunResult(status="delivery_error")
-            finish(
-                "notified_partial" if outcome.failed_dates else "notified",
-                self.now(),
+
+            status = (
+                "notified_partial"
+                if outcome.failed_dates or failed
+                else "notified"
             )
+            finish(status, self.now())
             delivered_count = sum(len(message.offers) for message in messages)
-            return RunResult(
-                status="notified_partial" if outcome.failed_dates else "notified",
-                matches=delivered_count,
-            )
+            return RunResult(status=status, matches=delivered_count)
         except asyncio.CancelledError:
             # Graceful shutdown can cancel a scheduled/catch-up search. Record
             # it so the next start can reclaim the day instead of leaving a
@@ -359,3 +435,9 @@ class TravelBotService:
         if current.time().replace(tzinfo=None) < scheduled_time:
             return RunResult(status="not_due")
         return await self.run_daily_search(current)
+
+
+def _mask_user_id(user_id: str) -> str:
+    if len(user_id) <= 6:
+        return "***"
+    return f"{user_id[:3]}...{user_id[-3:]}"

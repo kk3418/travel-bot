@@ -20,9 +20,10 @@ from tests.helpers import (
     make_offer,
     make_settings,
 )
-from travelbot.api import create_app
+from travelbot.api import _handle_event, create_app
 from travelbot.config import load_settings
 from travelbot.fast_flights_provider import FastFlightsProvider
+from travelbot.line import _message_objects
 from travelbot.provider import UnconfiguredFlightProvider
 from travelbot.service import SOURCE_UNCONFIGURED_MESSAGE
 from travelbot.store import NotificationStore
@@ -91,6 +92,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.json()["status"], "ok")
             self.assertEqual(settings.origin, "TPE")
             self.assertEqual(settings.destination, "FUK")
+            self.assertEqual(settings.daily_search_limit, 10)
         finally:
             store.close()
 
@@ -276,6 +278,112 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.store.event_processed.wait(), timeout=1)
         self.assertEqual(self.line.replies, [])
         self.assertEqual(provider.plans, [])
+
+    async def test_allowlisted_follow_gets_welcome_with_quick_reply(self) -> None:
+        event = {
+            "type": "follow",
+            "webhookEventId": "follow-1",
+            "replyToken": "follow-reply",
+            "source": {"type": "user", "userId": "U-allowed"},
+            "follow": {"isUnblocked": False},
+        }
+        await _handle_event(
+            event,
+            self.settings,
+            self.app.state.service,
+            self.line,
+            self.store,
+        )
+        self.assertEqual(len(self.line.reply_requests), 1)
+        message = self.line.reply_requests[0][1][0]
+        self.assertIn("歡迎", message.text)
+        self.assertIn("TPE ⇄ FUK", message.text)
+        objects = _message_objects(self.line.reply_requests[0][1])
+        self.assertEqual(
+            objects[0]["quickReply"]["items"][0]["action"]["text"],
+            "立即查詢",
+        )
+
+    async def test_follow_from_second_allowlisted_user_is_accepted(self) -> None:
+        settings = make_settings(
+            Path(self.temp_dir.name),
+            line_allowed_user_ids=("U-a", "U-b"),
+        )
+        event = {
+            "type": "follow",
+            "webhookEventId": "follow-b",
+            "replyToken": "follow-b-reply",
+            "source": {"type": "user", "userId": "U-b"},
+            "follow": {"isUnblocked": True},
+        }
+        await _handle_event(
+            event, settings, self.app.state.service, self.line, self.store
+        )
+        self.assertEqual(len(self.line.reply_requests), 1)
+        self.assertEqual(self.line.reply_requests[0][0], "follow-b-reply")
+
+    async def test_second_allowlisted_user_can_query(self) -> None:
+        settings = make_settings(
+            Path(self.temp_dir.name),
+            line_allowed_user_ids=("U-a", "U-b"),
+        )
+        event = {
+            "type": "message",
+            "webhookEventId": "message-b",
+            "replyToken": "reply-b",
+            "source": {"type": "user", "userId": "U-b"},
+            "message": {"id": "message-b", "type": "text", "text": "立即查詢"},
+        }
+        await _handle_event(
+            event, settings, self.app.state.service, self.line, self.store
+        )
+        self.assertEqual(len(self.line.reply_requests), 1)
+        self.assertEqual(self.line.reply_requests[0][0], "reply-b")
+        self.assertEqual(
+            self.line.reply_requests[0][1][0].text,
+            SOURCE_UNCONFIGURED_MESSAGE,
+        )
+
+    async def test_ignores_non_allowlisted_follow(self) -> None:
+        event = {
+            "type": "follow",
+            "webhookEventId": "follow-other",
+            "replyToken": "follow-other-reply",
+            "source": {"type": "user", "userId": "U-other"},
+            "follow": {"isUnblocked": False},
+        }
+        await _handle_event(
+            event,
+            self.settings,
+            self.app.state.service,
+            self.line,
+            self.store,
+        )
+        self.assertEqual(self.line.reply_requests, [])
+
+    async def test_duplicate_follow_is_processed_once(self) -> None:
+        event = {
+            "type": "follow",
+            "webhookEventId": "follow-duplicate",
+            "replyToken": "follow-duplicate-reply",
+            "source": {"type": "user", "userId": "U-allowed"},
+            "follow": {"isUnblocked": False},
+        }
+        await _handle_event(
+            event,
+            self.settings,
+            self.app.state.service,
+            self.line,
+            self.store,
+        )
+        await _handle_event(
+            event,
+            self.settings,
+            self.app.state.service,
+            self.line,
+            self.store,
+        )
+        self.assertEqual(len(self.line.reply_requests), 1)
 
     async def test_malformed_immediate_command_gets_usage_without_search(self) -> None:
         provider = FakeFlightProvider()

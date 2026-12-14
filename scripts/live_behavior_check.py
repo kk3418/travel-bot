@@ -7,7 +7,8 @@ Flights endpoint. Run it from the repo root after installing dependencies:
     .venv/bin/python scripts/live_behavior_check.py
 
 It creates a temp config and SQLite database, runs one 15-date daily search,
-and checks the recorded LINE payload. It never sends a real LINE message.
+checks the recorded LINE payloads for two allowlisted users, and verifies the
+same-day cache without sending a real LINE message.
 """
 
 from __future__ import annotations
@@ -122,7 +123,8 @@ async def run_daily_live() -> bool:
     with tempfile.TemporaryDirectory() as temp_dir:
         root = Path(temp_dir)
         settings = load_settings(
-            write_config(root), environ={"LINE_USER_ID": "U-test"}
+            write_config(root),
+            environ={"LINE_ALLOWED_USER_IDS": "U-a,U-b"},
         )
         store = NotificationStore(settings.state_path)
         provider = RecordingProvider(
@@ -156,7 +158,9 @@ async def run_daily_live() -> bool:
     assert plan.return_date(plan.departure_dates[-1]) == date(2027, 2, 27)
     if result.status not in {"notified", "notified_partial"}:
         return False
-    assert len(line.pushes) == 1
+    assert len(line.pushes) == 2
+    assert [recipient for recipient, _ in line.pushes] == ["U-a", "U-b"]
+    assert line.pushes[0][1].text == line.pushes[1][1].text
     message = line.pushes[0][1]
     assert message.offers
     assert len(message.offers) <= 8
@@ -183,7 +187,7 @@ async def run_immediate_live() -> bool:
                 date_start="2027-02-08",
                 date_end="2027-02-09",
             ),
-            environ={"LINE_USER_ID": "U-test"},
+            environ={"LINE_ALLOWED_USER_IDS": "U-test"},
         )
         store = NotificationStore(settings.state_path)
         provider = RecordingProvider(
@@ -206,18 +210,23 @@ async def run_immediate_live() -> bool:
             store.close()
 
     print(
-        "immediate quota:",
+        "immediate cache:",
         second.status,
         third.status,
         fourth.status,
         f"provider_calls={len(provider.plans)}",
     )
-    assert line.replies, "immediate query did not record a reply"
-    assert "TPE ⇄ FUK" in message_text(line.replies[0][1])
+    delivered = [message for _, message in line.replies]
+    if not delivered:
+        delivered = [
+            message for _, message in line.pushes if message.flex is not None
+        ]
+    assert delivered, "immediate query did not record a result"
+    assert any("TPE ⇄ FUK" in message_text(message) for message in delivered)
     assert second.status == "results"
     assert third.status == "results"
-    assert fourth.status == "quota_exhausted"
-    assert len(provider.plans) == 3
+    assert fourth.status == "results"
+    assert len(provider.plans) == 1
     return True
 
 
@@ -230,7 +239,7 @@ async def run_past_dates_live() -> bool:
                 date_start="2020-01-01",
                 date_end="2020-01-02",
             ),
-            environ={"LINE_USER_ID": "U-test"},
+            environ={"LINE_ALLOWED_USER_IDS": "U-test"},
         )
         store = NotificationStore(settings.state_path)
         provider = RecordingProvider(
@@ -254,13 +263,18 @@ async def run_past_dates_live() -> bool:
 def run_invalid_config() -> bool:
     with tempfile.TemporaryDirectory() as temp_dir:
         root = Path(temp_dir)
-        path = write_config(root, trip_days=1, airlines=["CI", "CAL"])
-        try:
-            load_settings(path, environ={})
-        except ConfigurationError as error:
-            print(f"invalid config rejected: {error}")
-            return True
-    return False
+        for overrides in (
+            {"trip_days": 1, "airlines": ["CI", "CAL"]},
+            {"daily_search_limit": 0},
+        ):
+            path = write_config(root, **overrides)
+            try:
+                load_settings(path, environ={})
+            except ConfigurationError as error:
+                print(f"invalid config rejected: {error}")
+            else:
+                return False
+    return True
 
 
 async def main() -> int:

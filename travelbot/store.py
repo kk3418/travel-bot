@@ -36,9 +36,13 @@ CREATE TABLE IF NOT EXISTS source_budget_daily (
 );
 """
 
+# `manual_queries` is a historical column name. It now stores the shared
+# number of searches that actually reached the provider today (scheduled and
+# manual), because the daily limit is shared by every allowlisted user.
+
 
 class NotificationStore:
-    """SQLite store for schedule idempotency, webhook dedup, and manual quota."""
+    """SQLite store for schedule idempotency, webhook dedup, and search quota."""
 
     def __init__(self, path: Path | str) -> None:
         self.path = str(path)
@@ -125,10 +129,15 @@ class NotificationStore:
             ).fetchone()
             return None if row is None else str(row["status"])
 
-    def claim_manual_query(
-        self, local_date: date, now: datetime, *, daily_limit: int = 3
+    def claim_search(
+        self, local_date: date, now: datetime, *, daily_limit: int = 10
     ) -> bool:
-        """Atomically count a manual search, surviving restarts and concurrent tasks."""
+        """Atomically count one shared provider search for the local day.
+
+        Cache hits and unconfigured sources never call this method. The
+        counter is shared by scheduled and manual searches and survives
+        restarts.
+        """
         with self._lock:
             self._connection.execute("BEGIN IMMEDIATE")
             try:
@@ -153,6 +162,15 @@ class NotificationStore:
             except Exception:
                 self._connection.execute("ROLLBACK")
                 raise
+
+    def search_count(self, local_date: date) -> int:
+        """Number of shared provider searches already counted for the day."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT manual_queries FROM source_budget_daily WHERE local_date = ?",
+                (local_date.isoformat(),),
+            ).fetchone()
+            return 0 if row is None else int(row["manual_queries"])
 
     def _ensure_budget_row(self, local_date: date, now: datetime) -> None:
         self._connection.execute(

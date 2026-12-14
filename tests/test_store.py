@@ -87,19 +87,27 @@ class NotificationStoreTests(unittest.TestCase):
         finally:
             store.close()
 
-    def test_manual_quota_is_atomic_and_persistent(self) -> None:
+    def test_shared_search_quota_is_atomic_and_persistent(self) -> None:
         store = self.store()
         local_date = self.now.date()
         try:
-            self.assertTrue(store.claim_manual_query(local_date, self.now))
-            self.assertTrue(store.claim_manual_query(local_date, self.now))
-            self.assertTrue(store.claim_manual_query(local_date, self.now))
-            self.assertFalse(store.claim_manual_query(local_date, self.now))
+            for expected in (1, 2, 3):
+                self.assertTrue(
+                    store.claim_search(local_date, self.now, daily_limit=3)
+                )
+                self.assertEqual(store.search_count(local_date), expected)
+            self.assertFalse(
+                store.claim_search(local_date, self.now, daily_limit=3)
+            )
+            self.assertEqual(store.search_count(local_date), 3)
         finally:
             store.close()
         reopened = self.store()
         try:
-            self.assertFalse(reopened.claim_manual_query(local_date, self.now))
+            self.assertFalse(
+                reopened.claim_search(local_date, self.now, daily_limit=3)
+            )
+            self.assertEqual(reopened.search_count(local_date), 3)
         finally:
             reopened.close()
 
@@ -149,7 +157,7 @@ class NotificationStoreTests(unittest.TestCase):
                 2,
             )
             # The day's discarded quota resets with the data.
-            self.assertTrue(store.claim_manual_query(self.now.date(), self.now))
+            self.assertTrue(store.claim_search(self.now.date(), self.now))
             self.assertTrue(store.claim_schedule_run(self.now.date(), self.now))
             self.assertFalse(store.claim_schedule_run(self.now.date(), self.now))
         finally:
