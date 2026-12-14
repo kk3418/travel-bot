@@ -24,8 +24,8 @@ def make_settings(
     date_end: date = date(2027, 2, 22),
     trip_days: int = 6,
     airlines: tuple[str, ...] = ("CI", "BR", "JL", "CX", "JX", "IT"),
-    line_user_id: str = "U-push-user",
-    allowed_user_id: str = "U-allowed",
+    daily_search_limit: int = 10,
+    line_allowed_user_ids: tuple[str, ...] = ("U-allowed",),
 ) -> Settings:
     return Settings(
         root=root,
@@ -37,11 +37,11 @@ def make_settings(
         date_end=date_end,
         trip_days=trip_days,
         airlines=airlines,
+        daily_search_limit=daily_search_limit,
         state_path=root / "state.sqlite3",
         line_channel_secret="test-channel-secret",
         line_channel_access_token="test-token",
-        line_user_id=line_user_id,
-        line_allowed_user_id=allowed_user_id,
+        line_allowed_user_ids=line_allowed_user_ids,
     )
 
 
@@ -134,6 +134,7 @@ class FakeLineClient:
         self.push_requests: list[tuple[str, tuple[OutboundMessage, ...]]] = []
         self.fail_reply_request_at: int | None = None
         self.fail_push_request_at: int | None = None
+        self.fail_all_push_requests = False
         self.reply_event = asyncio.Event()
         self.push_event = asyncio.Event()
 
@@ -162,7 +163,9 @@ class FakeLineClient:
     ) -> None:
         _message_objects(messages)
         self.push_requests.append((recipient_id, messages))
-        if self.fail_push_request_at == len(self.push_requests):
+        if self.fail_all_push_requests or self.fail_push_request_at == len(
+            self.push_requests
+        ):
             self.push_event.set()
             raise LineApiError("mock push failure")
         self.pushes.extend((recipient_id, message) for message in messages)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -8,6 +9,8 @@ from datetime import date, time
 from pathlib import Path
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+logger = logging.getLogger(__name__)
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -41,11 +44,11 @@ class Settings:
     date_end: date
     trip_days: int
     airlines: tuple[str, ...]
+    daily_search_limit: int
     state_path: Path
     line_channel_secret: str
     line_channel_access_token: str
-    line_user_id: str
-    line_allowed_user_id: str
+    line_allowed_user_ids: tuple[str, ...]
 
 
 def load_dotenv(path: Path | None = None) -> None:
@@ -131,6 +134,13 @@ def load_settings(
         maximum=MAX_TRIP_DAYS,
     )
     airlines = _airline_codes(raw.get("airlines"))
+    daily_search_limit = _int_in_range(
+        raw.get("daily_search_limit", 10),
+        "daily_search_limit",
+        minimum=1,
+        maximum=1000,
+    )
+    line_allowed_user_ids = _line_allowed_user_ids(env)
 
     state_value = raw.get("state_file", "data/travelbot.sqlite3")
     if not isinstance(state_value, str) or not state_value.strip():
@@ -149,11 +159,11 @@ def load_settings(
         date_end=date_end,
         trip_days=trip_days,
         airlines=airlines,
+        daily_search_limit=daily_search_limit,
         state_path=state_path,
         line_channel_secret=env.get("LINE_CHANNEL_SECRET", ""),
         line_channel_access_token=env.get("LINE_CHANNEL_ACCESS_TOKEN", ""),
-        line_user_id=env.get("LINE_USER_ID", ""),
-        line_allowed_user_id=env.get("LINE_ALLOWED_USER_ID", ""),
+        line_allowed_user_ids=line_allowed_user_ids,
     )
 
 
@@ -219,3 +229,38 @@ def _parse_time(value: Any) -> time:
     if parsed.second or parsed.microsecond or parsed.tzinfo is not None:
         raise ConfigurationError("'schedule.daily_at' must use HH:MM.")
     return parsed
+
+
+def _line_allowed_user_ids(environ: Mapping[str, str]) -> tuple[str, ...]:
+    """Resolve the shared allowlist used for commands and daily pushes.
+
+    The new comma-separated variable wins when it has at least one non-empty
+    value. Blank values mean "unset" so existing single-user .env files keep
+    working during migration.
+    """
+    explicit = _split_user_ids(environ.get("LINE_ALLOWED_USER_IDS", ""))
+    if explicit:
+        return explicit
+
+    legacy_allowed = environ.get("LINE_ALLOWED_USER_ID", "").strip()
+    legacy_user = environ.get("LINE_USER_ID", "").strip()
+    if legacy_allowed and legacy_user and legacy_allowed != legacy_user:
+        logger.warning(
+            "LINE_ALLOWED_USER_ID and LINE_USER_ID differ; using "
+            "LINE_ALLOWED_USER_ID. Set LINE_ALLOWED_USER_IDS to make the "
+            "allowlist explicit."
+        )
+    if legacy_allowed:
+        return _split_user_ids(legacy_allowed)
+    if legacy_user:
+        return _split_user_ids(legacy_user)
+    return ()
+
+
+def _split_user_ids(value: str) -> tuple[str, ...]:
+    user_ids: list[str] = []
+    for item in value.split(","):
+        candidate = item.strip()
+        if candidate and candidate not in user_ids:
+            user_ids.append(candidate)
+    return tuple(user_ids)

@@ -85,6 +85,51 @@ class CountingProvider:
             self.active -= 1
 
 
+class FailOnceProvider:
+    """Fails the first search after the test releases it, then succeeds."""
+
+    configured = True
+
+    def __init__(self, results: tuple) -> None:
+        self.results = results
+        self.calls = 0
+        self.active = 0
+        self.max_active = 0
+        self.first_started = asyncio.Event()
+        self.release_first = asyncio.Event()
+
+    async def search(self, plan, *, now):
+        self.calls += 1
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            if self.calls == 1:
+                self.first_started.set()
+                await self.release_first.wait()
+                raise RuntimeError("blocked")
+            return self.results
+        finally:
+            self.active -= 1
+
+
+class BlockingProvider:
+    """Waits until released before returning, so tests can cross midnight."""
+
+    configured = True
+
+    def __init__(self, results: tuple) -> None:
+        self.results = results
+        self.calls = 0
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def search(self, plan, *, now):
+        self.calls += 1
+        self.started.set()
+        await self.release.wait()
+        return self.results
+
+
 class SearchTests(ServiceTestsBase):
     async def test_search_builds_single_route_plan_and_returns_cheapest(self) -> None:
         results = (
@@ -145,7 +190,7 @@ class SearchTests(ServiceTestsBase):
         self.assertEqual(len(outcome.offers), 1)
         self.assertEqual(outcome.failed_dates, (date(2027, 2, 9),))
 
-    async def test_manual_quota_is_three_per_day(self) -> None:
+    async def test_shared_search_limit_counts_uncached_searches(self) -> None:
         provider = FakeFlightProvider(
             (
                 make_date_result(
@@ -154,19 +199,23 @@ class SearchTests(ServiceTestsBase):
                 ),
             )
         )
-        service, _, _ = self.make_service(
+        service, provider, _ = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 8),
+            daily_search_limit=3,
         )
         for _ in range(3):
+            service._cache = None
             outcome = await service.search(manual=True)
             self.assertEqual(outcome.status, "results")
+        service._cache = None
         exhausted = await service.search(manual=True)
         self.assertEqual(exhausted.status, "quota_exhausted")
         self.assertEqual(len(provider.plans), 3)
+        self.assertEqual(self.store.search_count(NOW.date()), 3)
 
-    async def test_scheduled_search_does_not_consume_manual_quota(self) -> None:
+    async def test_scheduled_and_manual_share_cache_and_quota(self) -> None:
         provider = FakeFlightProvider(
             (
                 make_date_result(
@@ -175,26 +224,293 @@ class SearchTests(ServiceTestsBase):
                 ),
             )
         )
-        service, _, _ = self.make_service(
+        service, provider, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+            daily_search_limit=1,
+        )
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(len(provider.plans), 1)
+        manual = await service.search(manual=True)
+        self.assertEqual(manual.status, "results")
+        self.assertEqual(len(provider.plans), 1)
+        service._cache = None
+        exhausted = await service.search(manual=True)
+        self.assertEqual(exhausted.status, "quota_exhausted")
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+
+    async def test_manual_search_populates_cache_used_by_scheduled_run(self) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, provider, line = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 8),
         )
-        for _ in range(4):
-            outcome = await service.search(manual=False)
-            self.assertEqual(outcome.status, "results")
+        manual = await service.search(manual=True)
+        self.assertEqual(manual.status, "results")
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(len(provider.plans), 1)
+        self.assertEqual(len(line.push_requests), 1)
+
+    async def test_cache_returns_identical_messages_without_provider_or_quota(
+        self,
+    ) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+                make_date_result(
+                    date(2027, 2, 9),
+                    status="error",
+                    error_message="blocked",
+                ),
+            )
+        )
+        service, provider, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 9),
+        )
+        first = await service.search(manual=True)
+        self.assertEqual(first.status, "results")
+        self.assertEqual(first.failed_dates, (date(2027, 2, 9),))
+        first_messages = service.format_outcome_messages(first)
+        second = await service.search(manual=True)
+        self.assertIs(second, first)
+        second_messages = service.format_outcome_messages(second)
         self.assertEqual(
-            (await service.search(manual=True)).status, "results"
+            [(message.text, message.flex) for message in first_messages],
+            [(message.text, message.flex) for message in second_messages],
+        )
+        self.assertEqual(len(provider.plans), 1)
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+
+    async def test_no_results_are_not_cached(self) -> None:
+        provider = FakeFlightProvider(
+            (make_date_result(date(2027, 2, 8), status="no_results"),)
+        )
+        service, provider, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        first = await service.search(manual=True)
+        self.assertEqual(first.status, "no_results")
+        provider.results = (
+            make_date_result(
+                date(2027, 2, 8),
+                offers=(make_offer(),),
+            ),
+        )
+        second = await service.search(manual=True)
+        self.assertEqual(second.status, "results")
+        third = await service.search(manual=True)
+        self.assertEqual(third.status, "results")
+        self.assertEqual(len(provider.plans), 2)
+        self.assertEqual(self.store.search_count(NOW.date()), 2)
+
+    async def test_provider_error_is_not_cached(self) -> None:
+        provider = FakeFlightProvider(error=RuntimeError("blocked"))
+        service, provider, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        first = await service.search(manual=True)
+        self.assertEqual(first.status, "error")
+        provider.error = None
+        provider.results = (
+            make_date_result(
+                date(2027, 2, 8),
+                offers=(make_offer(),),
+            ),
+        )
+        second = await service.search(manual=True)
+        self.assertEqual(second.status, "results")
+        third = await service.search(manual=True)
+        self.assertEqual(third.status, "results")
+        self.assertEqual(len(provider.plans), 2)
+
+    async def test_cache_expires_on_next_local_day(self) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, provider, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        first = await service.search(manual=True)
+        self.assertEqual(first.status, "results")
+        service._clock = lambda: datetime(
+            2026, 12, 15, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")
+        )
+        second = await service.search(manual=True)
+        self.assertEqual(second.status, "results")
+        self.assertEqual(len(provider.plans), 2)
+        self.assertEqual(self.store.search_count(date(2026, 12, 15)), 1)
+
+    async def test_search_rechecks_date_after_waiting_for_lock(self) -> None:
+        provider = BlockingProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, _, _ = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        clock = [
+            datetime(2026, 12, 14, 23, 59, 50, tzinfo=ZoneInfo("Asia/Taipei"))
+        ]
+        service._clock = lambda: clock[0]
+        first = asyncio.create_task(service.search(manual=True))
+        await asyncio.wait_for(provider.started.wait(), timeout=1)
+        second = asyncio.create_task(service.search(manual=True))
+        for _ in range(10):
+            # Wait until the second request is actually queued on the search
+            # lock while the clock is still on day 1.
+            if service._search_lock._waiters:
+                break
+            await asyncio.sleep(0)
+        self.assertTrue(service._search_lock._waiters)
+        clock[0] = datetime(
+            2026, 12, 15, 0, 0, 10, tzinfo=ZoneInfo("Asia/Taipei")
+        )
+        provider.release.set()
+        first_outcome, second_outcome = await asyncio.gather(first, second)
+        self.assertEqual(first_outcome.status, "results")
+        self.assertEqual(second_outcome.status, "results")
+        self.assertEqual(provider.calls, 2)
+        self.assertEqual(
+            self.store.search_count(date(2026, 12, 14)), 1
         )
         self.assertEqual(
-            (await service.search(manual=True)).status, "results"
+            self.store.search_count(date(2026, 12, 15)), 1
         )
+
+    async def test_cache_is_not_shared_across_service_instances(self) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        first_service, provider, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        first = await first_service.search(manual=True)
+        self.assertEqual(first.status, "results")
+        second_service, _, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        second = await second_service.search(manual=True)
+        self.assertEqual(second.status, "results")
+        self.assertEqual(len(provider.plans), 2)
+
+    async def test_cache_hit_is_served_after_quota_exhausted(self) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, provider, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+            daily_search_limit=1,
+        )
+        first = await service.search(manual=True)
+        self.assertEqual(first.status, "results")
+        second = await service.search(manual=True)
+        self.assertEqual(second.status, "results")
+        self.assertEqual(len(provider.plans), 1)
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+
+    async def test_scheduled_run_without_cache_and_no_quota_skips_provider(
+        self,
+    ) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, provider, line = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+            daily_search_limit=1,
+        )
+        self.assertTrue(
+            self.store.claim_search(NOW.date(), NOW, daily_limit=1)
+        )
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "quota_exhausted")
         self.assertEqual(
-            (await service.search(manual=True)).status, "results"
+            self.store.schedule_status(NOW.date()), "quota_exhausted"
         )
-        self.assertEqual(
-            (await service.search(manual=True)).status, "quota_exhausted"
+        self.assertEqual(provider.plans, [])
+        self.assertEqual(line.push_requests, [])
+
+    async def test_scheduled_run_with_cache_serves_it_after_quota_exhausted(
+        self,
+    ) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
         )
+        service, provider, line = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+            daily_search_limit=1,
+        )
+        first = await service.search(manual=True)
+        self.assertEqual(first.status, "results")
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(len(provider.plans), 1)
+        self.assertEqual(len(line.push_requests), 1)
+        self.assertEqual(self.store.schedule_status(NOW.date()), "notified")
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
 
     async def test_concurrent_searches_are_serialized(self) -> None:
         provider = CountingProvider(
@@ -217,9 +533,39 @@ class SearchTests(ServiceTestsBase):
         self.assertEqual(provider.active, 1)
         self.assertEqual(provider.max_active, 1)
         provider.release_first.set()
-        await asyncio.gather(first, second)
+        first_outcome, second_outcome = await asyncio.gather(first, second)
+        self.assertEqual(first_outcome.status, "results")
+        self.assertIs(second_outcome, first_outcome)
+        self.assertEqual(provider.max_active, 1)
+        self.assertEqual(provider.calls, 1)
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+
+    async def test_concurrent_failed_first_search_retries_serially(self) -> None:
+        provider = FailOnceProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, _, _ = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        first = asyncio.create_task(service.search())
+        await asyncio.wait_for(provider.first_started.wait(), timeout=1)
+        second = asyncio.create_task(service.search())
+        await asyncio.sleep(0)
+        self.assertEqual(provider.active, 1)
+        provider.release_first.set()
+        first_outcome, second_outcome = await asyncio.gather(first, second)
+        self.assertEqual(first_outcome.status, "error")
+        self.assertEqual(second_outcome.status, "results")
         self.assertEqual(provider.max_active, 1)
         self.assertEqual(provider.calls, 2)
+        self.assertEqual(self.store.search_count(NOW.date()), 2)
 
     async def test_all_past_dates_is_no_results_without_calling_provider(self) -> None:
         provider = FakeFlightProvider()
@@ -409,7 +755,9 @@ class DailyRunTests(ServiceTestsBase):
         again = await service.run_daily_search(NOW)
         self.assertEqual(again.status, "already_run")
 
-    async def test_line_unconfigured_skips_before_search(self) -> None:
+    async def test_no_recipients_skips_before_search_and_schedule_claim(
+        self,
+    ) -> None:
         provider = FakeFlightProvider(
             (
                 make_date_result(
@@ -422,12 +770,34 @@ class DailyRunTests(ServiceTestsBase):
             provider,
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 8),
-            line_user_id="",
+            line_allowed_user_ids=(),
+        )
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "no_recipients")
+        self.assertEqual(provider.plans, [])
+        self.assertEqual(line.push_requests, [])
+        self.assertIsNone(self.store.schedule_status(NOW.date()))
+
+    async def test_line_client_unconfigured_skips_before_search(self) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, _, line = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+            line=FakeLineClient(configured=False),
         )
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "line_unconfigured")
         self.assertEqual(provider.plans, [])
         self.assertEqual(line.push_requests, [])
+        self.assertIsNone(self.store.schedule_status(NOW.date()))
 
     async def test_immediate_query_replies_with_same_content(self) -> None:
         provider = FakeFlightProvider(
@@ -450,6 +820,29 @@ class DailyRunTests(ServiceTestsBase):
             "TPE ⇄ FUK", message_text_content(line.reply_requests[0][1][0])
         )
 
+    async def test_second_immediate_query_replies_from_cache(self) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, provider, line = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        await service.handle_immediate_query("reply-1", "U-a")
+        await service.handle_immediate_query("reply-2", "U-b")
+        self.assertEqual(len(line.reply_requests), 2)
+        self.assertEqual(len(provider.plans), 1)
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        first = line.reply_requests[0][1][0]
+        second = line.reply_requests[1][1][0]
+        self.assertEqual((first.text, first.flex), (second.text, second.flex))
+
     async def test_immediate_query_quota_exhausted_replies_without_calling_provider(
         self,
     ) -> None:
@@ -465,15 +858,186 @@ class DailyRunTests(ServiceTestsBase):
             provider,
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 8),
+            daily_search_limit=3,
         )
         for _ in range(3):
+            service._cache = None
             await service.search(manual=True)
+        service._cache = None
         await service.handle_immediate_query("reply-token", "user-id")
         self.assertEqual(len(line.reply_requests), 1)
         self.assertEqual(
             line.reply_requests[0][1][0].text, QUOTA_EXHAUSTED_MESSAGE
         )
         self.assertEqual(len(provider.plans), 3)
+        self.assertEqual(self.store.search_count(NOW.date()), 3)
+
+    async def test_daily_push_sends_same_carousel_to_each_allowlisted_user(
+        self,
+    ) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, _, line = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+            line_allowed_user_ids=("U-a", "U-b"),
+        )
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(
+            [recipient for recipient, _ in line.push_requests], ["U-a", "U-b"]
+        )
+        first_messages = line.push_requests[0][1]
+        second_messages = line.push_requests[1][1]
+        self.assertEqual(
+            [(message.text, message.flex) for message in first_messages],
+            [(message.text, message.flex) for message in second_messages],
+        )
+
+    async def test_partial_push_failure_marks_notified_partial_and_continues(
+        self,
+    ) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, _, line = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+            line_allowed_user_ids=("U-a", "U-b"),
+        )
+        line.fail_push_request_at = 1
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified_partial")
+        self.assertEqual(
+            self.store.schedule_status(NOW.date()), "notified_partial"
+        )
+        self.assertEqual(
+            [recipient for recipient, _ in line.push_requests], ["U-a", "U-b"]
+        )
+        self.assertEqual(
+            [recipient for recipient, _ in line.pushes], ["U-b"]
+        )
+        again = await service.run_daily_search(NOW)
+        self.assertEqual(again.status, "already_run")
+        self.assertEqual(len(line.push_requests), 2)
+
+    async def test_individual_push_failure_logs_warning_not_error(self) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, _, line = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        line.fail_push_request_at = 1
+        with self.assertLogs("travelbot.service", level="WARNING") as logs:
+            result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "delivery_error")
+        self.assertTrue(
+            any(
+                record.levelname == "WARNING"
+                and "push batch" in record.getMessage()
+                for record in logs.records
+            )
+        )
+        self.assertFalse(
+            any(record.levelname == "ERROR" for record in logs.records)
+        )
+
+    async def test_scheduled_partial_date_failure_marks_notified_partial(
+        self,
+    ) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+                make_date_result(
+                    date(2027, 2, 9),
+                    status="error",
+                    error_message="blocked",
+                ),
+            )
+        )
+        service, _, line = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 9),
+        )
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified_partial")
+        self.assertEqual(
+            self.store.schedule_status(NOW.date()), "notified_partial"
+        )
+        self.assertEqual(len(line.push_requests), 1)
+        self.assertIn(
+            "部分日期查價失敗",
+            message_text_content(line.push_requests[0][1][0]),
+        )
+
+    async def test_all_push_failures_mark_delivery_error(self) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, _, line = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+            line_allowed_user_ids=("U-a", "U-b"),
+        )
+        line.fail_all_push_requests = True
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "delivery_error")
+        self.assertEqual(
+            self.store.schedule_status(NOW.date()), "delivery_error"
+        )
+        self.assertEqual(len(line.push_requests), 2)
+        self.assertEqual(line.pushes, [])
+
+    async def test_follow_welcome_replies_with_current_route(self) -> None:
+        service, provider, line = self.make_service(
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        await service.handle_follow("follow-reply")
+        self.assertEqual(len(line.reply_requests), 1)
+        self.assertEqual(line.reply_requests[0][0], "follow-reply")
+        text = line.reply_requests[0][1][0].text
+        self.assertIn("歡迎", text)
+        self.assertIn("TPE ⇄ FUK", text)
+        self.assertEqual(provider.plans, [])
+
+    async def test_follow_welcome_failure_is_logged_not_raised(self) -> None:
+        line = FakeLineClient()
+        line.fail_reply_request_at = 1
+        service, _, _ = self.make_service(line=line)
+        with self.assertLogs("travelbot.service", level="WARNING"):
+            await service.handle_follow("follow-reply")
 
     async def test_interrupted_schedule_can_be_reclaimed(self) -> None:
         provider = SlowFakeFlightProvider(

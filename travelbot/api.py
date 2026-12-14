@@ -121,25 +121,37 @@ async def _handle_event(
     line: LineClient,
     store: NotificationStore,
 ) -> None:
-    if event.get("type") != "message":
+    event_type = event.get("type")
+    if not isinstance(event_type, str) or event_type not in {"message", "follow"}:
         return
-    message = event.get("message")
     source = event.get("source")
-    if not isinstance(message, dict) or message.get("type") != "text":
-        return
     if not isinstance(source, dict) or source.get("type") != "user":
         return
     sender_id = source.get("userId", "")
-    if not settings.line_allowed_user_id or sender_id != settings.line_allowed_user_id:
+    if not isinstance(sender_id, str) or sender_id not in settings.line_allowed_user_ids:
         return
 
-    event_id = event.get("webhookEventId") or message.get("id")
+    event_id = event.get("webhookEventId")
+    if event_type == "message":
+        message = event.get("message")
+        if not isinstance(message, dict) or message.get("type") != "text":
+            return
+        event_id = event_id or message.get("id")
     if isinstance(event_id, str) and event_id:
         if not store.claim_webhook_event(event_id, datetime.now(settings.timezone)):
             return
 
     reply_token = event.get("replyToken")
     if not isinstance(reply_token, str) or not reply_token:
+        if event_type == "follow":
+            logger.warning("Follow event has no reply token; skipping welcome.")
+        return
+
+    if event_type == "follow":
+        try:
+            await service.handle_follow(reply_token)
+        except Exception:
+            logger.exception("Could not process LINE follow event.")
         return
 
     from .commands import CommandError, parse_immediate_command

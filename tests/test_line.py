@@ -47,8 +47,27 @@ class LineApiClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[0].url.path, "/v2/bot/message/reply")
         self.assertEqual(requests[1].url.path, "/v2/bot/message/push")
         self.assertEqual(requests[0].headers["Authorization"], "Bearer test-token")
-        self.assertEqual(requests[0].read(), b'{"replyToken":"reply-token","messages":[{"type":"text","text":"\xe6\x9f\xa5\xe8\xa9\xa2\xe4\xb8\xad"}]}')
-        self.assertEqual(requests[1].read(), b'{"to":"U-recipient","messages":[{"type":"text","text":"\xe7\xa5\xa8\xe5\x83\xb9\xe9\x80\x9a\xe7\x9f\xa5"}]}')
+        reply_payload = json.loads(requests[0].read())
+        push_payload = json.loads(requests[1].read())
+        self.assertEqual(reply_payload["replyToken"], "reply-token")
+        self.assertEqual(push_payload["to"], "U-recipient")
+        self.assertEqual(reply_payload["messages"][0]["text"], "查詢中")
+        self.assertEqual(push_payload["messages"][0]["text"], "票價通知")
+        for payload in (reply_payload, push_payload):
+            quick_reply = payload["messages"][0]["quickReply"]
+            self.assertEqual(
+                quick_reply["items"],
+                [
+                    {
+                        "type": "action",
+                        "action": {
+                            "type": "message",
+                            "label": "立即查詢",
+                            "text": "立即查詢",
+                        },
+                    }
+                ],
+            )
 
     async def test_batch_request_accepts_five_message_objects(self) -> None:
         requests: list[httpx.Request] = []
@@ -111,6 +130,10 @@ class LineApiClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["messages"][0]["type"], "flex")
         self.assertEqual(payload["messages"][0]["altText"], "日本低價機票提醒：1 筆")
         self.assertEqual(payload["messages"][0]["contents"], carousel)
+        self.assertEqual(
+            payload["messages"][0]["quickReply"]["items"][0]["action"]["text"],
+            "立即查詢",
+        )
 
     async def test_overlong_flex_alt_text_is_rejected_not_silently_truncated(self) -> None:
         carousel = {"type": "carousel", "contents": []}

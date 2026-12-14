@@ -8,6 +8,7 @@ from typing import Protocol
 
 import httpx
 
+from .commands import IMMEDIATE_QUERY_COMMAND
 from .constants import (
     LINE_MAX_ALT_TEXT_UNITS,
     LINE_MAX_FLEX_JSON_BYTES,
@@ -137,9 +138,28 @@ def flex_payload_fits(contents: dict[str, object]) -> bool:
     return len(serialized) <= LINE_MAX_FLEX_JSON_BYTES
 
 
+def _quick_reply() -> dict[str, object]:
+    return {
+        "items": [
+            {
+                "type": "action",
+                "action": {
+                    "type": "message",
+                    "label": IMMEDIATE_QUERY_COMMAND,
+                    "text": IMMEDIATE_QUERY_COMMAND,
+                },
+            }
+        ]
+    }
+
+
 def _message_object(message: OutboundMessage) -> dict[str, object]:
     if message.flex is None:
-        return {"type": "text", "text": _line_text(message.text)}
+        return {
+            "type": "text",
+            "text": _line_text(message.text),
+            "quickReply": _quick_reply(),
+        }
     if not flex_payload_fits(message.flex):
         raise LineApiError(
             "LINE flex message exceeds the 50 KB carousel JSON limit."
@@ -148,6 +168,7 @@ def _message_object(message: OutboundMessage) -> dict[str, object]:
         "type": "flex",
         "altText": _line_alt_text(message.text),
         "contents": message.flex,
+        "quickReply": _quick_reply(),
     }
 
 

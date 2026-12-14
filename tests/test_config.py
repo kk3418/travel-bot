@@ -43,6 +43,8 @@ class SettingsTests(unittest.TestCase):
         )
         self.assertEqual(settings.timezone, ZoneInfo("Asia/Taipei"))
         self.assertEqual(settings.daily_at, time(9, 0))
+        self.assertEqual(settings.daily_search_limit, 10)
+        self.assertEqual(settings.line_allowed_user_ids, ())
         self.assertEqual(
             settings.state_path, ROOT / "data/travelbot.sqlite3"
         )
@@ -176,6 +178,86 @@ class SettingsTests(unittest.TestCase):
             config["schedule"] = {"daily_at": "09:00+08:00"}
             with self.assertRaises(ConfigurationError):
                 load_settings(write_config(Path(temp_dir), config), environ={})
+
+    def test_daily_search_limit_defaults_to_ten_and_accepts_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            settings = load_settings(write_config(root, BASE_CONFIG), environ={})
+            self.assertEqual(settings.daily_search_limit, 10)
+            for value in (1, 1000):
+                with self.subTest(value=value):
+                    config = dict(BASE_CONFIG)
+                    config["daily_search_limit"] = value
+                    settings = load_settings(
+                        write_config(root, config), environ={}
+                    )
+                    self.assertEqual(settings.daily_search_limit, value)
+
+    def test_daily_search_limit_rejects_invalid_values(self) -> None:
+        for value in (0, -1, 1001, True, 1.5, "10", None):
+            with self.subTest(value=value):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    config = dict(BASE_CONFIG)
+                    config["daily_search_limit"] = value
+                    with self.assertRaises(ConfigurationError):
+                        load_settings(
+                            write_config(Path(temp_dir), config), environ={}
+                        )
+
+    def test_allowlist_prefers_explicit_multi_user_env(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings = load_settings(
+                write_config(Path(temp_dir), BASE_CONFIG),
+                environ={
+                    "LINE_ALLOWED_USER_IDS": " U-a , U-b , U-a , ",
+                    "LINE_ALLOWED_USER_ID": "U-legacy",
+                    "LINE_USER_ID": "U-legacy",
+                },
+            )
+            self.assertEqual(settings.line_allowed_user_ids, ("U-a", "U-b"))
+
+    def test_allowlist_blank_explicit_env_falls_back_to_legacy(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = write_config(Path(temp_dir), BASE_CONFIG)
+            for env, expected in (
+                (
+                    {
+                        "LINE_ALLOWED_USER_IDS": "   ",
+                        "LINE_ALLOWED_USER_ID": "U-allowed",
+                        "LINE_USER_ID": "U-user",
+                    },
+                    ("U-allowed",),
+                ),
+                (
+                    {
+                        "LINE_ALLOWED_USER_IDS": "",
+                        "LINE_USER_ID": "U-user",
+                    },
+                    ("U-user",),
+                ),
+                ({}, ()),
+            ):
+                with self.subTest(env=env):
+                    settings = load_settings(path, environ=env)
+                    self.assertEqual(settings.line_allowed_user_ids, expected)
+
+    def test_different_legacy_allowlist_and_push_user_prefers_allowlist(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = write_config(Path(temp_dir), BASE_CONFIG)
+            with self.assertLogs("travelbot.config", level="WARNING") as logs:
+                settings = load_settings(
+                    path,
+                    environ={
+                        "LINE_ALLOWED_USER_ID": "U-allowed",
+                        "LINE_USER_ID": "U-push",
+                    },
+                )
+            self.assertEqual(settings.line_allowed_user_ids, ("U-allowed",))
+            self.assertTrue(
+                any("differ" in line for line in logs.output)
+            )
 
     def test_state_file_is_relative_to_config_directory(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
