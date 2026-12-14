@@ -3,14 +3,11 @@
   "schedule": {
     "daily_at": "09:00"
   },
-  "default_trip_days": 5,
-  "origin_airports": ["TPE", "TSA"],
-  "destinations_file": "data/destinations.json",
-  "state_file": "data/travelbot.sqlite3",
-  "exchange_rates_to_twd": {
-    "TWD": {
-      "twd_per_unit": "1",
-      "as_of": "2026-12-09"
-    }
-  }
+  "origin": "TPE",
+  "destination": "FUK",
+  "date_start": "2027-02-08",
+  "date_end": "2027-02-22",
+  "trip_days": 6,
+  "airlines": ["CI", "BR", "JL", "CX", "JX", "IT"],
+  "state_file": "data/travelbot.sqlite3"
 }

@@ -5,12 +5,17 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "travel-bot"
 version = "0.1.0"
-description = "Local LINE bot for Tigerair daily price alerts"
+description = "Local LINE bot for single-route Google Flights price alerts"
 requires-python = ">=3.10"
 dependencies = [
   "APScheduler>=3.10,<4",
+  "fast-flights==3.1.0",
   "fastapi>=0.110,<1",
   "httpx>=0.27,<1",
+  "primp>=2,<3",
+  "protobuf>=5.27,<8",
+  "selectolax>=1,<2",
+  "typing-extensions>=4.4",
   "uvicorn>=0.29,<1",
 ]
 

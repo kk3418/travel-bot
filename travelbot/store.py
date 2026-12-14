@@ -8,11 +8,10 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-# The dedup-history table only exists in the pre-overhaul schema; seeing it
-# means this database file predates the redesign and everything in it is
-# legacy data the redesign deliberately discards (dedup history, per-route
-# run logs keyed by the removed monitor id).
-_LEGACY_MARKER_TABLE = "notified_offers"
+# This app does not migrate old databases. Bumping the schema version drops
+# the known tables and recreates them; schedule/manual-query/webhook history is
+# intentionally disposable here.
+_SCHEMA_VERSION = 2
 _KNOWN_TABLES = (
     "schedule_runs",
     "notified_offers",
@@ -32,7 +31,6 @@ CREATE TABLE IF NOT EXISTS webhook_events (
 );
 CREATE TABLE IF NOT EXISTS source_budget_daily (
     local_date TEXT PRIMARY KEY,
-    upstream_requests INTEGER NOT NULL DEFAULT 0,
     manual_queries INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
@@ -40,16 +38,7 @@ CREATE TABLE IF NOT EXISTS source_budget_daily (
 
 
 class NotificationStore:
-    """SQLite store for schedule idempotency, webhook dedup, and source budgets.
-
-    Older deployments kept per-offer dedup history and per-route run logs in
-    this file; both mechanisms are gone and their table shapes are
-    incompatible with the current code. On startup, the presence of the old
-    ``notified_offers`` table marks a legacy database: every known table is
-    dropped and recreated, discarding all data (a deliberate reset — nothing
-    in the old schema is worth migrating, and a half-migrated file would fail
-    at query time, not at startup). Fresh databases are created as usual.
-    """
+    """SQLite store for schedule idempotency, webhook dedup, and manual quota."""
 
     def __init__(self, path: Path | str) -> None:
         self.path = str(path)
@@ -63,30 +52,40 @@ class NotificationStore:
         with self._lock:
             self._connection.execute("PRAGMA journal_mode=WAL")
             self._connection.execute("PRAGMA foreign_keys=ON")
-            self._reset_legacy_schema()
+            self._reset_if_needed()
             self._connection.executescript(_SCHEMA)
+            self._connection.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
-    def _reset_legacy_schema(self) -> None:
-        """Drop and rebuild legacy tables when the pre-overhaul schema is found."""
-        if not self._table_exists(_LEGACY_MARKER_TABLE):
+    def _reset_if_needed(self) -> None:
+        version = int(self._connection.execute("PRAGMA user_version").fetchone()[0])
+        if version == _SCHEMA_VERSION:
             return
-        logger.warning(
-            "Legacy database schema detected at %s; dropping known tables and "
-            "recreating the schema (all existing data is discarded by design).",
-            self.path,
-        )
+        existing = self._table_names()
+        if existing:
+            logger.warning(
+                "Resetting database schema at %s (user_version=%s); dropping "
+                "tables: %s.",
+                self.path,
+                version,
+                ", ".join(sorted(existing)),
+            )
         for table in _KNOWN_TABLES:
             self._connection.execute(f"DROP TABLE IF EXISTS {table}")
 
-    def _table_exists(self, table: str) -> bool:
-        row = self._connection.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-            (table,),
-        ).fetchone()
-        return row is not None
+    def _table_names(self) -> set[str]:
+        return {
+            str(row[0])
+            for row in self._connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
 
     def claim_schedule_run(self, local_date: date, now: datetime) -> bool:
-        """Claim at most one scheduled attempt per local calendar day."""
+        """Claim at most one scheduled attempt per local calendar day.
+
+        A run interrupted by shutdown is recorded as ``interrupted`` and may
+        be reclaimed on the next start; a completed/errored run is not.
+        """
         with self._lock:
             cursor = self._connection.execute(
                 """
@@ -94,6 +93,16 @@ class NotificationStore:
                 VALUES (?, 'running', ?)
                 """,
                 (local_date.isoformat(), now.isoformat()),
+            )
+            if cursor.rowcount == 1:
+                return True
+            cursor = self._connection.execute(
+                """
+                UPDATE schedule_runs
+                SET status = 'running', updated_at = ?
+                WHERE local_date = ? AND status = 'interrupted'
+                """,
+                (now.isoformat(), local_date.isoformat()),
             )
             return cursor.rowcount == 1
 
@@ -145,61 +154,12 @@ class NotificationStore:
                 self._connection.execute("ROLLBACK")
                 raise
 
-    def reserve_upstream_requests(
-        self,
-        local_date: date,
-        count: int,
-        now: datetime,
-        *,
-        daily_limit: int = 40,
-    ) -> bool:
-        """Reserve requests before I/O; failed requests remain counted."""
-        if count <= 0:
-            raise ValueError("Reserved request count must be positive.")
-        with self._lock:
-            self._connection.execute("BEGIN IMMEDIATE")
-            try:
-                self._ensure_budget_row(local_date, now)
-                row = self._connection.execute(
-                    "SELECT upstream_requests FROM source_budget_daily WHERE local_date = ?",
-                    (local_date.isoformat(),),
-                ).fetchone()
-                if int(row["upstream_requests"]) + count > daily_limit:
-                    self._connection.execute("ROLLBACK")
-                    return False
-                self._connection.execute(
-                    """
-                    UPDATE source_budget_daily
-                    SET upstream_requests = upstream_requests + ?, updated_at = ?
-                    WHERE local_date = ?
-                    """,
-                    (count, now.isoformat(), local_date.isoformat()),
-                )
-                self._connection.execute("COMMIT")
-                return True
-            except Exception:
-                self._connection.execute("ROLLBACK")
-                raise
-
-    def budget_usage(self, local_date: date) -> tuple[int, int]:
-        with self._lock:
-            row = self._connection.execute(
-                """
-                SELECT upstream_requests, manual_queries
-                FROM source_budget_daily WHERE local_date = ?
-                """,
-                (local_date.isoformat(),),
-            ).fetchone()
-            if row is None:
-                return (0, 0)
-            return (int(row["upstream_requests"]), int(row["manual_queries"]))
-
     def _ensure_budget_row(self, local_date: date, now: datetime) -> None:
         self._connection.execute(
             """
             INSERT OR IGNORE INTO source_budget_daily(
-                local_date, upstream_requests, manual_queries, updated_at
-            ) VALUES (?, 0, 0, ?)
+                local_date, manual_queries, updated_at
+            ) VALUES (?, 0, ?)
             """,
             (local_date.isoformat(), now.isoformat()),
         )

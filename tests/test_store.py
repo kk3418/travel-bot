@@ -48,7 +48,7 @@ class NotificationStoreTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.path = Path(self.temp_dir.name) / "state.sqlite3"
-        self.now = datetime(2026, 12, 9, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+        self.now = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
@@ -59,11 +59,23 @@ class NotificationStoreTests(unittest.TestCase):
     def test_schedule_attempt_is_claimed_only_once_per_local_day(self) -> None:
         store = self.store()
         try:
-            local_date = date(2026, 12, 9)
+            local_date = date(2026, 12, 14)
             self.assertTrue(store.claim_schedule_run(local_date, self.now))
             self.assertFalse(store.claim_schedule_run(local_date, self.now))
-            store.finish_schedule_run(local_date, "source_unconfigured", self.now)
-            self.assertEqual(store.schedule_status(local_date), "source_unconfigured")
+            store.finish_schedule_run(local_date, "notified", self.now)
+            self.assertEqual(store.schedule_status(local_date), "notified")
+        finally:
+            store.close()
+
+    def test_interrupted_schedule_can_be_reclaimed(self) -> None:
+        store = self.store()
+        try:
+            local_date = date(2026, 12, 14)
+            self.assertTrue(store.claim_schedule_run(local_date, self.now))
+            store.finish_schedule_run(local_date, "interrupted", self.now)
+            self.assertTrue(store.claim_schedule_run(local_date, self.now))
+            store.finish_schedule_run(local_date, "notified", self.now)
+            self.assertFalse(store.claim_schedule_run(local_date, self.now))
         finally:
             store.close()
 
@@ -75,7 +87,7 @@ class NotificationStoreTests(unittest.TestCase):
         finally:
             store.close()
 
-    def test_budget_limits_and_usage_are_atomic_and_persistent(self) -> None:
+    def test_manual_quota_is_atomic_and_persistent(self) -> None:
         store = self.store()
         local_date = self.now.date()
         try:
@@ -83,37 +95,35 @@ class NotificationStoreTests(unittest.TestCase):
             self.assertTrue(store.claim_manual_query(local_date, self.now))
             self.assertTrue(store.claim_manual_query(local_date, self.now))
             self.assertFalse(store.claim_manual_query(local_date, self.now))
-            self.assertTrue(store.reserve_upstream_requests(local_date, 39, self.now))
-            self.assertFalse(store.reserve_upstream_requests(local_date, 2, self.now))
-            self.assertEqual(store.budget_usage(local_date), (39, 3))
         finally:
             store.close()
         reopened = self.store()
         try:
-            self.assertEqual(reopened.budget_usage(local_date), (39, 3))
             self.assertFalse(reopened.claim_manual_query(local_date, self.now))
         finally:
             reopened.close()
 
     def test_legacy_database_is_reset_with_all_data_discarded(self) -> None:
-        # A pre-overhaul database file: five tables, dedup history, a route
-        # log keyed by the removed monitor id, and real claimed state.
         connection = sqlite3.connect(self.path)
         with connection:
             connection.executescript(LEGACY_SCHEMA)
             connection.execute(
-                "INSERT INTO notified_offers VALUES ('itinerary', 9000, '2026-12-08')"
+                "INSERT INTO notified_offers VALUES ('itinerary', 9000, '2026-12-13')"
             )
             connection.execute(
                 "INSERT INTO schedule_route_runs VALUES "
-                "('2026-12-09', 'tokyo-5-days', 'TPE', 'NRT', 'ok', NULL, '2026-12-09')"
+                "('2026-12-14', 'tokyo-5-days', 'TPE', 'NRT', 'ok', NULL, '2026-12-14')"
             )
             connection.execute(
-                "INSERT INTO source_budget_daily VALUES ('2026-12-09', 40, 3, '2026-12-09')"
+                "INSERT INTO source_budget_daily VALUES ('2026-12-14', 40, 3, '2026-12-14')"
             )
         connection.close()
 
-        store = self.store()
+        with self.assertLogs("travelbot.store", level="WARNING") as logs:
+            store = self.store()
+        self.assertTrue(
+            any("Resetting database schema" in line for line in logs.output)
+        )
         try:
             tables = {
                 row[0]
@@ -121,22 +131,31 @@ class NotificationStoreTests(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 )
             }
-            # Legacy tables are gone; only the redesigned schema remains.
-            self.assertNotIn("notified_offers", tables)
-            self.assertNotIn("schedule_route_runs", tables)
             self.assertEqual(
                 tables,
                 {"schedule_runs", "webhook_events", "source_budget_daily"},
             )
-            # The day's discarded budget resets with the data.
-            self.assertEqual(store.budget_usage(self.now.date()), (0, 0))
-            # Claim semantics survive the reset.
+            columns = {
+                row[1]
+                for row in store._connection.execute(
+                    "PRAGMA table_info(source_budget_daily)"
+                )
+            }
+            self.assertEqual(columns, {"local_date", "manual_queries", "updated_at"})
+            self.assertEqual(
+                int(
+                    store._connection.execute("PRAGMA user_version").fetchone()[0]
+                ),
+                2,
+            )
+            # The day's discarded quota resets with the data.
+            self.assertTrue(store.claim_manual_query(self.now.date(), self.now))
             self.assertTrue(store.claim_schedule_run(self.now.date(), self.now))
             self.assertFalse(store.claim_schedule_run(self.now.date(), self.now))
         finally:
             store.close()
 
-    def test_fresh_database_is_created_without_any_reset(self) -> None:
+    def test_fresh_database_has_current_schema(self) -> None:
         store = self.store()
         try:
             tables = {
@@ -148,6 +167,12 @@ class NotificationStoreTests(unittest.TestCase):
             self.assertEqual(
                 tables,
                 {"schedule_runs", "webhook_events", "source_budget_daily"},
+            )
+            self.assertEqual(
+                int(
+                    store._connection.execute("PRAGMA user_version").fetchone()[0]
+                ),
+                2,
             )
         finally:
             store.close()

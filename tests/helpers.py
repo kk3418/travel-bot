@@ -2,45 +2,41 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime, time
-from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from travelbot.config import Destination, ExchangeRate, Settings
+from travelbot.config import Settings
 from travelbot.line import LineApiError, _message_objects
-from travelbot.models import DailyPriceItinerary, OutboundMessage, PricedOffer, RouteSearchResult
-from travelbot.tigerair import build_booking_url
+from travelbot.models import (
+    DateSearchResult,
+    FlightOffer,
+    OutboundMessage,
+    SearchPlan,
+)
 
 
 def make_settings(
     root: Path,
     *,
-    search_days: int = 90,
-    default_trip_days: int = 5,
+    origin: str = "TPE",
+    destination: str = "FUK",
+    date_start: date = date(2027, 2, 8),
+    date_end: date = date(2027, 2, 22),
+    trip_days: int = 6,
+    airlines: tuple[str, ...] = ("CI", "BR", "JL", "CX", "JX", "IT"),
     line_user_id: str = "U-push-user",
     allowed_user_id: str = "U-allowed",
 ) -> Settings:
-    destinations = {
-        destination.id: destination
-        for destination in (
-            Destination(id="tokyo", name="東京", region="日本", airports=("NRT", "HND")),
-            Destination(id="osaka", name="大阪", region="日本", airports=("KIX",)),
-            Destination(id="fukuoka", name="福岡", region="日本", airports=("FUK",)),
-            Destination(id="okinawa", name="沖繩", region="日本", airports=("OKA",)),
-        )
-    }
     return Settings(
         root=root,
         timezone=ZoneInfo("Asia/Taipei"),
         daily_at=time(9, 0),
-        search_days=search_days,
-        default_trip_days=default_trip_days,
-        origin_airports=("TPE", "TSA"),
-        destinations=destinations,
-        exchange_rates_to_twd={
-            "TWD": ExchangeRate(Decimal("1"), date(2026, 12, 9)),
-            "JPY": ExchangeRate(Decimal("0.22"), date(2026, 12, 9)),
-        },
+        origin=origin,
+        destination=destination,
+        date_start=date_start,
+        date_end=date_end,
+        trip_days=trip_days,
+        airlines=airlines,
         state_path=root / "state.sqlite3",
         line_channel_secret="test-channel-secret",
         line_channel_access_token="test-token",
@@ -52,91 +48,81 @@ def make_settings(
 def make_offer(
     *,
     origin: str = "TPE",
-    destination: str = "NRT",
-    departure_date: date = date(2027, 1, 10),
-    return_date: date = date(2027, 1, 15),
-    total_price: Decimal | None = None,
-    outbound_amount: Decimal = Decimal("5000"),
-    inbound_amount: Decimal = Decimal("5000"),
-    currency: str = "TWD",
-    outbound_currency: str | None = None,
-    inbound_currency: str | None = None,
+    destination: str = "FUK",
+    departure_date: date = date(2027, 2, 8),
+    return_date: date = date(2027, 2, 13),
     airline: str = "台灣虎航",
-    source: str = "Test daily prices",
-    booking_url: str | None = None,
+    airline_code: str = "IT",
+    departure_time: time = time(8, 30),
+    arrival_time: time = time(12, 0),
+    duration_minutes: int = 210,
+    total_price_twd: int = 16780,
+    booking_url: str = "https://www.google.com/travel/flights/search?tfs=test",
+    source: str = "Google Flights（fast-flights）",
     queried_at: datetime | None = None,
-) -> DailyPriceItinerary:
-    if total_price is not None:
-        outbound_amount = total_price / 2
-        inbound_amount = total_price - outbound_amount
-    return DailyPriceItinerary(
+) -> FlightOffer:
+    return FlightOffer(
         origin=origin,
         destination=destination,
         departure_date=departure_date,
         return_date=return_date,
-        outbound_amount=outbound_amount,
-        outbound_currency=outbound_currency or currency,
-        inbound_amount=inbound_amount,
-        inbound_currency=inbound_currency or currency,
         airline=airline,
+        airline_code=airline_code,
+        departure_time=departure_time,
+        arrival_time=arrival_time,
+        duration_minutes=duration_minutes,
+        total_price_twd=total_price_twd,
+        booking_url=booking_url,
         source=source,
         queried_at=queried_at
-        or datetime(2026, 12, 9, 1, 0, tzinfo=ZoneInfo("UTC")),
-        booking_url=booking_url
-        or build_booking_url(origin, destination, departure_date, return_date),
+        or datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")),
     )
 
 
-def make_priced(
-    offer: DailyPriceItinerary,
+def make_date_result(
+    departure_date: date,
     *,
-    outbound_twd: int | None = None,
-    inbound_twd: int | None = None,
-) -> PricedOffer:
-    outbound = (
-        int(offer.outbound_amount) if outbound_twd is None else outbound_twd
-    )
-    inbound = int(offer.inbound_amount) if inbound_twd is None else inbound_twd
-    return PricedOffer(
-        offer=offer,
-        outbound_twd=outbound,
-        inbound_twd=inbound,
-        reference_total_twd=outbound + inbound,
+    return_date: date | None = None,
+    status: str = "ok",
+    offers: tuple[FlightOffer, ...] = (),
+    error_message: str | None = None,
+) -> DateSearchResult:
+    return DateSearchResult(
+        departure_date=departure_date,
+        return_date=return_date or departure_date,
+        status=status,  # type: ignore[arg-type]
+        offers=offers,
+        error_message=error_message,
     )
 
 
 class FakeFlightProvider:
-    def __init__(self, offers: tuple[DailyPriceItinerary, ...] = ()) -> None:
-        self.offers = offers
-        self.route_results: tuple[RouteSearchResult, ...] | None = None
-        self.configured = True
-        self.requests = []
-        self.manual_flags: list[bool] = []
+    def __init__(
+        self,
+        results: tuple[DateSearchResult, ...] | None = None,
+        *,
+        configured: bool = True,
+        error: Exception | None = None,
+    ) -> None:
+        self.results = results
+        self.configured = configured
+        self.error = error
+        self.plans: list[SearchPlan] = []
+        self.nows: list[datetime] = []
 
-    async def search(self, requests, *, manual: bool, now):
-        self.requests.extend(requests)
-        self.manual_flags.append(manual)
-        if self.route_results is not None:
-            return self.route_results
-        results = []
-        for request in requests:
-            for origin in request.origins:
-                for destination in request.destinations:
-                    offers = tuple(
-                        offer
-                        for offer in self.offers
-                        if offer.origin == origin and offer.destination == destination
-                    )
-                    results.append(
-                        RouteSearchResult(
-                            destination_id=request.destination_id,
-                            origin=origin,
-                            destination=destination,
-                            status="ok",
-                            offers=offers,
-                        )
-                    )
-        return tuple(results)
+    async def search(
+        self, plan: SearchPlan, *, now: datetime
+    ) -> tuple[DateSearchResult, ...]:
+        self.plans.append(plan)
+        self.nows.append(now)
+        if self.error is not None:
+            raise self.error
+        if self.results is not None:
+            return self.results
+        return tuple(
+            make_date_result(departure_date)
+            for departure_date in plan.departure_dates
+        )
 
 
 class FakeLineClient:

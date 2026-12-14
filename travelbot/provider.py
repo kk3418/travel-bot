@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Protocol
 
-from .models import RouteSearchResult, SearchRequest
+from .models import DateSearchResult, SearchPlan
 
 
 class FlightSourceNotConfigured(RuntimeError):
@@ -20,11 +20,10 @@ class FlightProvider(Protocol):
 
     async def search(
         self,
-        requests: tuple[SearchRequest, ...],
+        plan: SearchPlan,
         *,
-        manual: bool,
         now: datetime,
-    ) -> tuple[RouteSearchResult, ...]: ...
+    ) -> tuple[DateSearchResult, ...]: ...
 
 
 class UnconfiguredFlightProvider:
@@ -36,9 +35,8 @@ class UnconfiguredFlightProvider:
 
     async def search(
         self,
-        requests: tuple[SearchRequest, ...],
+        plan: SearchPlan,
         *,
-        manual: bool,
         now: datetime,
-    ) -> tuple[RouteSearchResult, ...]:
+    ) -> tuple[DateSearchResult, ...]:
         raise FlightSourceNotConfigured("No flight source is configured.")
