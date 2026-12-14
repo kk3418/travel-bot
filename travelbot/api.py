@@ -122,7 +122,7 @@ async def _handle_event(
     store: NotificationStore,
 ) -> None:
     event_type = event.get("type")
-    if event_type not in {"message", "follow"}:
+    if not isinstance(event_type, str) or event_type not in {"message", "follow"}:
         return
     source = event.get("source")
     if not isinstance(source, dict) or source.get("type") != "user":
@@ -143,6 +143,8 @@ async def _handle_event(
 
     reply_token = event.get("replyToken")
     if not isinstance(reply_token, str) or not reply_token:
+        if event_type == "follow":
+            logger.warning("Follow event has no reply token; skipping welcome.")
         return
 
     if event_type == "follow":

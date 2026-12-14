@@ -344,6 +344,16 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             SOURCE_UNCONFIGURED_MESSAGE,
         )
 
+    async def test_malformed_event_type_is_ignored(self) -> None:
+        await _handle_event(
+            {"type": []},
+            self.settings,
+            self.app.state.service,
+            self.line,
+            self.store,
+        )
+        self.assertEqual(self.line.reply_requests, [])
+
     async def test_ignores_non_allowlisted_follow(self) -> None:
         event = {
             "type": "follow",

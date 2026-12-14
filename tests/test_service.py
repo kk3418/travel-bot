@@ -112,6 +112,24 @@ class FailOnceProvider:
             self.active -= 1
 
 
+class BlockingProvider:
+    """Waits until released before returning, so tests can cross midnight."""
+
+    configured = True
+
+    def __init__(self, results: tuple) -> None:
+        self.results = results
+        self.calls = 0
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def search(self, plan, *, now):
+        self.calls += 1
+        self.started.set()
+        await self.release.wait()
+        return self.results
+
+
 class SearchTests(ServiceTestsBase):
     async def test_search_builds_single_route_plan_and_returns_cheapest(self) -> None:
         results = (
@@ -349,6 +367,43 @@ class SearchTests(ServiceTestsBase):
         self.assertEqual(second.status, "results")
         self.assertEqual(len(provider.plans), 2)
         self.assertEqual(self.store.search_count(date(2026, 12, 15)), 1)
+
+    async def test_search_rechecks_date_after_waiting_for_lock(self) -> None:
+        provider = BlockingProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, _, _ = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        clock = [
+            datetime(2026, 12, 14, 23, 59, 50, tzinfo=ZoneInfo("Asia/Taipei"))
+        ]
+        service._clock = lambda: clock[0]
+        first = asyncio.create_task(service.search(manual=True))
+        await asyncio.wait_for(provider.started.wait(), timeout=1)
+        clock[0] = datetime(
+            2026, 12, 15, 0, 0, 10, tzinfo=ZoneInfo("Asia/Taipei")
+        )
+        second = asyncio.create_task(service.search(manual=True))
+        await asyncio.sleep(0)
+        provider.release.set()
+        first_outcome, second_outcome = await asyncio.gather(first, second)
+        self.assertEqual(first_outcome.status, "results")
+        self.assertEqual(second_outcome.status, "results")
+        self.assertEqual(provider.calls, 2)
+        self.assertEqual(
+            self.store.search_count(date(2026, 12, 14)), 1
+        )
+        self.assertEqual(
+            self.store.search_count(date(2026, 12, 15)), 1
+        )
 
     async def test_cache_is_not_shared_across_service_instances(self) -> None:
         provider = FakeFlightProvider(

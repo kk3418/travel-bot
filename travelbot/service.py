@@ -93,10 +93,19 @@ class TravelBotService:
             return SearchOutcome(status="no_results")
 
         async with self._search_lock:
-            # Another request may have populated the cache while we waited.
+            # A long search can cross midnight while this request waits for
+            # the lock. Recompute the date and plan so the cache and quota
+            # always belong to the current local day.
+            current = self.now()
+            local_date = current.date()
             cached = self._cached_outcome(local_date)
             if cached is not None:
                 return cached
+            plan = build_search_plan(self.settings, today=local_date)
+            if not plan.departure_dates:
+                return SearchOutcome(status="no_results")
+            if not self.provider.configured:
+                return SearchOutcome(status="unconfigured")
             if not self.store.claim_search(
                 local_date,
                 current,
@@ -420,11 +429,12 @@ class TravelBotService:
             try:
                 await self.line.push_messages(recipient_id, batch)
             except LineApiError:
-                logger.exception(
+                logger.warning(
                     "%s push batch %s/%s failed; stopping remaining batches.",
                     context,
                     batch_index,
                     batch_count,
+                    exc_info=True,
                 )
                 return False
         return True
