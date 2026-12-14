@@ -146,7 +146,10 @@ async def _handle_event(
         return
 
     if event_type == "follow":
-        await service.handle_follow(reply_token)
+        try:
+            await service.handle_follow(reply_token)
+        except Exception:
+            logger.exception("Could not process LINE follow event.")
         return
 
     from .commands import CommandError, parse_immediate_command
