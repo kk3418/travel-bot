@@ -388,11 +388,17 @@ class SearchTests(ServiceTestsBase):
         service._clock = lambda: clock[0]
         first = asyncio.create_task(service.search(manual=True))
         await asyncio.wait_for(provider.started.wait(), timeout=1)
+        second = asyncio.create_task(service.search(manual=True))
+        for _ in range(10):
+            # Wait until the second request is actually queued on the search
+            # lock while the clock is still on day 1.
+            if service._search_lock._waiters:
+                break
+            await asyncio.sleep(0)
+        self.assertTrue(service._search_lock._waiters)
         clock[0] = datetime(
             2026, 12, 15, 0, 0, 10, tzinfo=ZoneInfo("Asia/Taipei")
         )
-        second = asyncio.create_task(service.search(manual=True))
-        await asyncio.sleep(0)
         provider.release.set()
         first_outcome, second_outcome = await asyncio.gather(first, second)
         self.assertEqual(first_outcome.status, "results")
@@ -927,6 +933,35 @@ class DailyRunTests(ServiceTestsBase):
         again = await service.run_daily_search(NOW)
         self.assertEqual(again.status, "already_run")
         self.assertEqual(len(line.push_requests), 2)
+
+    async def test_individual_push_failure_logs_warning_not_error(self) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, _, line = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        line.fail_push_request_at = 1
+        with self.assertLogs("travelbot.service", level="WARNING") as logs:
+            result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "delivery_error")
+        self.assertTrue(
+            any(
+                record.levelname == "WARNING"
+                and "push batch" in record.getMessage()
+                for record in logs.records
+            )
+        )
+        self.assertFalse(
+            any(record.levelname == "ERROR" for record in logs.records)
+        )
 
     async def test_scheduled_partial_date_failure_marks_notified_partial(
         self,

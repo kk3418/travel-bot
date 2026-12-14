@@ -354,6 +354,26 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.line.reply_requests, [])
 
+    async def test_follow_without_reply_token_logs_warning(self) -> None:
+        event = {
+            "type": "follow",
+            "webhookEventId": "follow-no-token",
+            "source": {"type": "user", "userId": "U-allowed"},
+            "follow": {"isUnblocked": False},
+        }
+        with self.assertLogs("travelbot.api", level="WARNING") as logs:
+            await _handle_event(
+                event,
+                self.settings,
+                self.app.state.service,
+                self.line,
+                self.store,
+            )
+        self.assertEqual(self.line.reply_requests, [])
+        self.assertTrue(
+            any("no reply token" in record.getMessage() for record in logs.records)
+        )
+
     async def test_ignores_non_allowlisted_follow(self) -> None:
         event = {
             "type": "follow",
