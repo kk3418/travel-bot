@@ -43,6 +43,18 @@ class SearchPlanTests(unittest.TestCase):
         plan = build_search_plan(settings, today=date(2027, 2, 23))
         self.assertEqual(plan.departure_dates, ())
 
+    def test_trip_days_override_changes_return_date(self) -> None:
+        settings = make_settings(Path("/tmp"), trip_days=6)
+        plan = build_search_plan(
+            settings, today=date(2026, 12, 14), trip_days=8
+        )
+        self.assertEqual(plan.trip_days, 8)
+        self.assertEqual(
+            plan.return_date(date(2027, 2, 8)), date(2027, 2, 15)
+        )
+        default_plan = build_search_plan(settings, today=date(2026, 12, 14))
+        self.assertEqual(default_plan.trip_days, 6)
+
 
 class SelectOutcomeTests(unittest.TestCase):
     def test_picks_cheapest_per_date_then_top_eight_by_price(self) -> None:

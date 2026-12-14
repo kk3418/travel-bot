@@ -5,7 +5,6 @@ import tempfile
 import unittest
 from datetime import date, datetime, time
 from pathlib import Path
-from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from tests.helpers import (
@@ -206,10 +205,10 @@ class SearchTests(ServiceTestsBase):
             daily_search_limit=3,
         )
         for _ in range(3):
-            service._cache = None
+            service._cache.clear()
             outcome = await service.search(manual=True)
             self.assertEqual(outcome.status, "results")
-        service._cache = None
+        service._cache.clear()
         exhausted = await service.search(manual=True)
         self.assertEqual(exhausted.status, "quota_exhausted")
         self.assertEqual(len(provider.plans), 3)
@@ -237,7 +236,7 @@ class SearchTests(ServiceTestsBase):
         manual = await service.search(manual=True)
         self.assertEqual(manual.status, "results")
         self.assertEqual(len(provider.plans), 1)
-        service._cache = None
+        service._cache.clear()
         exhausted = await service.search(manual=True)
         self.assertEqual(exhausted.status, "quota_exhausted")
         self.assertEqual(self.store.search_count(NOW.date()), 1)
@@ -799,7 +798,7 @@ class DailyRunTests(ServiceTestsBase):
         self.assertEqual(line.push_requests, [])
         self.assertIsNone(self.store.schedule_status(NOW.date()))
 
-    async def test_immediate_query_replies_with_same_content(self) -> None:
+    async def test_AC7_immediate_query_acks_by_reply_then_pushes_result(self) -> None:
         provider = FakeFlightProvider(
             (
                 make_date_result(
@@ -816,11 +815,18 @@ class DailyRunTests(ServiceTestsBase):
         await service.handle_immediate_query("reply-token", "user-id")
         self.assertEqual(len(line.reply_requests), 1)
         self.assertEqual(line.reply_requests[0][0], "reply-token")
+        self.assertEqual(
+            line.reply_requests[0][1][0].text, QUERY_IN_PROGRESS_MESSAGE
+        )
+        self.assertEqual(len(line.push_requests), 1)
+        self.assertEqual(line.push_requests[0][0], "user-id")
         self.assertIn(
-            "TPE ⇄ FUK", message_text_content(line.reply_requests[0][1][0])
+            "TPE ⇄ FUK", message_text_content(line.push_requests[0][1][0])
         )
 
-    async def test_second_immediate_query_replies_from_cache(self) -> None:
+    async def test_AC8_second_immediate_query_replies_from_cache_without_ack(
+        self,
+    ) -> None:
         provider = FakeFlightProvider(
             (
                 make_date_result(
@@ -837,9 +843,14 @@ class DailyRunTests(ServiceTestsBase):
         await service.handle_immediate_query("reply-1", "U-a")
         await service.handle_immediate_query("reply-2", "U-b")
         self.assertEqual(len(line.reply_requests), 2)
+        self.assertEqual(
+            line.reply_requests[0][1][0].text, QUERY_IN_PROGRESS_MESSAGE
+        )
+        self.assertIsNotNone(line.reply_requests[1][1][0].flex)
+        self.assertEqual(len(line.push_requests), 1)
         self.assertEqual(len(provider.plans), 1)
         self.assertEqual(self.store.search_count(NOW.date()), 1)
-        first = line.reply_requests[0][1][0]
+        first = line.push_requests[0][1][0]
         second = line.reply_requests[1][1][0]
         self.assertEqual((first.text, first.flex), (second.text, second.flex))
 
@@ -861,9 +872,9 @@ class DailyRunTests(ServiceTestsBase):
             daily_search_limit=3,
         )
         for _ in range(3):
-            service._cache = None
+            service._cache.clear()
             await service.search(manual=True)
-        service._cache = None
+        service._cache.clear()
         await service.handle_immediate_query("reply-token", "user-id")
         self.assertEqual(len(line.reply_requests), 1)
         self.assertEqual(
@@ -1087,7 +1098,9 @@ class DailyRunTests(ServiceTestsBase):
         with self.assertRaises(asyncio.CancelledError):
             await task
 
-    async def test_fast_reply_failure_falls_back_to_push(self) -> None:
+    async def test_AC9_ack_reply_failure_logs_warning_and_still_pushes_results(
+        self,
+    ) -> None:
         provider = FakeFlightProvider(
             (
                 make_date_result(
@@ -1102,13 +1115,20 @@ class DailyRunTests(ServiceTestsBase):
             date_end=date(2027, 2, 8),
         )
         line.fail_reply_request_at = 1
-        await service.handle_immediate_query("reply-token", "user-id")
+        with self.assertLogs("travelbot.service", level="WARNING") as logs:
+            await service.handle_immediate_query("reply-token", "user-id")
+        self.assertTrue(
+            any("in-progress ACK failed" in record.getMessage() for record in logs.records)
+        )
         self.assertEqual(len(line.reply_requests), 1)
+        self.assertEqual(line.reply_requests[0][1][0].text, QUERY_IN_PROGRESS_MESSAGE)
         self.assertEqual(len(line.push_requests), 1)
         self.assertEqual(len(line.pushes), 1)
         self.assertIn("TPE ⇄ FUK", message_text_content(line.pushes[0][1]))
 
-    async def test_slow_query_pushes_ack_and_result(self) -> None:
+    async def test_AC7_slow_query_acks_before_provider_then_pushes_result(
+        self,
+    ) -> None:
         provider = SlowFakeFlightProvider(
             (
                 make_date_result(
@@ -1122,24 +1142,570 @@ class DailyRunTests(ServiceTestsBase):
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 8),
         )
-        with patch("travelbot.service.REPLY_TIMEOUT_SECONDS", 0.0):
-            task = asyncio.create_task(
-                service.handle_immediate_query("reply-token", "user-id")
-            )
-            await asyncio.wait_for(provider.started.wait(), timeout=1)
-            provider.release.set()
-            await asyncio.wait_for(task, timeout=2)
-        self.assertEqual(len(line.reply_requests), 0)
-        self.assertEqual(len(line.push_requests), 2)
-        self.assertEqual(
-            line.push_requests[0][1][0].text, QUERY_IN_PROGRESS_MESSAGE
+        task = asyncio.create_task(
+            service.handle_immediate_query("reply-token", "user-id")
         )
+        await asyncio.wait_for(provider.started.wait(), timeout=1)
+        # The ACK reply is already sent before the provider starts.
+        self.assertEqual(len(line.reply_requests), 1)
+        self.assertEqual(
+            line.reply_requests[0][1][0].text, QUERY_IN_PROGRESS_MESSAGE
+        )
+        self.assertEqual(line.push_requests, [])
+        provider.release.set()
+        await asyncio.wait_for(task, timeout=2)
+        self.assertEqual(len(line.push_requests), 1)
         self.assertIn(
-            "TPE ⇄ FUK", message_text_content(line.push_requests[1][1][0])
+            "TPE ⇄ FUK", message_text_content(line.push_requests[0][1][0])
         )
 
-    async def test_slow_query_ack_failure_still_pushes_results(self) -> None:
-        provider = SlowFakeFlightProvider(
+
+class PlanAwareProvider:
+    configured = True
+
+    def __init__(self, behavior) -> None:
+        self.behavior = behavior
+        self.plans = []
+        self.calls = 0
+
+    async def search(self, plan, *, now):
+        self.calls += 1
+        self.plans.append(plan)
+        return self.behavior(plan)
+
+
+class GatedPlanProvider:
+    configured = True
+
+    def __init__(self, behavior) -> None:
+        self.behavior = behavior
+        self.plans = []
+        self.calls = 0
+        self.first_started = asyncio.Event()
+        self.release_first = asyncio.Event()
+
+    async def search(self, plan, *, now):
+        self.calls += 1
+        self.plans.append(plan)
+        if self.calls == 1:
+            self.first_started.set()
+            await self.release_first.wait()
+        return self.behavior(plan)
+
+
+class FirstReplyBlockingLineClient(FakeLineClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.first_reply_started = asyncio.Event()
+        self.release_first_reply = asyncio.Event()
+        self._reply_count = 0
+
+    async def reply(self, reply_token: str, text: str) -> None:
+        self._reply_count += 1
+        if self._reply_count == 1:
+            self.first_reply_started.set()
+            await self.release_first_reply.wait()
+        await super().reply(reply_token, text)
+
+
+class BlockingReplyLineClient(FakeLineClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.reply_started = asyncio.Event()
+        self.release_reply = asyncio.Event()
+        self.events: list[tuple[str, str]] = []
+
+    async def reply(self, reply_token: str, text: str) -> None:
+        self.events.append(("reply_start", text))
+        self.reply_started.set()
+        await self.release_reply.wait()
+        await super().reply(reply_token, text)
+        self.events.append(("reply_end", text))
+
+    async def push_messages(self, recipient_id, messages) -> None:
+        self.events.append(("push", recipient_id))
+        await super().push_messages(recipient_id, messages)
+
+
+def results_for_plan(plan):
+    return tuple(
+        make_date_result(
+            departure_date,
+            return_date=plan.return_date(departure_date),
+            offers=(
+                make_offer(
+                    departure_date=departure_date,
+                    return_date=plan.return_date(departure_date),
+                ),
+            ),
+        )
+        for departure_date in plan.departure_dates
+    )
+
+
+class TripDaysPersonalizationTests(ServiceTestsBase):
+    async def test_AC2_set_get_and_reset_trip_days_without_searching(self) -> None:
+        service, provider, line = self.make_service(
+            date_start=date(2027, 2, 8), date_end=date(2027, 2, 8)
+        )
+        await service.handle_trip_days_command(
+            "r1", "U-a", "set_trip_days", 8
+        )
+        self.assertEqual(self.store.get_user_trip_days("U-a"), 8)
+        self.assertEqual(service.effective_trip_days("U-a"), 8)
+        self.assertIn("8 天", line.reply_requests[0][1][0].text)
+
+        await service.handle_trip_days_command("r2", "U-a", "get_trip_days")
+        self.assertIn("8 天", line.reply_requests[1][1][0].text)
+
+        await service.handle_trip_days_command(
+            "r3", "U-a", "reset_trip_days"
+        )
+        self.assertIsNone(self.store.get_user_trip_days("U-a"))
+        self.assertEqual(service.effective_trip_days("U-a"), 6)
+        self.assertIn("6 天", line.reply_requests[2][1][0].text)
+        self.assertEqual(provider.plans, [])
+        self.assertEqual(self.store.search_count(NOW.date()), 0)
+
+    async def test_AC2b_boundaries_and_persistence_across_restart(self) -> None:
+        provider = FakeFlightProvider()
+        settings = make_settings(
+            self.root,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        line = FakeLineClient()
+        first_store = NotificationStore(settings.state_path)
+        first_service = TravelBotService(
+            settings, provider, line, first_store, clock=lambda: NOW
+        )
+        try:
+            for value in (2, 60):
+                await first_service.handle_trip_days_command(
+                    "r", "U-a", "set_trip_days", value
+                )
+                self.assertEqual(first_store.get_user_trip_days("U-a"), value)
+            await first_service.handle_trip_days_command(
+                "r", "U-a", "set_trip_days", 8
+            )
+        finally:
+            first_store.close()
+
+        second_store = NotificationStore(settings.state_path)
+        second_service = TravelBotService(
+            settings, provider, line, second_store, clock=lambda: NOW
+        )
+        try:
+            self.assertEqual(second_service.effective_trip_days("U-a"), 8)
+            await second_service.search(
+                manual=True, trip_days=second_service.effective_trip_days("U-a")
+            )
+            self.assertEqual(provider.plans[-1].trip_days, 8)
+            self.assertEqual(
+                provider.plans[-1].return_date(date(2027, 2, 8)),
+                date(2027, 2, 15),
+            )
+        finally:
+            second_store.close()
+
+    async def test_AC3_personalized_trip_days_change_return_dates(self) -> None:
+        provider = PlanAwareProvider(results_for_plan)
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        await service.handle_trip_days_command(
+            "r0", "U-a", "set_trip_days", 8
+        )
+        await service.handle_immediate_query("r1", "U-a")
+        await service.handle_immediate_query("r2", "U-b")
+        self.assertEqual(
+            [plan.trip_days for plan in provider.plans], [8, 6]
+        )
+        self.assertEqual(
+            provider.plans[0].return_date(date(2027, 2, 8)),
+            date(2027, 2, 15),
+        )
+        self.assertEqual(
+            provider.plans[1].return_date(date(2027, 2, 8)),
+            date(2027, 2, 13),
+        )
+        self.assertIn(
+            "回程 2027-02-15", message_text_content(line.push_requests[0][1][0])
+        )
+        self.assertIn(
+            "回程 2027-02-13", message_text_content(line.push_requests[1][1][0])
+        )
+
+    async def test_AC4_cache_coexists_per_trip_days(self) -> None:
+        provider = PlanAwareProvider(results_for_plan)
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        await service.handle_trip_days_command(
+            "r0", "U-a", "set_trip_days", 8
+        )
+        await service.handle_immediate_query("r1", "U-a")
+        await service.handle_immediate_query("r2", "U-b")
+        await service.handle_immediate_query("r3", "U-a")
+
+        self.assertEqual(
+            [plan.trip_days for plan in provider.plans], [8, 6]
+        )
+        self.assertEqual(self.store.search_count(NOW.date()), 2)
+        # reply_requests[0] is the 天數 8 command reply.
+        self.assertEqual(len(line.reply_requests), 4)
+        self.assertEqual(
+            line.reply_requests[1][1][0].text, QUERY_IN_PROGRESS_MESSAGE
+        )
+        self.assertEqual(
+            line.reply_requests[2][1][0].text, QUERY_IN_PROGRESS_MESSAGE
+        )
+        self.assertIsNotNone(line.reply_requests[3][1][0].flex)
+        self.assertEqual(len(line.push_requests), 2)
+        first_eight_day_result = line.push_requests[0][1][0]
+        cached_reply = line.reply_requests[3][1][0]
+        self.assertEqual(
+            (first_eight_day_result.text, first_eight_day_result.flex),
+            (cached_reply.text, cached_reply.flex),
+        )
+        self.assertIn("回程 2027-02-15", message_text_content(cached_reply))
+
+
+class GroupedDailyRunTests(ServiceTestsBase):
+    async def test_AC5_daily_push_groups_by_trip_days_and_shares_same_group(
+        self,
+    ) -> None:
+        provider = PlanAwareProvider(results_for_plan)
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+            line_allowed_user_ids=("U-a", "U-b", "U-c"),
+        )
+        await service.handle_trip_days_command(
+            "r0", "U-a", "set_trip_days", 8
+        )
+        await service.handle_trip_days_command(
+            "r1", "U-c", "set_trip_days", 8
+        )
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(result.matches, 2)
+        self.assertEqual(
+            [plan.trip_days for plan in provider.plans], [8, 6]
+        )
+        self.assertEqual(self.store.search_count(NOW.date()), 2)
+        self.assertEqual(
+            [recipient for recipient, _ in line.push_requests],
+            ["U-a", "U-c", "U-b"],
+        )
+        by_recipient = {
+            recipient: messages[0] for recipient, messages in line.push_requests
+        }
+        self.assertIn(
+            "回程 2027-02-15", message_text_content(by_recipient["U-a"])
+        )
+        self.assertEqual(
+            (by_recipient["U-a"].text, by_recipient["U-a"].flex),
+            (by_recipient["U-c"].text, by_recipient["U-c"].flex),
+        )
+        self.assertIn(
+            "回程 2027-02-13", message_text_content(by_recipient["U-b"])
+        )
+
+    async def test_AC6_one_group_failure_does_not_block_other_group(self) -> None:
+        def behavior(plan):
+            if plan.trip_days == 6:
+                raise RuntimeError("blocked")
+            return results_for_plan(plan)
+
+        provider = PlanAwareProvider(behavior)
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+            line_allowed_user_ids=("U-a", "U-b"),
+        )
+        await service.handle_trip_days_command(
+            "r0", "U-a", "set_trip_days", 8
+        )
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified_partial")
+        self.assertEqual(
+            self.store.schedule_status(NOW.date()), "notified_partial"
+        )
+        self.assertEqual(
+            [recipient for recipient, _ in line.push_requests], ["U-a"]
+        )
+        self.assertIn(
+            "回程 2027-02-15", message_text_content(line.push_requests[0][1][0])
+        )
+        self.assertEqual(provider.calls, 2)
+
+    async def test_AC6_grouped_push_failure_is_isolated(self) -> None:
+        provider = PlanAwareProvider(results_for_plan)
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+            line_allowed_user_ids=("U-a", "U-b", "U-c"),
+        )
+        await service.handle_trip_days_command(
+            "r0", "U-a", "set_trip_days", 8
+        )
+        await service.handle_trip_days_command(
+            "r1", "U-c", "set_trip_days", 8
+        )
+        line.fail_push_request_at = 1
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified_partial")
+        self.assertEqual(result.matches, 2)
+        self.assertEqual(
+            self.store.schedule_status(NOW.date()), "notified_partial"
+        )
+        self.assertEqual(
+            [recipient for recipient, _ in line.push_requests],
+            ["U-a", "U-c", "U-b"],
+        )
+        self.assertEqual(
+            [recipient for recipient, _ in line.pushes], ["U-c", "U-b"]
+        )
+
+    async def test_AC6_one_group_success_and_another_quota_exhausted(
+        self,
+    ) -> None:
+        provider = PlanAwareProvider(results_for_plan)
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+            daily_search_limit=1,
+            line_allowed_user_ids=("U-a", "U-b"),
+        )
+        await service.handle_trip_days_command(
+            "r0", "U-a", "set_trip_days", 8
+        )
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified_partial")
+        self.assertEqual(result.matches, 1)
+        self.assertEqual(
+            self.store.schedule_status(NOW.date()), "notified_partial"
+        )
+        self.assertEqual([plan.trip_days for plan in provider.plans], [8])
+        self.assertEqual(
+            [recipient for recipient, _ in line.push_requests], ["U-a"]
+        )
+
+    async def test_AC6_all_groups_quota_exhausted_does_not_push(self) -> None:
+        provider = PlanAwareProvider(results_for_plan)
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+            daily_search_limit=1,
+            line_allowed_user_ids=("U-a", "U-b"),
+        )
+        await service.handle_trip_days_command(
+            "r0", "U-a", "set_trip_days", 8
+        )
+        self.assertTrue(self.store.claim_search(NOW.date(), NOW, daily_limit=1))
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "quota_exhausted")
+        self.assertEqual(
+            self.store.schedule_status(NOW.date()), "quota_exhausted"
+        )
+        self.assertEqual(provider.plans, [])
+        self.assertEqual(line.push_requests, [])
+
+    async def test_AC6b_multi_group_status_matrix(self) -> None:
+        async def run_case(behavior, *, expected, push_expected):
+            self.store.close()
+            self.store = NotificationStore(":memory:")
+            provider = PlanAwareProvider(behavior)
+            service, provider, line = self.make_service(
+                provider,  # type: ignore[arg-type]
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 8),
+                line_allowed_user_ids=("U-a", "U-b"),
+            )
+            await service.handle_trip_days_command(
+                "r0", "U-a", "set_trip_days", 8
+            )
+            result = await service.run_daily_search(NOW)
+            self.assertEqual(result.status, expected)
+            self.assertEqual(
+                self.store.schedule_status(NOW.date()), expected
+            )
+            self.assertEqual(bool(line.push_requests), push_expected)
+
+        def all_no_results(plan):
+            return tuple(
+                make_date_result(departure_date, status="no_results")
+                for departure_date in plan.departure_dates
+            )
+
+        def all_errors(plan):
+            raise RuntimeError("blocked")
+
+        def mixed_failure(plan):
+            if plan.trip_days == 8:
+                raise RuntimeError("blocked")
+            return all_no_results(plan)
+
+        await run_case(all_no_results, expected="no_matches", push_expected=False)
+        await run_case(all_errors, expected="provider_error", push_expected=False)
+        await run_case(
+            mixed_failure, expected="delivery_error", push_expected=False
+        )
+
+    async def test_AC6b_failed_dates_in_one_group_marks_notified_partial(
+        self,
+    ) -> None:
+        def behavior(plan):
+            if plan.trip_days == 8:
+                return (
+                    make_date_result(
+                        date(2027, 2, 8),
+                        return_date=date(2027, 2, 15),
+                        offers=(
+                            make_offer(
+                                departure_date=date(2027, 2, 8),
+                                return_date=date(2027, 2, 15),
+                            ),
+                        ),
+                    ),
+                    make_date_result(
+                        date(2027, 2, 9),
+                        return_date=date(2027, 2, 16),
+                        status="error",
+                        error_message="blocked",
+                    ),
+                )
+            return results_for_plan(plan)
+
+        provider = PlanAwareProvider(behavior)
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 9),
+            line_allowed_user_ids=("U-a", "U-b"),
+        )
+        await service.handle_trip_days_command(
+            "r0", "U-a", "set_trip_days", 8
+        )
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified_partial")
+        self.assertEqual(len(line.push_requests), 2)
+        self.assertTrue(
+            any(
+                "部分日期查價失敗" in message_text_content(messages[0])
+                for _, messages in line.push_requests
+            )
+        )
+
+    async def test_AC6b_single_group_existing_statuses_unchanged(self) -> None:
+        provider = PlanAwareProvider(results_for_plan)
+        service, _, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        service.format_push_messages = lambda outcome: ()  # type: ignore[method-assign]
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "message_too_long")
+        self.assertEqual(line.push_requests, [])
+
+        self.store.close()
+        self.store = NotificationStore(":memory:")
+        unconfigured = FakeFlightProvider(configured=False)
+        service, _, line = self.make_service(
+            unconfigured,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "source_unconfigured")
+        self.assertEqual(
+            self.store.schedule_status(NOW.date()), "source_unconfigured"
+        )
+        self.assertEqual(line.push_requests, [])
+
+
+class ImmediateQueryAckTests(ServiceTestsBase):
+    async def test_AC7_ack_reply_must_finish_before_result_push(self) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        line = BlockingReplyLineClient()
+        service, provider, line = self.make_service(
+            provider,
+            line=line,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        task = asyncio.create_task(
+            service.handle_immediate_query("reply", "U-a")
+        )
+        await asyncio.wait_for(line.reply_started.wait(), timeout=1)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        self.assertEqual(provider.plans, [])
+        self.assertEqual(line.push_requests, [])
+        line.release_reply.set()
+        await asyncio.wait_for(task, timeout=1)
+        self.assertEqual(
+            line.events,
+            [
+                ("reply_start", QUERY_IN_PROGRESS_MESSAGE),
+                ("reply_end", QUERY_IN_PROGRESS_MESSAGE),
+                ("push", "U-a"),
+            ],
+        )
+        self.assertEqual(len(provider.plans), 1)
+        self.assertEqual(len(line.push_requests), 1)
+
+    async def test_AC8_direct_status_replies_have_no_ack_or_push(self) -> None:
+        unconfigured = FakeFlightProvider(configured=False)
+        service, _, line = self.make_service(
+            unconfigured,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        await service.handle_immediate_query("r1", "U-a")
+        self.assertEqual(
+            line.reply_requests[0][1][0].text, SOURCE_UNCONFIGURED_MESSAGE
+        )
+        self.assertEqual(line.push_requests, [])
+
+        provider = FakeFlightProvider()
+        service, provider, line = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        service._clock = lambda: datetime(
+            2027, 3, 1, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")
+        )
+        await service.handle_immediate_query("r2", "U-a")
+        self.assertEqual(
+            line.reply_requests[0][1][0].text, NO_PUSH_CONTENT_MESSAGE
+        )
+        self.assertEqual(line.push_requests, [])
+        self.assertEqual(provider.plans, [])
+
+    async def test_AC7b_concurrent_same_trip_days_shares_one_search(
+        self,
+    ) -> None:
+        provider = CountingProvider(
             (
                 make_date_result(
                     date(2027, 2, 8),
@@ -1152,17 +1718,204 @@ class DailyRunTests(ServiceTestsBase):
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 8),
         )
-        line.fail_push_request_at = 1
-        with patch("travelbot.service.REPLY_TIMEOUT_SECONDS", 0.0):
-            task = asyncio.create_task(
-                service.handle_immediate_query("reply-token", "user-id")
-            )
-            await asyncio.wait_for(provider.started.wait(), timeout=1)
-            provider.release.set()
-            await asyncio.wait_for(task, timeout=2)
+        first = asyncio.create_task(
+            service.handle_immediate_query("r1", "U-a")
+        )
+        second = asyncio.create_task(
+            service.handle_immediate_query("r2", "U-a")
+        )
+        await asyncio.wait_for(provider.first_started.wait(), timeout=1)
+        for _ in range(20):
+            if len(line.reply_requests) >= 2:
+                break
+            await asyncio.sleep(0)
+        self.assertEqual(len(line.reply_requests), 2)
+        self.assertEqual(
+            [request[1][0].text for request in line.reply_requests],
+            [QUERY_IN_PROGRESS_MESSAGE, QUERY_IN_PROGRESS_MESSAGE],
+        )
+        provider.release_first.set()
+        await asyncio.wait_for(
+            asyncio.gather(first, second), timeout=1
+        )
+        self.assertEqual(provider.calls, 1)
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
         self.assertEqual(len(line.push_requests), 2)
-        self.assertEqual(len(line.pushes), 1)
-        self.assertIn("TPE ⇄ FUK", message_text_content(line.pushes[0][1]))
+        self.assertTrue(
+            all(messages[0].flex is not None for _, messages in line.push_requests)
+        )
+
+    async def test_AC7b_first_failure_allows_waiting_request_to_retry(
+        self,
+    ) -> None:
+        provider = FailOnceProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, _, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        first = asyncio.create_task(
+            service.handle_immediate_query("r1", "U-a")
+        )
+        second = asyncio.create_task(
+            service.handle_immediate_query("r2", "U-a")
+        )
+        await asyncio.wait_for(provider.first_started.wait(), timeout=1)
+        for _ in range(20):
+            if len(line.reply_requests) >= 2:
+                break
+            await asyncio.sleep(0)
+        provider.release_first.set()
+        await asyncio.wait_for(asyncio.gather(first, second), timeout=1)
+        self.assertEqual(provider.calls, 2)
+        self.assertEqual(self.store.search_count(NOW.date()), 2)
+        self.assertEqual(len(line.push_requests), 2)
+        pushed_messages = [messages[0] for _, messages in line.push_requests]
+        self.assertIn(GLOBAL_ERROR_MESSAGE, [m.text for m in pushed_messages])
+        self.assertTrue(any(m.flex is not None for m in pushed_messages))
+
+    async def test_AC7b_quota_stolen_after_both_prechecks_pushes_quota_message(
+        self,
+    ) -> None:
+        provider = FailOnceProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        line = FirstReplyBlockingLineClient()
+        service, _, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            line=line,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+            daily_search_limit=1,
+        )
+        # The first request passes its precheck and blocks on its ACK reply,
+        # before it can claim the single search quota.
+        first = asyncio.create_task(
+            service.handle_immediate_query("r1", "U-a")
+        )
+        await asyncio.wait_for(line.first_reply_started.wait(), timeout=1)
+        second = asyncio.create_task(
+            service.handle_immediate_query("r2", "U-a")
+        )
+        await asyncio.wait_for(provider.first_started.wait(), timeout=1)
+        # The second request's ACK was sent; release the first ACK so both
+        # requests have received ACK before the quota is spent or fails.
+        line.release_first_reply.set()
+        for _ in range(20):
+            if len(line.reply_requests) >= 2:
+                break
+            await asyncio.sleep(0)
+        self.assertEqual(len(line.reply_requests), 2)
+        self.assertEqual(
+            [request[1][0].text for request in line.reply_requests],
+            [QUERY_IN_PROGRESS_MESSAGE, QUERY_IN_PROGRESS_MESSAGE],
+        )
+        provider.release_first.set()
+        await asyncio.wait_for(asyncio.gather(first, second), timeout=1)
+        self.assertEqual(provider.calls, 1)
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(len(line.push_requests), 2)
+        self.assertEqual(
+            {messages[0].text for _, messages in line.push_requests},
+            {GLOBAL_ERROR_MESSAGE, QUOTA_EXHAUSTED_MESSAGE},
+        )
+
+    async def test_AC7c_concurrent_different_trip_days_searches_both(
+        self,
+    ) -> None:
+        provider = GatedPlanProvider(results_for_plan)
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+            line_allowed_user_ids=("U-a", "U-b"),
+        )
+        await service.handle_trip_days_command(
+            "r0", "U-a", "set_trip_days", 8
+        )
+        first = asyncio.create_task(
+            service.handle_immediate_query("r1", "U-a")
+        )
+        await asyncio.wait_for(provider.first_started.wait(), timeout=1)
+        second = asyncio.create_task(
+            service.handle_immediate_query("r2", "U-b")
+        )
+        for _ in range(20):
+            if len(line.reply_requests) >= 2:
+                break
+            await asyncio.sleep(0)
+        provider.release_first.set()
+        await asyncio.wait_for(asyncio.gather(first, second), timeout=1)
+        self.assertEqual(
+            [plan.trip_days for plan in provider.plans], [8, 6]
+        )
+        self.assertEqual(self.store.search_count(NOW.date()), 2)
+        self.assertEqual(len(line.push_requests), 2)
+        self.assertTrue(
+            all(messages[0].flex is not None for _, messages in line.push_requests)
+        )
+
+    async def test_AC7c_cross_midnight_waiting_request_rechecks_date(
+        self,
+    ) -> None:
+        provider = BlockingProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, _, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+        )
+        clock = [
+            datetime(2026, 12, 14, 23, 59, 50, tzinfo=ZoneInfo("Asia/Taipei"))
+        ]
+        service._clock = lambda: clock[0]
+        first = asyncio.create_task(
+            service.handle_immediate_query("r1", "U-a")
+        )
+        await asyncio.wait_for(provider.started.wait(), timeout=1)
+        second = asyncio.create_task(
+            service.handle_immediate_query("r2", "U-a")
+        )
+        for _ in range(20):
+            if len(line.reply_requests) >= 2 and service._search_lock._waiters:
+                break
+            await asyncio.sleep(0)
+        self.assertEqual(len(line.reply_requests), 2)
+        self.assertTrue(service._search_lock._waiters)
+        clock[0] = datetime(
+            2026, 12, 15, 0, 0, 10, tzinfo=ZoneInfo("Asia/Taipei")
+        )
+        provider.release.set()
+        await asyncio.wait_for(asyncio.gather(first, second), timeout=1)
+        self.assertEqual(provider.calls, 2)
+        self.assertEqual(
+            self.store.search_count(date(2026, 12, 14)), 1
+        )
+        self.assertEqual(
+            self.store.search_count(date(2026, 12, 15)), 1
+        )
+        self.assertEqual(len(line.push_requests), 2)
+        self.assertTrue(
+            all(messages[0].flex is not None for _, messages in line.push_requests)
+        )
 
 
 if __name__ == "__main__":

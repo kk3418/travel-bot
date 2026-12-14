@@ -141,7 +141,12 @@ class NotificationStoreTests(unittest.TestCase):
             }
             self.assertEqual(
                 tables,
-                {"schedule_runs", "webhook_events", "source_budget_daily"},
+                {
+                    "schedule_runs",
+                    "webhook_events",
+                    "source_budget_daily",
+                    "user_trip_days",
+                },
             )
             columns = {
                 row[1]
@@ -174,7 +179,12 @@ class NotificationStoreTests(unittest.TestCase):
             }
             self.assertEqual(
                 tables,
-                {"schedule_runs", "webhook_events", "source_budget_daily"},
+                {
+                    "schedule_runs",
+                    "webhook_events",
+                    "source_budget_daily",
+                    "user_trip_days",
+                },
             )
             self.assertEqual(
                 int(
@@ -182,6 +192,99 @@ class NotificationStoreTests(unittest.TestCase):
                 ),
                 2,
             )
+        finally:
+            store.close()
+
+    def test_user_trip_days_persist_and_can_be_cleared(self) -> None:
+        store = self.store()
+        try:
+            self.assertIsNone(store.get_user_trip_days("U-a"))
+            store.set_user_trip_days("U-a", 8, self.now)
+            store.set_user_trip_days("U-b", 12, self.now)
+            self.assertEqual(store.get_user_trip_days("U-a"), 8)
+            self.assertEqual(store.get_user_trip_days("U-b"), 12)
+            store.set_user_trip_days("U-a", 5, self.now)
+            self.assertEqual(store.get_user_trip_days("U-a"), 5)
+            store.clear_user_trip_days("U-a")
+            self.assertIsNone(store.get_user_trip_days("U-a"))
+            self.assertEqual(store.get_user_trip_days("U-b"), 12)
+        finally:
+            store.close()
+        reopened = self.store()
+        try:
+            self.assertIsNone(reopened.get_user_trip_days("U-a"))
+            self.assertEqual(reopened.get_user_trip_days("U-b"), 12)
+        finally:
+            reopened.close()
+
+    def test_user_trip_days_ignores_out_of_range_stored_value(self) -> None:
+        store = self.store()
+        try:
+            with store._lock:
+                store._connection.execute(
+                    "INSERT INTO user_trip_days(user_id, trip_days, updated_at) "
+                    "VALUES ('U-bad', 99, ?)",
+                    (self.now.isoformat(),),
+                )
+            with store._lock:
+                store._connection.execute(
+                    "INSERT INTO user_trip_days(user_id, trip_days, updated_at) "
+                    "VALUES ('U-text', 'not-a-number', ?)",
+                    (self.now.isoformat(),),
+                )
+            with self.assertLogs("travelbot.store", level="WARNING") as logs:
+                self.assertIsNone(store.get_user_trip_days("U-bad"))
+            self.assertTrue(
+                any("invalid stored trip_days" in record.getMessage() for record in logs.records)
+            )
+            with self.assertLogs("travelbot.store", level="WARNING") as logs:
+                self.assertIsNone(store.get_user_trip_days("U-text"))
+            self.assertTrue(
+                any("invalid stored trip_days" in record.getMessage() for record in logs.records)
+            )
+            with self.assertRaises(ValueError):
+                store.set_user_trip_days("U-bad", 61, self.now)
+            with self.assertRaises(ValueError):
+                store.set_user_trip_days("U-bad", True, self.now)
+        finally:
+            store.close()
+
+    def test_existing_v2_database_gains_user_trip_days_without_reset(self) -> None:
+        connection = sqlite3.connect(self.path)
+        with connection:
+            connection.executescript(
+                """
+                CREATE TABLE schedule_runs (
+                    local_date TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE webhook_events (
+                    event_id TEXT PRIMARY KEY,
+                    seen_at TEXT NOT NULL
+                );
+                CREATE TABLE source_budget_daily (
+                    local_date TEXT PRIMARY KEY,
+                    manual_queries INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO schedule_runs VALUES (
+                    '2026-12-14', 'notified', '2026-12-14T09:00:00+08:00'
+                );
+                INSERT INTO source_budget_daily VALUES (
+                    '2026-12-14', 2, '2026-12-14T09:00:00+08:00'
+                );
+                PRAGMA user_version = 2;
+                """
+            )
+        connection.close()
+        store = self.store()
+        try:
+            self.assertEqual(store.schedule_status(date(2026, 12, 14)), "notified")
+            self.assertEqual(store.search_count(date(2026, 12, 14)), 2)
+            self.assertIsNone(store.get_user_trip_days("U-a"))
+            store.set_user_trip_days("U-a", 8, self.now)
+            self.assertEqual(store.get_user_trip_days("U-a"), 8)
         finally:
             store.close()
 

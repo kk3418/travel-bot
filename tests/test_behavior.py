@@ -137,7 +137,14 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             await self._post_event(self._message_event("msg-1", "U-a")), 200
         )
-        await self._wait_until(lambda: len(self.line.reply_requests) == 1)
+        await self._wait_until(
+            lambda: len(self.line.reply_requests) == 1
+            and len(self.line.push_requests) == 1
+        )
+        self.assertEqual(
+            self.line.reply_requests[0][1][0].text,
+            "查詢中，完成後會再傳送結果。",
+        )
         self.assertEqual(len(self.provider.plans), 1)
         self.assertEqual(self.store.search_count(NOW.date()), 1)
 
@@ -146,9 +153,10 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
         )
         await self._wait_until(lambda: len(self.line.reply_requests) == 2)
         self.assertEqual(len(self.provider.plans), 1)
+        self.assertEqual(len(self.line.push_requests), 1)
         self.assertEqual(self.store.search_count(NOW.date()), 1)
 
-        first = self.line.reply_requests[0][1][0]
+        first = self.line.push_requests[0][1][0]
         second = self.line.reply_requests[1][1][0]
         self.assertEqual((first.text, first.flex), (second.text, second.flex))
         for request in self.line.reply_requests:

@@ -6,6 +6,8 @@ import threading
 from datetime import date, datetime
 from pathlib import Path
 
+from .config import MAX_TRIP_DAYS, MIN_TRIP_DAYS
+
 logger = logging.getLogger(__name__)
 
 # This app does not migrate old databases. Bumping the schema version drops
@@ -18,6 +20,7 @@ _KNOWN_TABLES = (
     "webhook_events",
     "source_budget_daily",
     "schedule_route_runs",
+    "user_trip_days",
 )
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schedule_runs (
@@ -32,6 +35,11 @@ CREATE TABLE IF NOT EXISTS webhook_events (
 CREATE TABLE IF NOT EXISTS source_budget_daily (
     local_date TEXT PRIMARY KEY,
     manual_queries INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_trip_days (
+    user_id TEXT PRIMARY KEY,
+    trip_days INTEGER NOT NULL,
     updated_at TEXT NOT NULL
 );
 """
@@ -181,6 +189,60 @@ class NotificationStore:
             """,
             (local_date.isoformat(), now.isoformat()),
         )
+
+    def get_user_trip_days(self, user_id: str) -> int | None:
+        """Return a user's stored trip_days, ignoring invalid rows."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT trip_days FROM user_trip_days WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        raw_value = row["trip_days"]
+        try:
+            value = int(raw_value)
+        except (TypeError, ValueError):
+            value = None
+        if value is None or value < MIN_TRIP_DAYS or value > MAX_TRIP_DAYS:
+            logger.warning(
+                "Ignoring invalid stored trip_days for %s: %r",
+                user_id[:3] + "..." if len(user_id) > 6 else "***",
+                raw_value,
+            )
+            return None
+        return value
+
+    def set_user_trip_days(
+        self, user_id: str, trip_days: int, now: datetime
+    ) -> None:
+        if (
+            isinstance(trip_days, bool)
+            or not isinstance(trip_days, int)
+            or trip_days < MIN_TRIP_DAYS
+            or trip_days > MAX_TRIP_DAYS
+        ):
+            raise ValueError(
+                f"trip_days must be an integer between {MIN_TRIP_DAYS} and {MAX_TRIP_DAYS}."
+            )
+        with self._lock:
+            self._connection.execute(
+                """
+                INSERT INTO user_trip_days(user_id, trip_days, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    trip_days = excluded.trip_days,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, trip_days, now.isoformat()),
+            )
+
+    def clear_user_trip_days(self, user_id: str) -> None:
+        with self._lock:
+            self._connection.execute(
+                "DELETE FROM user_trip_days WHERE user_id = ?",
+                (user_id,),
+            )
 
     def claim_webhook_event(self, event_id: str, now: datetime) -> bool:
         with self._lock:
