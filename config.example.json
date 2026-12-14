@@ -9,5 +9,6 @@
   "date_end": "2027-02-22",
   "trip_days": 6,
   "airlines": ["CI", "BR", "JL", "CX", "JX", "IT"],
+  "daily_search_limit": 10,
   "state_file": "data/travelbot.sqlite3"
 }
