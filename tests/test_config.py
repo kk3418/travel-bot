@@ -139,6 +139,21 @@ class SettingsTests(unittest.TestCase):
             settings = load_settings(write_config(Path(temp_dir), config), environ={})
             self.assertEqual((settings.date_end - settings.date_start).days + 1, 31)
 
+    def test_accepts_override_daily_search_limit_and_defaults_to_ten(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = dict(BASE_CONFIG)
+            self.assertNotIn("daily_search_limit", config)
+            self.assertEqual(
+                load_settings(write_config(root, config), environ={}).daily_search_limit,
+                10,
+            )
+            config["daily_search_limit"] = 20
+            self.assertEqual(
+                load_settings(write_config(root, config), environ={}).daily_search_limit,
+                20,
+            )
+
     def test_rejects_invalid_trip_days(self) -> None:
         for value in (1, 61, 0, -1, "6", True, 6.0):
             with self.subTest(value=value):

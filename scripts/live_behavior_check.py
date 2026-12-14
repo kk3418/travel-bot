@@ -216,12 +216,12 @@ async def run_immediate_live() -> bool:
         fourth.status,
         f"provider_calls={len(provider.plans)}",
     )
-    delivered = [message for _, message in line.replies]
-    if not delivered:
-        delivered = [
-            message for _, message in line.pushes if message.flex is not None
-        ]
-    assert delivered, "immediate query did not record a result"
+    assert len(line.replies) == 1, "immediate query should send one ACK reply"
+    assert line.replies[0][1].text == "查詢中，完成後會再傳送結果。"
+    delivered = [
+        message for _, message in line.pushes if message.flex is not None
+    ]
+    assert delivered, "immediate query did not push a result"
     assert any("TPE ⇄ FUK" in message_text(message) for message in delivered)
     assert second.status == "results"
     assert third.status == "results"

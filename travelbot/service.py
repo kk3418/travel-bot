@@ -33,7 +33,6 @@ QUERY_IN_PROGRESS_MESSAGE = "查詢中，完成後會再傳送結果。"
 NO_PUSH_CONTENT_MESSAGE = "今日無符合條件的推播內容。"
 QUOTA_EXHAUSTED_MESSAGE = "查價額度已用盡，請明天再試。"
 GLOBAL_ERROR_MESSAGE = "查詢暫時無法完成，請稍後再試。"
-REPLY_TIMEOUT_SECONDS = 40
 FAILURE_ANNOTATION_PREFIX = "⚠️ 部分日期查價失敗"
 WELCOME_MESSAGE_TEMPLATE = (
     "歡迎使用機票提醒 bot！\n"
@@ -63,7 +62,7 @@ class TravelBotService:
         self.store = store
         self._clock = clock or (lambda: datetime.now(self.settings.timezone))
         self._search_lock = asyncio.Lock()
-        self._cache: tuple[date, SearchOutcome] | None = None
+        self._cache: dict[tuple[date, int], SearchOutcome] = {}
         self._skip_log_dates: dict[str, date] = {}
 
     def now(self) -> datetime:
@@ -72,23 +71,37 @@ class TravelBotService:
             return current.replace(tzinfo=self.settings.timezone)
         return current.astimezone(self.settings.timezone)
 
-    async def search(self, *, manual: bool = False) -> SearchOutcome:
-        """Search once, reusing the day's cached result when available.
+    def effective_trip_days(self, user_id: str) -> int:
+        stored = self.store.get_user_trip_days(user_id)
+        if stored is not None:
+            return stored
+        return self.settings.trip_days
+
+    async def search(
+        self,
+        *,
+        manual: bool = False,
+        trip_days: int | None = None,
+    ) -> SearchOutcome:
+        """Search once, reusing the day's cached result for the trip_days.
 
         `manual` is kept for callers to express intent; the daily quota is
         shared by scheduled and manual searches and is claimed only on a
-        cache miss.
+        cache miss. Cache entries are keyed by (local date, trip_days).
         """
+        effective_days = self.settings.trip_days if trip_days is None else trip_days
         current = self.now()
         local_date = current.date()
-        cached = self._cached_outcome(local_date)
+        cached = self._cached_outcome(local_date, effective_days)
         if cached is not None:
             return cached
 
         if not self.provider.configured:
             return SearchOutcome(status="unconfigured")
 
-        plan = build_search_plan(self.settings, today=local_date)
+        plan = build_search_plan(
+            self.settings, today=local_date, trip_days=effective_days
+        )
         if not plan.departure_dates:
             return SearchOutcome(status="no_results")
 
@@ -98,10 +111,12 @@ class TravelBotService:
             # always belong to the current local day.
             current = self.now()
             local_date = current.date()
-            cached = self._cached_outcome(local_date)
+            cached = self._cached_outcome(local_date, effective_days)
             if cached is not None:
                 return cached
-            plan = build_search_plan(self.settings, today=local_date)
+            plan = build_search_plan(
+                self.settings, today=local_date, trip_days=effective_days
+            )
             if not plan.departure_dates:
                 return SearchOutcome(status="no_results")
             if not self.provider.configured:
@@ -140,17 +155,16 @@ class TravelBotService:
                 tuple(normalized), max_offers=len(plan.departure_dates)
             )
             if outcome.status == "results":
-                self._cache = (local_date, outcome)
+                self._cache[(local_date, effective_days)] = outcome
             return outcome
 
-    def _cached_outcome(self, local_date: date) -> SearchOutcome | None:
-        if self._cache is None:
-            return None
-        cached_date, outcome = self._cache
-        if cached_date != local_date:
-            self._cache = None
-            return None
-        return outcome
+    def _cached_outcome(
+        self, local_date: date, trip_days: int
+    ) -> SearchOutcome | None:
+        stale = [key for key in self._cache if key[0] != local_date]
+        for key in stale:
+            del self._cache[key]
+        return self._cache.get((local_date, trip_days))
 
     def _log_skip_once(
         self, key: str, local_date: date, message: str, *args: object
@@ -253,49 +267,123 @@ class TravelBotService:
         reply_token: str,
         recipient_id: str,
     ) -> None:
-        search_task = asyncio.create_task(self.search(manual=True))
-        try:
-            outcome = await asyncio.wait_for(
-                asyncio.shield(search_task), timeout=REPLY_TIMEOUT_SECONDS
+        trip_days = self.effective_trip_days(recipient_id)
+        current = self.now()
+        local_date = current.date()
+        cached = self._cached_outcome(local_date, trip_days)
+        if cached is not None:
+            await self._reply_outcome(
+                reply_token, recipient_id, cached
             )
-        except asyncio.TimeoutError:
-            # Reply tokens are short-lived and a 15-date search often exceeds
-            # 40 seconds. Use a push for the ACK; if that fails, keep the
-            # search running and still try to deliver the result.
-            try:
-                await self.line.push(recipient_id, QUERY_IN_PROGRESS_MESSAGE)
-            except LineApiError:
-                logger.warning(
-                    "Immediate-query ACK push failed; continuing search and "
-                    "attempting result delivery."
-                )
-            outcome = await search_task
-            slow_messages = self.format_outcome_messages(outcome)
+            return
+
+        if not self.provider.configured:
+            await self._reply_outcome(
+                reply_token,
+                recipient_id,
+                SearchOutcome(status="unconfigured"),
+            )
+            return
+
+        plan = build_search_plan(
+            self.settings, today=local_date, trip_days=trip_days
+        )
+        if not plan.departure_dates:
+            await self._reply_outcome(
+                reply_token,
+                recipient_id,
+                SearchOutcome(status="no_results"),
+            )
+            return
+
+        if (
+            self.store.search_count(local_date)
+            >= self.settings.daily_search_limit
+        ):
+            await self._reply_outcome(
+                reply_token,
+                recipient_id,
+                SearchOutcome(status="quota_exhausted"),
+            )
+            return
+
+        # This request needs to scrape Google Flights. Acknowledge with the
+        # reply token before starting; the result is delivered by push once
+        # the search finishes.
+        try:
+            await self.line.reply(reply_token, QUERY_IN_PROGRESS_MESSAGE)
+        except LineApiError:
+            logger.warning(
+                "Immediate-query in-progress ACK failed; continuing search "
+                "and attempting result delivery."
+            )
+        outcome = await self.search(manual=True, trip_days=trip_days)
+        messages = self.format_outcome_messages(outcome)
+        await self._push_message_batches(
+            recipient_id,
+            messages,
+            context="immediate query",
+        )
+
+    async def _reply_outcome(
+        self,
+        reply_token: str,
+        recipient_id: str,
+        outcome: SearchOutcome,
+    ) -> None:
+        messages = self.format_outcome_messages(outcome)
+        first_batch = messages[:LINE_MAX_MESSAGE_OBJECTS]
+        try:
+            await self.line.reply_messages(reply_token, first_batch)
+        except LineApiError:
+            logger.exception(
+                "Immediate-query first reply batch failed; attempting push delivery."
+            )
             await self._push_message_batches(
                 recipient_id,
-                slow_messages,
-                context="immediate query",
+                messages,
+                context="immediate query fallback",
+            )
+            return
+        await self._push_message_batches(
+            recipient_id,
+            messages[LINE_MAX_MESSAGE_OBJECTS:],
+            context="immediate query",
+        )
+
+    async def handle_trip_days_command(
+        self,
+        reply_token: str,
+        user_id: str,
+        action: str,
+        trip_days: int | None = None,
+    ) -> None:
+        if action == "set_trip_days":
+            assert trip_days is not None
+            self.store.set_user_trip_days(user_id, trip_days, self.now())
+            message = (
+                f"已將旅遊天數設為 {trip_days} 天"
+                f"（{trip_days} 天 {trip_days - 1} 夜）。"
+            )
+        elif action == "get_trip_days":
+            effective = self.effective_trip_days(user_id)
+            message = (
+                f"目前旅遊天數：{effective} 天"
+                f"（{effective} 天 {effective - 1} 夜）。"
+            )
+        elif action == "reset_trip_days":
+            self.store.clear_user_trip_days(user_id)
+            default_days = self.settings.trip_days
+            message = (
+                f"已重設旅遊天數為 {default_days} 天"
+                f"（{default_days} 天 {default_days - 1} 夜）。"
             )
         else:
-            messages = self.format_outcome_messages(outcome)
-            first_batch = messages[:LINE_MAX_MESSAGE_OBJECTS]
-            try:
-                await self.line.reply_messages(reply_token, first_batch)
-            except LineApiError:
-                logger.exception(
-                    "Immediate-query first reply batch failed; attempting push delivery."
-                )
-                await self._push_message_batches(
-                    recipient_id,
-                    messages,
-                    context="immediate query fallback",
-                )
-                return
-            await self._push_message_batches(
-                recipient_id,
-                messages[LINE_MAX_MESSAGE_OBJECTS:],
-                context="immediate query",
-            )
+            raise ValueError(f"Unknown trip-days action: {action}")
+        try:
+            await self.line.reply(reply_token, message)
+        except LineApiError:
+            logger.warning("Trip-days command reply failed.", exc_info=True)
 
     async def handle_follow(self, reply_token: str) -> None:
         message = WELCOME_MESSAGE_TEMPLATE.format(
@@ -350,7 +438,22 @@ class TravelBotService:
             return RunResult(status="source_unconfigured")
 
         try:
-            outcome = await self.search(manual=not scheduled)
+            groups: dict[int, list[str]] = {}
+            for recipient in recipients:
+                trip_days = self.effective_trip_days(recipient)
+                groups.setdefault(trip_days, []).append(recipient)
+            if len(groups) > 1:
+                return await self._run_grouped_daily_search(
+                    groups,
+                    scheduled=scheduled,
+                    label=label,
+                    finish=finish,
+                )
+
+            trip_days, members = next(iter(groups.items()))
+            outcome = await self.search(
+                manual=not scheduled, trip_days=trip_days
+            )
             if outcome.status == "error":
                 finish("provider_error", self.now())
                 return RunResult(status="provider_error")
@@ -372,7 +475,7 @@ class TravelBotService:
 
             delivered = 0
             failed = 0
-            for recipient in recipients:
+            for recipient in members:
                 pushed = await self._push_message_batches(
                     recipient,
                     messages,
@@ -412,6 +515,110 @@ class TravelBotService:
             logger.exception("Unexpected %s error.", label)
             finish("failed", self.now())
             return RunResult(status="failed")
+
+    async def _run_grouped_daily_search(
+        self,
+        groups: dict[int, list[str]],
+        *,
+        scheduled: bool,
+        label: str,
+        finish: Callable[[str, datetime], None],
+    ) -> RunResult:
+        delivered_users = 0
+        failed_users = 0
+        failed_dates_seen = False
+        delivered_offers = 0
+        failure_kinds: list[str] = []
+
+        for trip_days, members in groups.items():
+            group_label = f"{label} trip_days={trip_days}"
+            try:
+                outcome = await self.search(
+                    manual=not scheduled, trip_days=trip_days
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("%s search failed.", group_label)
+                failure_kinds.append("failed")
+                continue
+
+            if outcome.status == "error":
+                failure_kinds.append("provider_error")
+                continue
+            if outcome.status == "unconfigured":
+                failure_kinds.append("source_unconfigured")
+                continue
+            if outcome.status == "quota_exhausted":
+                failure_kinds.append("quota_exhausted")
+                continue
+            if outcome.status == "no_results":
+                failure_kinds.append("no_matches")
+                continue
+
+            try:
+                messages = self.format_push_messages(outcome)
+            except Exception:
+                logger.exception("%s formatting failed.", group_label)
+                failure_kinds.append("failed")
+                continue
+            if not messages:
+                logger.error(
+                    "%s: no matching fare message fits the LINE message limits.",
+                    group_label,
+                )
+                failure_kinds.append("message_too_long")
+                continue
+
+            group_delivered = 0
+            group_offers = sum(len(message.offers) for message in messages)
+            for recipient in members:
+                try:
+                    pushed = await self._push_message_batches(
+                        recipient,
+                        messages,
+                        context=f"{group_label} -> {_mask_user_id(recipient)}",
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "%s push failed unexpectedly.", group_label
+                    )
+                    pushed = False
+                if pushed:
+                    group_delivered += 1
+                    delivered_users += 1
+                    delivered_offers += group_offers
+                else:
+                    failed_users += 1
+            if group_delivered == 0:
+                failure_kinds.append("delivery_error")
+            elif outcome.failed_dates:
+                failed_dates_seen = True
+
+        if delivered_users > 0:
+            status = (
+                "notified_partial"
+                if failed_users or failure_kinds or failed_dates_seen
+                else "notified"
+            )
+        elif failure_kinds and all(
+            kind == "quota_exhausted" for kind in failure_kinds
+        ):
+            status = "quota_exhausted"
+        elif failure_kinds and all(
+            kind == "no_matches" for kind in failure_kinds
+        ):
+            status = "no_matches"
+        elif failure_kinds and all(
+            kind == "provider_error" for kind in failure_kinds
+        ):
+            status = "provider_error"
+        else:
+            status = "delivery_error"
+        finish(status, self.now())
+        return RunResult(status=status, matches=delivered_offers)
 
     async def _push_message_batches(
         self,

@@ -152,7 +152,9 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replies[0][1].text, SOURCE_UNCONFIGURED_MESSAGE)
         self.assertEqual(self.line.pushes, [])
 
-    async def test_valid_immediate_query_returns_carousel(self) -> None:
+    async def test_AC7_valid_immediate_query_replies_ack_then_pushes_carousel(
+        self,
+    ) -> None:
         settings = make_settings(
             Path(self.temp_dir.name),
             date_start=date(2027, 2, 8),
@@ -215,9 +217,14 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                     },
                 )
             self.assertEqual(response.status_code, 200)
-            await asyncio.wait_for(line.reply_event.wait(), timeout=2)
+            await asyncio.wait_for(line.push_event.wait(), timeout=2)
             self.assertEqual(len(line.reply_requests), 1)
-            message = line.reply_requests[0][1][0]
+            self.assertEqual(
+                line.reply_requests[0][1][0].text,
+                "查詢中，完成後會再傳送結果。",
+            )
+            self.assertEqual(len(line.push_requests), 1)
+            message = line.push_requests[0][1][0]
             self.assertIsNotNone(message.flex)
             self.assertIn("TPE ⇄ FUK", message.text)
         finally:
@@ -414,6 +421,74 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             self.store,
         )
         self.assertEqual(len(self.line.reply_requests), 1)
+
+    async def _send_command(self, event_id: str, user_id: str, text: str) -> None:
+        await _handle_event(
+            {
+                "type": "message",
+                "webhookEventId": event_id,
+                "replyToken": f"{event_id}-reply",
+                "source": {"type": "user", "userId": user_id},
+                "message": {"id": event_id, "type": "text", "text": text},
+            },
+            self.settings,
+            self.app.state.service,
+            self.line,
+            self.store,
+        )
+
+    async def test_AC2_trip_days_commands_set_get_reset_through_webhook(self) -> None:
+        provider = FakeFlightProvider()
+        self.app.state.service.provider = provider
+        await self._send_command("days-set", "U-allowed", "天數 8")
+        self.assertEqual(self.store.get_user_trip_days("U-allowed"), 8)
+        self.assertIn("8 天", self.line.reply_requests[0][1][0].text)
+        await self._send_command("days-get", "U-allowed", "天數")
+        self.assertIn("8 天", self.line.reply_requests[1][1][0].text)
+        await self._send_command("days-reset", "U-allowed", "重設天數")
+        self.assertIn("6 天", self.line.reply_requests[2][1][0].text)
+        self.assertIsNone(self.store.get_user_trip_days("U-allowed"))
+        self.assertEqual(provider.plans, [])
+        self.assertEqual(self.store.search_count(NOW.date()), 0)
+        payload = _message_objects(self.line.reply_requests[0][1])[0]
+        self.assertEqual(
+            payload["quickReply"]["items"][0]["action"]["text"], "立即查詢"
+        )
+
+    async def test_AC2b_invalid_trip_days_replies_error_without_side_effects(
+        self,
+    ) -> None:
+        provider = FakeFlightProvider()
+        self.app.state.service.provider = provider
+        self.store.set_user_trip_days("U-allowed", 8, NOW)
+        invalid_texts = (
+            "天數 1",
+            "天數 61",
+            "天數 abc",
+            "天數 8 9",
+            "重設天數 8",
+        )
+        for index, text in enumerate(invalid_texts):
+            with self.subTest(text=text):
+                await self._send_command(f"invalid-{index}", "U-allowed", text)
+                self.assertEqual(
+                    self.store.get_user_trip_days("U-allowed"), 8
+                )
+                self.assertIn(
+                    "天數", self.line.reply_requests[index][1][0].text
+                )
+        self.assertEqual(len(self.line.reply_requests), len(invalid_texts))
+        self.assertEqual(provider.plans, [])
+        self.assertEqual(self.store.search_count(NOW.date()), 0)
+
+    async def test_AC2b_non_allowlisted_trip_days_command_is_silent(self) -> None:
+        provider = FakeFlightProvider()
+        self.app.state.service.provider = provider
+        await self._send_command("days-other", "U-other", "天數 8")
+        self.assertEqual(self.line.reply_requests, [])
+        self.assertIsNone(self.store.get_user_trip_days("U-other"))
+        self.assertEqual(provider.plans, [])
+        self.assertEqual(self.store.search_count(NOW.date()), 0)
 
     async def test_malformed_immediate_command_gets_usage_without_search(self) -> None:
         provider = FakeFlightProvider()
