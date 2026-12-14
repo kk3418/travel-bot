@@ -589,13 +589,14 @@ class TravelBotService:
                 if pushed:
                     group_delivered += 1
                     delivered_users += 1
-                    delivered_offers += group_offers
                 else:
                     failed_users += 1
             if group_delivered == 0:
                 failure_kinds.append("delivery_error")
-            elif outcome.failed_dates:
-                failed_dates_seen = True
+            else:
+                delivered_offers += group_offers
+                if outcome.failed_dates:
+                    failed_dates_seen = True
 
         if delivered_users > 0:
             status = (

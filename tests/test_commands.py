@@ -61,6 +61,7 @@ class TripDaysCommandTests(unittest.TestCase):
             "天數 +8",
             "天數 8 9",
             "天數 ８",
+            f"天數 {'9' * 5000}",
         ):
             with self.subTest(text=text):
                 with self.assertRaises(CommandError) as raised:

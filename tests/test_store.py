@@ -226,11 +226,26 @@ class NotificationStoreTests(unittest.TestCase):
                     "VALUES ('U-bad', 99, ?)",
                     (self.now.isoformat(),),
                 )
+            with store._lock:
+                store._connection.execute(
+                    "INSERT INTO user_trip_days(user_id, trip_days, updated_at) "
+                    "VALUES ('U-text', 'not-a-number', ?)",
+                    (self.now.isoformat(),),
+                )
             with self.assertLogs("travelbot.store", level="WARNING") as logs:
                 self.assertIsNone(store.get_user_trip_days("U-bad"))
             self.assertTrue(
-                any("out-of-range" in record.getMessage() for record in logs.records)
+                any("invalid stored trip_days" in record.getMessage() for record in logs.records)
             )
+            with self.assertLogs("travelbot.store", level="WARNING") as logs:
+                self.assertIsNone(store.get_user_trip_days("U-text"))
+            self.assertTrue(
+                any("invalid stored trip_days" in record.getMessage() for record in logs.records)
+            )
+            with self.assertRaises(ValueError):
+                store.set_user_trip_days("U-bad", 61, self.now)
+            with self.assertRaises(ValueError):
+                store.set_user_trip_days("U-bad", True, self.now)
         finally:
             store.close()
 

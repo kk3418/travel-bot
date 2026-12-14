@@ -191,7 +191,7 @@ class NotificationStore:
         )
 
     def get_user_trip_days(self, user_id: str) -> int | None:
-        """Return a user's stored trip_days, ignoring out-of-range rows."""
+        """Return a user's stored trip_days, ignoring invalid rows."""
         with self._lock:
             row = self._connection.execute(
                 "SELECT trip_days FROM user_trip_days WHERE user_id = ?",
@@ -199,12 +199,16 @@ class NotificationStore:
             ).fetchone()
         if row is None:
             return None
-        value = int(row["trip_days"])
-        if value < MIN_TRIP_DAYS or value > MAX_TRIP_DAYS:
+        raw_value = row["trip_days"]
+        try:
+            value = int(raw_value)
+        except (TypeError, ValueError):
+            value = None
+        if value is None or value < MIN_TRIP_DAYS or value > MAX_TRIP_DAYS:
             logger.warning(
-                "Ignoring out-of-range stored trip_days for %s: %s",
+                "Ignoring invalid stored trip_days for %s: %r",
                 user_id[:3] + "..." if len(user_id) > 6 else "***",
-                value,
+                raw_value,
             )
             return None
         return value
@@ -212,6 +216,15 @@ class NotificationStore:
     def set_user_trip_days(
         self, user_id: str, trip_days: int, now: datetime
     ) -> None:
+        if (
+            isinstance(trip_days, bool)
+            or not isinstance(trip_days, int)
+            or trip_days < MIN_TRIP_DAYS
+            or trip_days > MAX_TRIP_DAYS
+        ):
+            raise ValueError(
+                f"trip_days must be an integer between {MIN_TRIP_DAYS} and {MAX_TRIP_DAYS}."
+            )
         with self._lock:
             self._connection.execute(
                 """

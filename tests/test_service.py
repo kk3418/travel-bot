@@ -1394,6 +1394,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
         )
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified")
+        self.assertEqual(result.matches, 2)
         self.assertEqual(
             [plan.trip_days for plan in provider.plans], [8, 6]
         )
@@ -1444,6 +1445,60 @@ class GroupedDailyRunTests(ServiceTestsBase):
             "回程 2027-02-15", message_text_content(line.push_requests[0][1][0])
         )
         self.assertEqual(provider.calls, 2)
+
+    async def test_AC6_grouped_push_failure_is_isolated(self) -> None:
+        provider = PlanAwareProvider(results_for_plan)
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+            line_allowed_user_ids=("U-a", "U-b", "U-c"),
+        )
+        await service.handle_trip_days_command(
+            "r0", "U-a", "set_trip_days", 8
+        )
+        await service.handle_trip_days_command(
+            "r1", "U-c", "set_trip_days", 8
+        )
+        line.fail_push_request_at = 1
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified_partial")
+        self.assertEqual(result.matches, 2)
+        self.assertEqual(
+            self.store.schedule_status(NOW.date()), "notified_partial"
+        )
+        self.assertEqual(
+            [recipient for recipient, _ in line.push_requests],
+            ["U-a", "U-c", "U-b"],
+        )
+        self.assertEqual(
+            [recipient for recipient, _ in line.pushes], ["U-c", "U-b"]
+        )
+
+    async def test_AC6_one_group_success_and_another_quota_exhausted(
+        self,
+    ) -> None:
+        provider = PlanAwareProvider(results_for_plan)
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 8),
+            daily_search_limit=1,
+            line_allowed_user_ids=("U-a", "U-b"),
+        )
+        await service.handle_trip_days_command(
+            "r0", "U-a", "set_trip_days", 8
+        )
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified_partial")
+        self.assertEqual(result.matches, 1)
+        self.assertEqual(
+            self.store.schedule_status(NOW.date()), "notified_partial"
+        )
+        self.assertEqual([plan.trip_days for plan in provider.plans], [8])
+        self.assertEqual(
+            [recipient for recipient, _ in line.push_requests], ["U-a"]
+        )
 
     async def test_AC6_all_groups_quota_exhausted_does_not_push(self) -> None:
         provider = PlanAwareProvider(results_for_plan)

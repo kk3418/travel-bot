@@ -64,7 +64,12 @@ def parse_trip_days_command(text: str) -> tuple[str, int | None] | None:
         return ("get_trip_days", None)
     if len(parts) != 2 or not _DIGITS.fullmatch(parts[1]):
         raise CommandError(INVALID_TRIP_DAYS_MESSAGE)
-    value = int(parts[1])
+    # Reject huge digit strings before int() so Python's int-string conversion
+    # limit cannot turn a malformed command into an unhandled ValueError.
+    digits = parts[1].lstrip("0") or "0"
+    if len(digits) > len(str(MAX_TRIP_DAYS)):
+        raise CommandError(INVALID_TRIP_DAYS_MESSAGE)
+    value = int(digits)
     if value < MIN_TRIP_DAYS or value > MAX_TRIP_DAYS:
         raise CommandError(INVALID_TRIP_DAYS_MESSAGE)
     return ("set_trip_days", value)
