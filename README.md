@@ -62,6 +62,8 @@ LINE_ALLOWED_USER_IDS=Uxxxxxxxx,Uyyyyyyyy
 - 未設定或空白時，依序 fallback 到 `LINE_ALLOWED_USER_ID`、`LINE_USER_ID`（舊的單人設定）。
 - 名單為空時 fail closed：服務可以啟動，但不會回覆訊息，也不會推播。
 - 名單內所有人共用同一份 `config.json` 搜尋條件；本次沒有個人化設定。
+- 新名單要包含原本的推播使用者。若舊的 `LINE_USER_ID`（推播對象）與 `LINE_ALLOWED_USER_ID`（指令對象）不同，只放指令使用者會讓每日推播改送到另一個人；必要時把兩者都放進 `LINE_ALLOWED_USER_IDS`。
+- 名單為空或 LINE 未設定時，排程不會 claim 當日 schedule slot，也不會寫 `schedule_runs`；修正設定後，30 秒一次的 catch-up 會補跑。這種情況只看得到 log warning，DB 不會有 `no_recipients`／`line_unconfigured` 狀態列。
 - LINE 官方帳號的 push 訊息額度以收件人數計算；allowlist 目前預期 2～3 人，請確認你的 LINE 方案足夠每日推播。
 
 ## 本機啟動
