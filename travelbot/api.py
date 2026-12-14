@@ -1,25 +1,43 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, Callable
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 
 from .config import Settings
 from .fast_flights_provider import FastFlightsProvider
 from .line import HttpLineClient, LineApiError, LineClient, verify_signature
+from .models import FlightOffer, SearchOutcome
 from .provider import FlightProvider
 from .scheduler import DailyScheduler
-from .service import TravelBotService
+from .service import (
+    GLOBAL_ERROR_MESSAGE,
+    QUOTA_EXHAUSTED_MESSAGE,
+    SOURCE_UNCONFIGURED_MESSAGE,
+    TravelBotService,
+)
 from .store import NotificationStore
 
 logger = logging.getLogger(__name__)
 MAX_WEBHOOK_BODY_BYTES = 1_000_000
+
+QUERY_TOKEN_UNCONFIGURED_MESSAGE = (
+    "HTTP 查詢未設定 token；請在 .env 設定 HTTP_QUERY_TOKEN 後重啟服務。"
+)
+QUERY_NO_RESULTS_MESSAGE = "目前沒有可查詢的出發日期。"
+QUERY_STATUS_MESSAGES = {
+    "quota_exhausted": QUOTA_EXHAUSTED_MESSAGE,
+    "unconfigured": SOURCE_UNCONFIGURED_MESSAGE,
+    "no_results": QUERY_NO_RESULTS_MESSAGE,
+    "error": GLOBAL_ERROR_MESSAGE,
+}
 
 
 def create_app(
@@ -111,7 +129,73 @@ def create_app(
             task.add_done_callback(background_tasks.discard)
         return JSONResponse({"status": "ok"})
 
+    @app.get("/query")
+    async def query(authorization: str | None = Header(default=None)) -> JSONResponse:
+        """JSON query endpoint for non-LINE clients (Apple Shortcuts et al.).
+
+        The token is always required, even for loopback callers, because the
+        public ngrok tunnel forwards remote traffic that this process cannot
+        distinguish from local traffic. Empty HTTP_QUERY_TOKEN fails closed.
+        """
+        if not settings.query_token:
+            return JSONResponse(
+                {"error": QUERY_TOKEN_UNCONFIGURED_MESSAGE}, status_code=503
+            )
+        if not _authorized(authorization, settings.query_token):
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        outcome = await service.search(manual=True)
+        return JSONResponse(_serialize_outcome(outcome))
+
     return app
+
+
+def _authorized(authorization: str | None, token: str) -> bool:
+    """Constant-time check of an ``Authorization: Bearer <token>`` header."""
+    if not authorization:
+        return False
+    scheme, _, value = authorization.partition(" ")
+    if scheme.lower() != "bearer":
+        return False
+    return hmac.compare_digest(
+        value.strip().encode("utf-8"), token.encode("utf-8")
+    )
+
+
+def _serialize_offer(offer: FlightOffer) -> dict[str, object]:
+    return {
+        "origin": offer.origin,
+        "destination": offer.destination,
+        "departure_date": offer.departure_date.isoformat(),
+        "return_date": offer.return_date.isoformat(),
+        "airline": offer.airline,
+        "airline_code": offer.airline_code,
+        "departure_time": offer.departure_time.isoformat(),
+        "arrival_time": offer.arrival_time.isoformat(),
+        "duration_minutes": offer.duration_minutes,
+        "total_price_twd": offer.total_price_twd,
+        "booking_url": offer.booking_url,
+        "source": offer.source,
+        "queried_at": offer.queried_at.isoformat(),
+    }
+
+
+def _serialize_outcome(outcome: SearchOutcome) -> dict[str, object]:
+    """One JSON body for every search outcome.
+
+    Dates that appear neither in ``offers`` nor in ``failed_dates`` were
+    searched successfully but had no qualifying flight.
+    """
+    payload: dict[str, object] = {
+        "status": outcome.status,
+        "offers": [_serialize_offer(offer) for offer in outcome.offers],
+        "failed_dates": [failed.isoformat() for failed in outcome.failed_dates],
+    }
+    message = QUERY_STATUS_MESSAGES.get(outcome.status)
+    if message is not None:
+        payload["message"] = message
+    if outcome.error_message:
+        payload["error_message"] = outcome.error_message
+    return payload
 
 
 async def _handle_event(
