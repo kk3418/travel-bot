@@ -112,7 +112,7 @@ class QueryEndpointBehaviorTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_http_second_query_hits_cache(self) -> None:
         first = await self.client.get("/query")
         second = await self.client.get("/query")
-        self.assertEqual(first.json(), second.json())
+        self.assertEqual(first.content, second.content)
         self.assertEqual(len(self.provider.plans), 1)
 
     async def test_real_http_rejects_bad_token_before_searching(self) -> None:

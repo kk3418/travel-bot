@@ -147,6 +147,7 @@ fast-flights 的真實網路呼叫不在 unit test 內；需要時另外做 live
 ## 已知限制
 
 - 當日快取只存在記憶體；服務重啟後同一天可能重新查詢，結果可能與重啟前不同。
+- 只有成功的搜尋結果會進當日快取；查詢失敗（`error`）或查無符合航班（`no_results`）不會快取，同一天每次重試都會重新搜尋並計入 `daily_search_limit`。HTTP 端點讓重試變得更容易，失敗的日子裡請避免連續重試把額度燒完。
 - 快取與查詢鎖只在單一 service process 內有效；請維持單一 uvicorn process，不要使用多 worker。
 - Google Flights 可能以驗證頁限流，這是外部來源風險，不是程式錯誤。
 - 多使用者每日推播會按收件人數消耗 LINE push 額度；額度用盡時該次推播會失敗。

@@ -103,7 +103,7 @@ class QueryApiTests(unittest.IsolatedAsyncioTestCase):
         second = await self.client.get("/query", headers=self._auth_headers())
         self.assertEqual(first.status_code, 200)
         self.assertEqual(second.status_code, 200)
-        self.assertEqual(first.json(), second.json())
+        self.assertEqual(first.content, second.content)
         self.assertEqual(len(self.provider.plans), 1)
 
     async def test_ac3_quota_exhausted_returns_status_without_search(self) -> None:
@@ -211,6 +211,20 @@ class QueryApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload["offers"], [])
         finally:
             store.close()
+
+    async def test_ac4_rejection_is_logged(self) -> None:
+        with self.assertLogs("travelbot.api", level="WARNING") as logs:
+            response = await self.client.get(
+                "/query", headers={"Authorization": "Bearer wrong"}
+            )
+        self.assertEqual(response.status_code, 401)
+        self.assertTrue(any("/query" in line for line in logs.output))
+
+    async def test_docs_and_openapi_are_disabled(self) -> None:
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            with self.subTest(path=path):
+                response = await self.client.get(path)
+                self.assertEqual(response.status_code, 404)
 
     async def test_query_does_not_send_line_messages(self) -> None:
         await self.client.get("/query", headers=self._auth_headers())

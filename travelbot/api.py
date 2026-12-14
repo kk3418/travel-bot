@@ -31,7 +31,7 @@ MAX_WEBHOOK_BODY_BYTES = 1_000_000
 QUERY_TOKEN_UNCONFIGURED_MESSAGE = (
     "HTTP 查詢未設定 token；請在 .env 設定 HTTP_QUERY_TOKEN 後重啟服務。"
 )
-QUERY_NO_RESULTS_MESSAGE = "目前沒有可查詢的出發日期。"
+QUERY_NO_RESULTS_MESSAGE = "查無符合條件的機票。"
 QUERY_STATUS_MESSAGES = {
     "quota_exhausted": QUOTA_EXHAUSTED_MESSAGE,
     "unconfigured": SOURCE_UNCONFIGURED_MESSAGE,
@@ -78,7 +78,14 @@ def create_app(
             await close_line()
         notification_store.close()
 
-    app = FastAPI(title="Travel Bot", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(
+        title="Travel Bot",
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     app.state.settings = settings
     app.state.service = service
     app.state.store = notification_store
@@ -142,6 +149,10 @@ def create_app(
                 {"error": QUERY_TOKEN_UNCONFIGURED_MESSAGE}, status_code=503
             )
         if not _authorized(authorization, settings.query_token):
+            # The endpoint is reachable from the public ngrok domain, so
+            # rejected attempts are worth a log line for operational
+            # visibility. The attacker-supplied value is never logged.
+            logger.warning("Rejected an unauthorized /query request.")
             return JSONResponse({"error": "unauthorized"}, status_code=401)
         outcome = await service.search(manual=True)
         return JSONResponse(_serialize_outcome(outcome))
