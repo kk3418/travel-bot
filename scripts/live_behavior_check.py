@@ -8,7 +8,8 @@ Flights endpoint. Run it from the repo root after installing dependencies:
 
 It creates a temp config and SQLite database, runs one 15-date daily search,
 checks the recorded LINE payloads for two allowlisted users, and verifies the
-same-day cache without sending a real LINE message.
+same-day cache without sending a real LINE message. The query-endpoint check
+serves the same pipeline over a real HTTP socket with the real provider.
 """
 
 from __future__ import annotations
@@ -16,10 +17,15 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+import time
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import httpx
+import uvicorn
+
+from travelbot.api import create_app
 from travelbot.config import ConfigurationError, load_settings
 from travelbot.fast_flights_provider import FastFlightsProvider
 from travelbot.line import _message_objects
@@ -277,12 +283,108 @@ def run_invalid_config() -> bool:
     return True
 
 
+async def run_query_live() -> bool:
+    """Serve GET /query on a real socket with the real Google provider.
+
+    The LINE client stays a recorder, the store is a temp SQLite file, and
+    the query token is set only for this check, so nothing reaches the
+    production service or a real LINE user.
+    """
+    token = "live-query-token-check"
+    with tempfile.TemporaryDirectory() as temp_dir:
+        root = Path(temp_dir)
+        settings = load_settings(
+            write_config(root),
+            environ={
+                "LINE_ALLOWED_USER_IDS": "U-a,U-b",
+                "HTTP_QUERY_TOKEN": token,
+            },
+        )
+        store = NotificationStore(settings.state_path)
+        provider = RecordingProvider(
+            FastFlightsProvider(
+                request_interval_seconds=1.5,
+                retry_delay_seconds=3.0,
+                max_attempts=2,
+            )
+        )
+        line = RecordingLine()
+        app = create_app(
+            settings,
+            provider=provider,
+            line_client=line,
+            store=store,
+            start_scheduler=False,
+        )
+        config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
+        server = uvicorn.Server(config)
+        server_task = asyncio.create_task(server.serve())
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + 10.0
+        while not server.started:
+            if loop.time() > deadline:
+                raise AssertionError("uvicorn did not start within timeout")
+            await asyncio.sleep(0.02)
+        port = server.servers[0].sockets[0].getsockname()[1]
+        try:
+            auth_headers = {"Authorization": f"Bearer {token}"}
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{port}", timeout=180.0
+            ) as client:
+                rejected = await client.get("/query")
+                started = time.perf_counter()
+                first = await client.get("/query", headers=auth_headers)
+                cold_seconds = time.perf_counter() - started
+                second = await client.get("/query", headers=auth_headers)
+        finally:
+            server.should_exit = True
+            await server_task
+            store.close()
+
+    assert rejected.status_code == 401, rejected.status_code
+    assert first.status_code == 200, first.status_code
+    assert second.status_code == 200, second.status_code
+    payload = first.json()
+    status = payload["status"]
+    assert status in {
+        "results",
+        "no_results",
+        "quota_exhausted",
+        "unconfigured",
+        "error",
+    }, status
+    assert first.json() == second.json(), "same-day cache should be identical"
+    assert len(provider.plans) == 1, "second query should hit the cache"
+    assert line.replies == [] and line.pushes == []
+    offers = payload["offers"]
+    for offer in offers:
+        date.fromisoformat(offer["departure_date"])
+        date.fromisoformat(offer["return_date"])
+        assert isinstance(offer["total_price_twd"], int)
+        assert offer["airline_code"]
+    print(
+        f"query-live: status={status} offers={len(offers)} "
+        f"failed_dates={len(payload['failed_dates'])} "
+        f"cold_seconds={cold_seconds:.1f} provider_calls={len(provider.plans)}"
+    )
+    if offers:
+        cheapest = min(offers, key=lambda offer: offer["total_price_twd"])
+        print(
+            "  cheapest:",
+            cheapest["departure_date"],
+            cheapest["airline"],
+            f"NT${cheapest['total_price_twd']:,}",
+        )
+    return True
+
+
 async def main() -> int:
     checks = []
     checks.append(("daily-live", await run_daily_live()))
     checks.append(("immediate-live", await run_immediate_live()))
     checks.append(("past-dates", await run_past_dates_live()))
     checks.append(("invalid-config", run_invalid_config()))
+    checks.append(("query-live", await run_query_live()))
     print("\nchecks:")
     for name, ok in checks:
         print(f"  {name}: {'PASS' if ok else 'FAIL'}")
