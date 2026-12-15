@@ -63,7 +63,7 @@ class LineApiClientTests(unittest.IsolatedAsyncioTestCase):
                         "action": {
                             "type": "message",
                             "label": "立即查詢",
-                            "text": "立即查詢",
+                            "text": "/查詢",
                         },
                     }
                 ],
@@ -132,7 +132,7 @@ class LineApiClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["messages"][0]["contents"], carousel)
         self.assertEqual(
             payload["messages"][0]["quickReply"]["items"][0]["action"]["text"],
-            "立即查詢",
+            "/查詢",
         )
 
     async def test_overlong_flex_alt_text_is_rejected_not_silently_truncated(self) -> None:

@@ -2,18 +2,31 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Callable
 
-from .commands import IMMEDIATE_QUERY_COMMAND
+from .commands import SlashCommand
 from .config import Settings
 from .constants import (
     CAROUSEL_MAX_PAGES,
     LINE_MAX_MESSAGE_OBJECTS,
     LINE_MAX_URI_CHARS,
 )
-from .models import DateSearchResult, OutboundMessage, SearchOutcome
+from .criteria import (
+    SearchValidationError,
+    default_criteria,
+    normalize_destination,
+    resolve_criteria,
+    validate_criteria,
+)
+from .models import (
+    DateSearchResult,
+    OutboundMessage,
+    SearchCriteria,
+    SearchOutcome,
+    UserSearchSettings,
+)
 from .pricing import (
     OVERSIZED_OFFER_WARNING,
     build_offer_bubble,
@@ -37,7 +50,12 @@ FAILURE_ANNOTATION_PREFIX = "⚠️ 部分日期查價失敗"
 WELCOME_MESSAGE_TEMPLATE = (
     "歡迎使用機票提醒 bot！\n"
     "目前航線：{origin} ⇄ {destination}\n"
-    "傳送「" + IMMEDIATE_QUERY_COMMAND + "」或點下方按鈕，即可查詢。"
+    "可用指令：\n"
+    "/查詢 — 立即查詢目前設定\n"
+    "/目的地 [3碼IATA] — 查看或設定目的地\n"
+    "/天數 [N] — 查看或設定旅遊天數\n"
+    "/日期 [開始] [結束] — 查看或設定搜索日期區間\n"
+    "/重設 — 清除個人設定，回復預設"
 )
 
 
@@ -62,7 +80,7 @@ class TravelBotService:
         self.store = store
         self._clock = clock or (lambda: datetime.now(self.settings.timezone))
         self._search_lock = asyncio.Lock()
-        self._cache: dict[tuple[date, int], SearchOutcome] = {}
+        self._cache: dict[tuple[object, ...], SearchOutcome] = {}
         self._skip_log_dates: dict[str, date] = {}
 
     def now(self) -> datetime:
@@ -71,52 +89,82 @@ class TravelBotService:
             return current.replace(tzinfo=self.settings.timezone)
         return current.astimezone(self.settings.timezone)
 
+    def get_user_search_settings(self, user_id: str) -> UserSearchSettings:
+        return self.store.get_user_search_settings(user_id)
+
+    def effective_criteria(
+        self, user_id: str, *, today: date | None = None
+    ) -> SearchCriteria:
+        local_today = today or self.now().date()
+        try:
+            return resolve_criteria(
+                self.settings,
+                self.store.get_user_search_settings(user_id),
+                today=local_today,
+            )
+        except SearchValidationError as error:
+            logger.warning(
+                "Stored settings for %s are invalid (%s); using config defaults.",
+                _mask_user_id(user_id),
+                error,
+            )
+            return default_criteria(self.settings, today=local_today)
+
     def effective_trip_days(self, user_id: str) -> int:
-        stored = self.store.get_user_trip_days(user_id)
-        if stored is not None:
-            return stored
-        return self.settings.trip_days
+        return self.effective_criteria(user_id).trip_days
+
+    def default_criteria_for_day(self, *, today: date | None = None) -> SearchCriteria:
+        local_today = today or self.now().date()
+        return default_criteria(self.settings, today=local_today)
 
     async def search(
         self,
         *,
         manual: bool = False,
-        trip_days: int | None = None,
+        criteria: SearchCriteria | None = None,
+        criteria_factory: Callable[[date], SearchCriteria] | None = None,
     ) -> SearchOutcome:
-        """Search once, reusing the day's cached result for the trip_days.
+        """Search once, reusing the day's cached result for the criteria.
 
         `manual` is kept for callers to express intent; the daily quota is
-        shared by scheduled and manual searches and is claimed only on a
-        cache miss. Cache entries are keyed by (local date, trip_days).
+        shared by scheduled, manual, and HTTP searches and is claimed only on
+        a cache miss. Cache entries are keyed by (local date, full criteria).
         """
-        effective_days = self.settings.trip_days if trip_days is None else trip_days
+        def resolve_for(today: date) -> SearchCriteria:
+            if criteria_factory is not None:
+                resolved = criteria_factory(today)
+            elif criteria is not None:
+                resolved = criteria
+            else:
+                resolved = self.default_criteria_for_day(today=today)
+            validate_criteria(resolved)
+            return resolved
+
         current = self.now()
         local_date = current.date()
-        cached = self._cached_outcome(local_date, effective_days)
+        effective = resolve_for(local_date)
+        cached = self._cached_outcome(local_date, effective)
         if cached is not None:
             return cached
 
         if not self.provider.configured:
             return SearchOutcome(status="unconfigured")
 
-        plan = build_search_plan(
-            self.settings, today=local_date, trip_days=effective_days
-        )
+        plan = build_search_plan(self.settings, effective, today=local_date)
         if not plan.departure_dates:
             return SearchOutcome(status="no_results")
 
         async with self._search_lock:
             # A long search can cross midnight while this request waits for
-            # the lock. Recompute the date and plan so the cache and quota
-            # always belong to the current local day.
+            # the lock. Recompute the date, dynamic default criteria, and plan
+            # so the cache and quota always belong to the current local day.
             current = self.now()
             local_date = current.date()
-            cached = self._cached_outcome(local_date, effective_days)
+            effective = resolve_for(local_date)
+            cached = self._cached_outcome(local_date, effective)
             if cached is not None:
                 return cached
-            plan = build_search_plan(
-                self.settings, today=local_date, trip_days=effective_days
-            )
+            plan = build_search_plan(self.settings, effective, today=local_date)
             if not plan.departure_dates:
                 return SearchOutcome(status="no_results")
             if not self.provider.configured:
@@ -155,16 +203,22 @@ class TravelBotService:
                 tuple(normalized), max_offers=len(plan.departure_dates)
             )
             if outcome.status == "results":
-                self._cache[(local_date, effective_days)] = outcome
+                self._cache[self._cache_key(local_date, effective)] = outcome
             return outcome
 
+    @staticmethod
+    def _cache_key(
+        local_date: date, criteria: SearchCriteria
+    ) -> tuple[object, ...]:
+        return (local_date, *criteria.as_key())
+
     def _cached_outcome(
-        self, local_date: date, trip_days: int
+        self, local_date: date, criteria: SearchCriteria
     ) -> SearchOutcome | None:
         stale = [key for key in self._cache if key[0] != local_date]
         for key in stale:
             del self._cache[key]
-        return self._cache.get((local_date, trip_days))
+        return self._cache.get(self._cache_key(local_date, criteria))
 
     def _log_skip_once(
         self, key: str, local_date: date, message: str, *args: object
@@ -267,10 +321,13 @@ class TravelBotService:
         reply_token: str,
         recipient_id: str,
     ) -> None:
-        trip_days = self.effective_trip_days(recipient_id)
+        criteria_factory = lambda today: self.effective_criteria(
+            recipient_id, today=today
+        )
         current = self.now()
         local_date = current.date()
-        cached = self._cached_outcome(local_date, trip_days)
+        criteria = criteria_factory(local_date)
+        cached = self._cached_outcome(local_date, criteria)
         if cached is not None:
             await self._reply_outcome(
                 reply_token, recipient_id, cached
@@ -285,9 +342,7 @@ class TravelBotService:
             )
             return
 
-        plan = build_search_plan(
-            self.settings, today=local_date, trip_days=trip_days
-        )
+        plan = build_search_plan(self.settings, criteria, today=local_date)
         if not plan.departure_dates:
             await self._reply_outcome(
                 reply_token,
@@ -317,7 +372,9 @@ class TravelBotService:
                 "Immediate-query in-progress ACK failed; continuing search "
                 "and attempting result delivery."
             )
-        outcome = await self.search(manual=True, trip_days=trip_days)
+        outcome = await self.search(
+            manual=True, criteria_factory=criteria_factory
+        )
         messages = self.format_outcome_messages(outcome)
         await self._push_message_batches(
             recipient_id,
@@ -351,39 +408,110 @@ class TravelBotService:
             context="immediate query",
         )
 
-    async def handle_trip_days_command(
+    async def handle_search_command(
         self,
         reply_token: str,
         user_id: str,
-        action: str,
-        trip_days: int | None = None,
+        command: SlashCommand,
     ) -> None:
-        if action == "set_trip_days":
-            assert trip_days is not None
-            self.store.set_user_trip_days(user_id, trip_days, self.now())
-            message = (
-                f"已將旅遊天數設為 {trip_days} 天"
-                f"（{trip_days} 天 {trip_days - 1} 夜）。"
+        """Handle setting/display slash commands without searching."""
+        action = command.action
+        try:
+            today = self.now().date()
+            current_settings = self.store.get_user_search_settings(user_id)
+            criteria = resolve_criteria(
+                self.settings, current_settings, today=today
             )
-        elif action == "get_trip_days":
-            effective = self.effective_trip_days(user_id)
-            message = (
-                f"目前旅遊天數：{effective} 天"
-                f"（{effective} 天 {effective - 1} 夜）。"
-            )
-        elif action == "reset_trip_days":
-            self.store.clear_user_trip_days(user_id)
-            default_days = self.settings.trip_days
-            message = (
-                f"已重設旅遊天數為 {default_days} 天"
-                f"（{default_days} 天 {default_days - 1} 夜）。"
-            )
-        else:
-            raise ValueError(f"Unknown trip-days action: {action}")
+            if action == "get_destination":
+                message = (
+                    f"目前旅遊目的地：{criteria.destination}"
+                    f"（出發地：{criteria.origin}）。"
+                )
+            elif action == "set_destination":
+                destination = normalize_destination(
+                    command.destination or "", origin=self.settings.origin
+                )
+                candidate = replace(current_settings, destination=destination)
+                criteria = resolve_criteria(
+                    self.settings, candidate, today=today
+                )
+                self.store.save_user_search_settings(
+                    user_id, candidate, self.now()
+                )
+                message = (
+                    f"已將旅遊目的地設為 {criteria.destination}"
+                    f"（{criteria.origin} ⇄ {criteria.destination}）。"
+                )
+            elif action == "get_trip_days":
+                message = (
+                    f"目前旅遊天數：{criteria.trip_days} 天"
+                    f"（{criteria.trip_days} 天 {criteria.trip_days - 1} 夜）。"
+                )
+            elif action == "set_trip_days":
+                if command.trip_days is None:
+                    raise ValueError("Missing trip_days value.")
+                candidate = replace(
+                    current_settings, trip_days=command.trip_days
+                )
+                criteria = resolve_criteria(
+                    self.settings, candidate, today=today
+                )
+                self.store.save_user_search_settings(
+                    user_id, candidate, self.now()
+                )
+                message = (
+                    f"已將旅遊天數設為 {criteria.trip_days} 天"
+                    f"（{criteria.trip_days} 天 {criteria.trip_days - 1} 夜）。"
+                )
+            elif action == "get_dates":
+                message = (
+                    f"目前搜索日期：{criteria.date_start.isoformat()}～"
+                    f"{criteria.date_end.isoformat()}"
+                    f"（共 {criteria.search_days} 天）。"
+                )
+            elif action == "set_dates":
+                if command.date_start is None or command.date_end is None:
+                    raise ValueError("Missing date range values.")
+                candidate = replace(
+                    current_settings,
+                    date_start=command.date_start,
+                    date_end=command.date_end,
+                )
+                criteria = resolve_criteria(
+                    self.settings, candidate, today=today
+                )
+                self.store.save_user_search_settings(
+                    user_id, candidate, self.now()
+                )
+                message = (
+                    f"已將搜索日期設為 {criteria.date_start.isoformat()}～"
+                    f"{criteria.date_end.isoformat()}"
+                    f"（共 {criteria.search_days} 天）。"
+                )
+            elif action == "reset":
+                self.store.clear_user_search_settings(user_id)
+                criteria = resolve_criteria(
+                    self.settings,
+                    UserSearchSettings(),
+                    today=today,
+                )
+                message = (
+                    "已重設個人設定。\n"
+                    f"目的地：{criteria.destination}\n"
+                    f"旅遊天數：{criteria.trip_days} 天"
+                    f"（{criteria.trip_days} 天 {criteria.trip_days - 1} 夜）\n"
+                    f"搜索日期：{criteria.date_start.isoformat()}～"
+                    f"{criteria.date_end.isoformat()}"
+                    f"（共 {criteria.search_days} 天）"
+                )
+            else:
+                raise ValueError(f"Unknown slash command action: {action}")
+        except SearchValidationError as error:
+            message = str(error)
         try:
             await self.line.reply(reply_token, message)
         except LineApiError:
-            logger.warning("Trip-days command reply failed.", exc_info=True)
+            logger.warning("Search command reply failed.", exc_info=True)
 
     async def handle_follow(self, reply_token: str) -> None:
         message = WELCOME_MESSAGE_TEMPLATE.format(
@@ -438,10 +566,19 @@ class TravelBotService:
             return RunResult(status="source_unconfigured")
 
         try:
-            groups: dict[int, list[str]] = {}
+            groups: dict[
+                tuple[str, str, date, date, int],
+                tuple[SearchCriteria, list[str]],
+            ] = {}
             for recipient in recipients:
-                trip_days = self.effective_trip_days(recipient)
-                groups.setdefault(trip_days, []).append(recipient)
+                criteria = self.effective_criteria(
+                    recipient, today=local_date
+                )
+                key = criteria.as_key()
+                if key in groups:
+                    groups[key][1].append(recipient)
+                else:
+                    groups[key] = (criteria, [recipient])
             if len(groups) > 1:
                 return await self._run_grouped_daily_search(
                     groups,
@@ -450,9 +587,9 @@ class TravelBotService:
                     finish=finish,
                 )
 
-            trip_days, members = next(iter(groups.items()))
+            criteria, members = next(iter(groups.values()))
             outcome = await self.search(
-                manual=not scheduled, trip_days=trip_days
+                manual=not scheduled, criteria=criteria
             )
             if outcome.status == "error":
                 finish("provider_error", self.now())
@@ -518,7 +655,10 @@ class TravelBotService:
 
     async def _run_grouped_daily_search(
         self,
-        groups: dict[int, list[str]],
+        groups: dict[
+            tuple[str, str, date, date, int],
+            tuple[SearchCriteria, list[str]],
+        ],
         *,
         scheduled: bool,
         label: str,
@@ -530,11 +670,15 @@ class TravelBotService:
         delivered_offers = 0
         failure_kinds: list[str] = []
 
-        for trip_days, members in groups.items():
-            group_label = f"{label} trip_days={trip_days}"
+        for criteria, members in groups.values():
+            group_label = (
+                f"{label} {criteria.destination} "
+                f"{criteria.date_start.isoformat()}..{criteria.date_end.isoformat()} "
+                f"trip_days={criteria.trip_days}"
+            )
             try:
                 outcome = await self.search(
-                    manual=not scheduled, trip_days=trip_days
+                    manual=not scheduled, criteria=criteria
                 )
             except asyncio.CancelledError:
                 raise

@@ -22,7 +22,7 @@ from travelbot.api import (
     _serialize_outcome,
     create_app,
 )
-from travelbot.models import SearchOutcome
+from travelbot.models import SearchOutcome, UserSearchSettings
 from travelbot.service import (
     GLOBAL_ERROR_MESSAGE,
     QUOTA_EXHAUSTED_MESSAGE,
@@ -33,16 +33,30 @@ from travelbot.store import NotificationStore
 
 NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 TOKEN = "test-query-token-0123456789abcdef"
-DEPARTURE_DATES = tuple(date(2027, 2, 8) + timedelta(days=i) for i in range(15))
+QUERY_PATH = "/explore-flights-price"
+DEFAULT_START = date(2027, 1, 14)
+DEFAULT_DEPARTURES = tuple(
+    DEFAULT_START + timedelta(days=i) for i in range(9)
+)
+EXPLICIT_START = date(2027, 2, 8)
+EXPLICIT_DEPARTURES = tuple(
+    EXPLICIT_START + timedelta(days=i) for i in range(9)
+)
 
 
 def provider_results() -> tuple:
     return tuple(
         make_date_result(
             departure_date,
-            offers=(make_offer(departure_date=departure_date),),
+            return_date=departure_date + timedelta(days=5),
+            offers=(
+                make_offer(
+                    departure_date=departure_date,
+                    return_date=departure_date + timedelta(days=5),
+                ),
+            ),
         )
-        for departure_date in DEPARTURE_DATES
+        for departure_date in DEFAULT_DEPARTURES + EXPLICIT_DEPARTURES
     )
 
 
@@ -50,7 +64,7 @@ class QueryApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.settings = make_settings(
-            Path(self.temp_dir.name), query_token=TOKEN, daily_search_limit=1
+            Path(self.temp_dir.name), query_token=TOKEN, daily_search_limit=10
         )
         self.store = NotificationStore(Path(self.temp_dir.name) / "state.sqlite3")
         self.provider = FakeFlightProvider(results=provider_results())
@@ -76,41 +90,189 @@ class QueryApiTests(unittest.IsolatedAsyncioTestCase):
     def _auth_headers(self, token: str = TOKEN) -> dict[str, str]:
         return {"Authorization": f"Bearer {token}"}
 
-    async def test_ac1_returns_full_json_search_result(self) -> None:
-        response = await self.client.get("/query", headers=self._auth_headers())
+    async def test_ac9_default_query_uses_config_and_dynamic_dates(self) -> None:
+        response = await self.client.get(QUERY_PATH, headers=self._auth_headers())
         self.assertEqual(response.status_code, 200)
         payload = response.json()
         self.assertEqual(payload["status"], "results")
-        self.assertEqual(len(payload["offers"]), 15)
+        self.assertEqual(len(payload["offers"]), 9)
         first = payload["offers"][0]
         self.assertEqual(first["origin"], "TPE")
         self.assertEqual(first["destination"], "FUK")
-        self.assertEqual(first["departure_date"], "2027-02-08")
-        self.assertEqual(first["return_date"], "2027-02-13")
+        self.assertEqual(first["departure_date"], "2027-01-14")
+        self.assertEqual(first["return_date"], "2027-01-19")
         self.assertEqual(first["airline_code"], "IT")
         self.assertEqual(first["total_price_twd"], 16780)
         self.assertIn("booking_url", first)
         self.assertIn("queried_at", first)
-        searched_dates = {offer["departure_date"] for offer in payload["offers"]}
-        self.assertEqual(len(searched_dates), 15)
+        self.assertEqual(
+            self.provider.plans[0].departure_dates,
+            DEFAULT_DEPARTURES,
+        )
+        self.assertEqual(self.provider.plans[0].destination, "FUK")
 
     async def test_ac1_results_status_has_no_message_field(self) -> None:
-        response = await self.client.get("/query", headers=self._auth_headers())
+        response = await self.client.get(QUERY_PATH, headers=self._auth_headers())
         self.assertNotIn("message", response.json())
 
     async def test_ac2_second_query_reuses_cache_and_quota(self) -> None:
-        first = await self.client.get("/query", headers=self._auth_headers())
-        second = await self.client.get("/query", headers=self._auth_headers())
+        first = await self.client.get(QUERY_PATH, headers=self._auth_headers())
+        second = await self.client.get(QUERY_PATH, headers=self._auth_headers())
         self.assertEqual(first.status_code, 200)
         self.assertEqual(second.status_code, 200)
         self.assertEqual(first.content, second.content)
         self.assertEqual(len(self.provider.plans), 1)
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+
+    async def test_ac9_parameters_override_config_and_share_cache_by_effective_key(
+        self,
+    ) -> None:
+        response = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={
+                "destination": " kix ",
+                "trip_days": "6",
+                "date_start": "2027-02-08",
+                "date_end": "2027-02-21",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["status"], "results")
+        self.assertEqual(len(payload["offers"]), 9)
+        plan = self.provider.plans[0]
+        self.assertEqual(plan.destination, "KIX")
+        self.assertEqual(plan.trip_days, 6)
+        self.assertEqual(plan.departure_dates, EXPLICIT_DEPARTURES)
+
+        second = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={
+                "destination": "KIX",
+                "trip_days": "6",
+                "date_start": "2027-02-08",
+                "date_end": "2027-02-21",
+            },
+        )
+        self.assertEqual(response.content, second.content)
+        self.assertEqual(len(self.provider.plans), 1)
+
+        default_response = await self.client.get(
+            QUERY_PATH, headers=self._auth_headers()
+        )
+        self.assertEqual(default_response.status_code, 200)
+        self.assertEqual(len(self.provider.plans), 2)
+
+    async def test_ac9_partial_parameters_fallback_independently(self) -> None:
+        response = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={"destination": "kix"},
+        )
+        self.assertEqual(response.status_code, 200)
+        plan = self.provider.plans[0]
+        self.assertEqual(plan.destination, "KIX")
+        self.assertEqual(plan.trip_days, 6)
+        self.assertEqual(plan.departure_dates, DEFAULT_DEPARTURES)
+
+        response = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={"trip_days": "2"},
+        )
+        self.assertEqual(response.status_code, 200)
+        plan = self.provider.plans[1]
+        self.assertEqual(plan.destination, "FUK")
+        self.assertEqual(plan.trip_days, 2)
+        self.assertEqual(plan.departure_dates[0], DEFAULT_START)
+        self.assertEqual(plan.departure_dates[-1], date(2027, 1, 26))
+
+    async def test_ac10_partial_date_params_fallback_then_validate(self) -> None:
+        for params, field in (
+            ({"date_start": "2027-02-08"}, "date_start"),
+            ({"date_end": "2027-02-21"}, "date_end"),
+        ):
+            with self.subTest(params=params):
+                response = await self.client.get(
+                    QUERY_PATH,
+                    headers=self._auth_headers(),
+                    params=params,
+                )
+                self.assertEqual(response.status_code, 400)
+                body = response.json()
+                self.assertEqual(body["error"], "invalid_query_parameters")
+                self.assertEqual(body["field"], field)
+                self.assertTrue(body["message"])
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(NOW.date()), 0)
+
+    async def test_ac10_invalid_parameters_return_400_without_side_effects(
+        self,
+    ) -> None:
+        invalid_params = (
+            ({"destination": "TPE"}, "destination"),
+            ({"destination": "FU"}, "destination"),
+            ({"trip_days": "1"}, "trip_days"),
+            ({"trip_days": "15"}, "trip_days"),
+            ({"trip_days": "abc"}, "trip_days"),
+            ({"trip_days": "1.5"}, "trip_days"),
+            ({"trip_days": "+6"}, "trip_days"),
+            ({"date_start": "2027-02-09", "date_end": "2027-02-08"}, "date_start"),
+            (
+                {"date_start": "2027-02-08", "date_end": "2027-02-22"},
+                "date_end",
+            ),
+            ({"date_start": "2027-2-8"}, "date_start"),
+            ({"date_end": "20270221"}, "date_end"),
+            (
+                {
+                    "date_start": "2027-02-08",
+                    "date_end": "2027-02-21",
+                    "trip_days": "3",
+                    "destination": "TPE",
+                },
+                "destination",
+            ),
+        )
+        for params, field in invalid_params:
+            with self.subTest(params=params):
+                response = await self.client.get(
+                    QUERY_PATH,
+                    headers=self._auth_headers(),
+                    params=params,
+                )
+                self.assertEqual(response.status_code, 400)
+                body = response.json()
+                self.assertEqual(body["error"], "invalid_query_parameters")
+                self.assertEqual(body["field"], field)
+                self.assertTrue(body["message"])
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(NOW.date()), 0)
+
+    async def test_ac10_trip_days_must_not_exceed_search_days(self) -> None:
+        response = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={
+                "date_start": "2027-02-08",
+                "date_end": "2027-02-13",
+                "trip_days": "7",
+            },
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["field"], "trip_days")
+        self.assertEqual(self.provider.plans, [])
 
     async def test_ac3_quota_exhausted_returns_status_without_search(self) -> None:
-        # A LINE query earlier in the day already spent the single search.
-        claimed = self.store.claim_search(NOW.date(), NOW, daily_limit=1)
-        self.assertTrue(claimed)
-        response = await self.client.get("/query", headers=self._auth_headers())
+        for _ in range(10):
+            self.assertTrue(
+                self.store.claim_search(
+                    NOW.date(), NOW, daily_limit=self.settings.daily_search_limit
+                )
+            )
+        response = await self.client.get(QUERY_PATH, headers=self._auth_headers())
         self.assertEqual(response.status_code, 200)
         payload = response.json()
         self.assertEqual(payload["status"], "quota_exhausted")
@@ -121,16 +283,24 @@ class QueryApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_ac4_missing_or_wrong_token_is_unauthorized(self) -> None:
         for headers in (
             {},
-            {"Authorization": f"Bearer wrong-token"},
+            {"Authorization": "Bearer wrong-token"},
             {"Authorization": TOKEN},
             {"Authorization": f"Basic {TOKEN}"},
             {"Authorization": "Bearer "},
         ):
             with self.subTest(headers=headers):
-                response = await self.client.get("/query", headers=headers)
+                response = await self.client.get(QUERY_PATH, headers=headers)
                 self.assertEqual(response.status_code, 401)
                 self.assertEqual(response.json(), {"error": "unauthorized"})
         self.assertEqual(len(self.provider.plans), 0)
+
+    async def test_ac10_auth_precedes_parameter_validation(self) -> None:
+        response = await self.client.get(
+            QUERY_PATH,
+            params={"trip_days": "abc", "destination": "TPE"},
+        )
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json(), {"error": "unauthorized"})
 
     async def test_ac5_unconfigured_token_fails_closed(self) -> None:
         settings = make_settings(Path(self.temp_dir.name), query_token="")
@@ -147,7 +317,9 @@ class QueryApiTests(unittest.IsolatedAsyncioTestCase):
             transport=transport, base_url="http://test"
         ) as client:
             response = await client.get(
-                "/query", headers={"Authorization": f"Bearer {TOKEN}"}
+                QUERY_PATH,
+                headers={"Authorization": f"Bearer {TOKEN}"},
+                params={"trip_days": "abc"},
             )
         self.assertEqual(response.status_code, 503)
         self.assertEqual(
@@ -173,7 +345,7 @@ class QueryApiTests(unittest.IsolatedAsyncioTestCase):
                 transport=transport, base_url="http://test"
             ) as client:
                 response = await client.get(
-                    "/query", headers=self._auth_headers()
+                    QUERY_PATH, headers=self._auth_headers()
                 )
             self.assertEqual(response.status_code, 200)
             payload = response.json()
@@ -201,7 +373,7 @@ class QueryApiTests(unittest.IsolatedAsyncioTestCase):
                 transport=transport, base_url="http://test"
             ) as client:
                 response = await client.get(
-                    "/query", headers=self._auth_headers()
+                    QUERY_PATH, headers=self._auth_headers()
                 )
             self.assertEqual(response.status_code, 200)
             payload = response.json()
@@ -212,13 +384,21 @@ class QueryApiTests(unittest.IsolatedAsyncioTestCase):
         finally:
             store.close()
 
-    async def test_ac4_rejection_is_logged(self) -> None:
+    async def test_ac4_rejection_is_logged_with_new_endpoint_name(self) -> None:
         with self.assertLogs("travelbot.api", level="WARNING") as logs:
             response = await self.client.get(
-                "/query", headers={"Authorization": "Bearer wrong"}
+                QUERY_PATH, headers={"Authorization": "Bearer wrong"}
             )
         self.assertEqual(response.status_code, 401)
-        self.assertTrue(any("/query" in line for line in logs.output))
+        self.assertTrue(
+            any("/explore-flights-price" in line for line in logs.output)
+        )
+
+    async def test_old_query_endpoint_is_removed(self) -> None:
+        response = await self.client.get("/query", headers=self._auth_headers())
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(NOW.date()), 0)
 
     async def test_docs_and_openapi_are_disabled(self) -> None:
         for path in ("/docs", "/redoc", "/openapi.json"):
@@ -226,10 +406,57 @@ class QueryApiTests(unittest.IsolatedAsyncioTestCase):
                 response = await self.client.get(path)
                 self.assertEqual(response.status_code, 404)
 
-    async def test_query_does_not_send_line_messages(self) -> None:
-        await self.client.get("/query", headers=self._auth_headers())
+    async def test_query_does_not_read_user_settings_or_send_line_messages(
+        self,
+    ) -> None:
+        self.store.save_user_search_settings(
+            "U-allowed",
+            UserSearchSettings(destination="KIX", trip_days=8),
+            NOW,
+        )
+        response = await self.client.get(QUERY_PATH, headers=self._auth_headers())
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.provider.plans[0].destination, "FUK")
+        self.assertEqual(self.provider.plans[0].trip_days, 6)
         self.assertEqual(self.line.replies, [])
         self.assertEqual(self.line.pushes, [])
+        self.assertEqual(
+            self.store.get_user_search_settings("U-allowed").destination, "KIX"
+        )
+
+    async def test_api_and_line_share_cache_and_quota_for_same_criteria(
+        self,
+    ) -> None:
+        service = self.app.state.service
+        response = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={
+                "destination": "kix",
+                "trip_days": "6",
+                "date_start": "2027-02-08",
+                "date_end": "2027-02-21",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(self.provider.plans), 1)
+
+        self.store.save_user_search_settings(
+            "U-allowed",
+            UserSearchSettings(
+                destination="KIX",
+                trip_days=6,
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+            ),
+            NOW,
+        )
+        outcome = await service.search(
+            manual=True, criteria=service.effective_criteria("U-allowed")
+        )
+        self.assertEqual(outcome.status, "results")
+        self.assertEqual(len(self.provider.plans), 1)
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
 
 
 class QueryAuthUnitTests(unittest.TestCase):
@@ -310,3 +537,7 @@ class QueryConfigTests(unittest.TestCase):
                 path, environ={"HTTP_QUERY_TOKEN": "  env-token  "}
             )
             self.assertEqual(settings.query_token, "env-token")
+
+
+if __name__ == "__main__":
+    unittest.main()

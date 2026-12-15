@@ -22,6 +22,7 @@ from tests.helpers import (
 )
 from travelbot.api import create_app
 from travelbot.line import _message_objects
+from travelbot.models import UserSearchSettings
 from travelbot.store import NotificationStore
 
 
@@ -45,12 +46,19 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.temp_dir.name)
         self.settings = make_settings(
             self.root,
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 9),
             line_allowed_user_ids=("U-a", "U-b"),
             daily_search_limit=10,
         )
         self.store = TrackingStore(self.root / "state.sqlite3")
+        for user_id in ("U-a", "U-b"):
+            self.store.save_user_search_settings(
+                user_id,
+                UserSearchSettings(
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 14),
+                ),
+                NOW,
+            )
         self.provider = FakeFlightProvider(
             (
                 make_date_result(
@@ -115,7 +123,7 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
         )
         return response.status_code
 
-    def _message_event(self, event_id: str, user_id: str, text: str = "立即查詢") -> dict:
+    def _message_event(self, event_id: str, user_id: str, text: str = "/查詢") -> dict:
         return {
             "type": "message",
             "webhookEventId": event_id,
@@ -163,7 +171,7 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
             payload = _message_objects(request[1])[0]
             self.assertEqual(
                 payload["quickReply"]["items"][0]["action"]["text"],
-                "立即查詢",
+                "/查詢",
             )
 
     async def test_AC2_scheduled_push_then_manual_query_uses_cache(self) -> None:
@@ -189,12 +197,19 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
     async def test_AC8_quota_exhausted_with_cache_still_replies(self) -> None:
         settings = make_settings(
             self.root,
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 9),
             line_allowed_user_ids=("U-a", "U-b"),
             daily_search_limit=1,
         )
         store = TrackingStore(self.root / "quota.sqlite3")
+        for user_id in ("U-a", "U-b"):
+            store.save_user_search_settings(
+                user_id,
+                UserSearchSettings(
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 14),
+                ),
+                NOW,
+            )
         line = FakeLineClient()
         provider = FakeFlightProvider(self.provider.results)
         app = create_app(
@@ -245,10 +260,12 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
         welcome = self.line.reply_requests[0][1][0]
         self.assertIn("歡迎", welcome.text)
         self.assertIn("TPE ⇄ FUK", welcome.text)
+        for command in ("/查詢", "/目的地", "/天數", "/日期", "/重設"):
+            self.assertIn(command, welcome.text)
         payload = _message_objects(self.line.reply_requests[0][1])[0]
         self.assertEqual(
             payload["quickReply"]["items"][0]["action"]["text"],
-            "立即查詢",
+            "/查詢",
         )
 
         self.store.event_claimed.clear()

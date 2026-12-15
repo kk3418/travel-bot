@@ -3,7 +3,14 @@ from __future__ import annotations
 from datetime import date, timedelta
 
 from .config import Settings
-from .models import DateSearchResult, FlightOffer, SearchOutcome, SearchPlan
+from .criteria import validate_criteria
+from .models import (
+    DateSearchResult,
+    FlightOffer,
+    SearchCriteria,
+    SearchOutcome,
+    SearchPlan,
+)
 
 OVERSIZED_OFFER_WARNING = (
     "{count} 筆機票因訂票連結超過 LINE 長度限制，已略過。"
@@ -12,23 +19,31 @@ OVERSIZED_OFFER_WARNING = (
 
 def build_search_plan(
     settings: Settings,
-    today: date | None = None,
+    criteria: SearchCriteria,
     *,
-    trip_days: int | None = None,
+    today: date | None = None,
 ) -> SearchPlan:
-    """Build the single-route plan, skipping departure dates before today."""
+    """Build the single-route plan with both legs inside the travel window.
+
+    Only departure dates whose return (`departure + trip_days - 1`) is still
+    within `criteria.date_end` are searched; dates before today are skipped.
+    """
+    validate_criteria(criteria)
     local_today = today or date.today()
-    start = max(settings.date_start, local_today)
-    if start > settings.date_end:
+    last_departure = criteria.date_end - timedelta(days=criteria.trip_days - 1)
+    start = max(criteria.date_start, local_today)
+    if start > last_departure:
         departure_dates: tuple[date, ...] = ()
     else:
-        count = (settings.date_end - start).days + 1
-        departure_dates = tuple(start + timedelta(days=offset) for offset in range(count))
+        count = (last_departure - start).days + 1
+        departure_dates = tuple(
+            start + timedelta(days=offset) for offset in range(count)
+        )
     return SearchPlan(
-        origin=settings.origin,
-        destination=settings.destination,
+        origin=criteria.origin,
+        destination=criteria.destination,
         departure_dates=departure_dates,
-        trip_days=settings.trip_days if trip_days is None else trip_days,
+        trip_days=criteria.trip_days,
         airlines=settings.airlines,
     )
 

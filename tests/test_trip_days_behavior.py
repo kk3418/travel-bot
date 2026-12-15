@@ -22,6 +22,7 @@ from tests.helpers import (
     message_text_content,
 )
 from travelbot.api import create_app
+from travelbot.models import UserSearchSettings
 from travelbot.service import (
     QUERY_IN_PROGRESS_MESSAGE,
     QUOTA_EXHAUSTED_MESSAGE,
@@ -48,6 +49,8 @@ class TripDaysProvider:
                 return_date=plan.return_date(departure_date),
                 offers=(
                     make_offer(
+                        origin=plan.origin,
+                        destination=plan.destination,
                         departure_date=departure_date,
                         return_date=plan.return_date(departure_date),
                     ),
@@ -75,6 +78,8 @@ class BlockingProvider:
                 return_date=plan.return_date(plan.departure_dates[0]),
                 offers=(
                     make_offer(
+                        origin=plan.origin,
+                        destination=plan.destination,
                         departure_date=plan.departure_dates[0],
                         return_date=plan.return_date(plan.departure_dates[0]),
                     ),
@@ -204,7 +209,7 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
         expected_replies = len(line.reply_requests) + 1
         expected_pushes = len(line.push_requests) + 1
         self.assertEqual(
-            await self._post_event(client, settings, user_id, "立即查詢"), 200
+            await self._post_event(client, settings, user_id, "/查詢"), 200
         )
         await asyncio.wait_for(line.reply_event.wait(), timeout=2)
         await asyncio.wait_for(line.push_event.wait(), timeout=2)
@@ -219,21 +224,26 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         settings = make_settings(
             self.root,
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
             line_allowed_user_ids=("U-a", "U-b"),
         )
         provider = TripDaysProvider()
         line = FakeLineClient()
         app, client = await self._launch(settings, provider, line)
 
-        await self._command(client, settings, line, "U-a", "天數 8")
+        await self._command(
+            client, settings, line, "U-a", "/日期 2027-02-08 2027-02-21"
+        )
+        await self._command(
+            client, settings, line, "U-b", "/日期 2027-02-08 2027-02-21"
+        )
+        await self._command(client, settings, line, "U-a", "/目的地 kix")
+        await self._command(client, settings, line, "U-a", "/天數 8")
         self.assertIn("8 天", line.reply_requests[-1][1][0].text)
-        await self._command(client, settings, line, "U-a", "天數")
+        await self._command(client, settings, line, "U-a", "/天數")
         self.assertIn("8 天", line.reply_requests[-1][1][0].text)
-        await self._command(client, settings, line, "U-a", "天數 1")
-        self.assertIn("2～60", line.reply_requests[-1][1][0].text)
-        await self._command(client, settings, line, "U-a", "天數")
+        await self._command(client, settings, line, "U-a", "/天數 1")
+        self.assertIn("2～14", line.reply_requests[-1][1][0].text)
+        await self._command(client, settings, line, "U-a", "/天數")
         self.assertIn("8 天", line.reply_requests[-1][1][0].text)
         self.assertEqual(provider.plans, [])
 
@@ -245,6 +255,7 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
         )
         a_result = line.push_requests[-1][1][0]
         self.assertIn("回程 2027-02-15", message_text_content(a_result))
+        self.assertIn("TPE ⇄ KIX", message_text_content(a_result))
 
         await self._immediate_query_ack_then_push(
             client, settings, line, "U-b"
@@ -258,7 +269,7 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
         pushes_before = len(line.push_requests)
         line.reply_event.clear()
         self.assertEqual(
-            await self._post_event(client, settings, "U-a", "立即查詢"), 200
+            await self._post_event(client, settings, "U-a", "/查詢"), 200
         )
         await asyncio.wait_for(line.reply_event.wait(), timeout=2)
         while len(line.reply_requests) == replies_before:
@@ -273,27 +284,37 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
         provider2 = TripDaysProvider()
         line2 = FakeLineClient()
         _, client2 = await self._launch(settings, provider2, line2)
-        await self._command(client2, settings, line2, "U-a", "天數")
+        await self._command(client2, settings, line2, "U-a", "/天數")
         self.assertIn("8 天", line2.reply_requests[-1][1][0].text)
-        await self._command(client2, settings, line2, "U-a", "重設天數")
+        await self._command(client2, settings, line2, "U-a", "/目的地")
+        self.assertIn("KIX", line2.reply_requests[-1][1][0].text)
+        await self._command(client2, settings, line2, "U-a", "/重設")
         self.assertIn("6 天", line2.reply_requests[-1][1][0].text)
+        self.assertIn("FUK", line2.reply_requests[-1][1][0].text)
         await self._immediate_query_ack_then_push(
             client2, settings, line2, "U-a"
         )
         self.assertEqual(provider2.plans[-1].trip_days, 6)
+        self.assertEqual(provider2.plans[-1].destination, "FUK")
 
     async def test_AC5_AC6_daily_push_groups_and_failure_isolation(self) -> None:
         settings = make_settings(
             self.root,
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
             line_allowed_user_ids=("U-a", "U-b", "U-c"),
         )
         provider = TripDaysProvider()
         line = FakeLineClient()
         app, client = await self._launch(settings, provider, line)
-        await self._command(client, settings, line, "U-a", "天數 8")
-        await self._command(client, settings, line, "U-c", "天數 8")
+        for user_id in ("U-a", "U-b", "U-c"):
+            await self._command(
+                client,
+                settings,
+                line,
+                user_id,
+                "/日期 2027-02-08 2027-02-21",
+            )
+        await self._command(client, settings, line, "U-a", "/天數 8")
+        await self._command(client, settings, line, "U-c", "/天數 8")
 
         result = await app.state.service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified")
@@ -321,8 +342,6 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
         failure_root.mkdir()
         failing_settings = make_settings(
             failure_root,
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
             line_allowed_user_ids=("U-a", "U-b"),
         )
         failing_provider = TripDaysProvider(fail_trip_days=6)
@@ -331,7 +350,7 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
             failing_settings, failing_provider, failing_line
         )
         await self._command(
-            client2, failing_settings, failing_line, "U-a", "天數 8"
+            client2, failing_settings, failing_line, "U-a", "/天數 8"
         )
         result2 = await app2.state.service.run_daily_search(NOW)
         self.assertEqual(result2.status, "notified_partial")
@@ -342,8 +361,6 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
     async def test_AC7_AC8_AC9_ack_order_failure_and_direct_statuses(self) -> None:
         settings = make_settings(
             self.root,
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
             line_allowed_user_ids=("U-a",),
             daily_search_limit=1,
         )
@@ -352,7 +369,7 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
         app, client = await self._launch(settings, provider, line)
 
         self.assertEqual(
-            await self._post_event(client, settings, "U-a", "立即查詢"), 200
+            await self._post_event(client, settings, "U-a", "/查詢"), 200
         )
         await asyncio.wait_for(line.reply_started.wait(), timeout=2)
         for _ in range(5):
@@ -369,15 +386,15 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
         provider.release.set()
         await asyncio.wait_for(line.push_event.wait(), timeout=2)
         self.assertIn(
-            "回程 2027-02-13", message_text_content(line.push_requests[-1][1][0])
+            "回程 2027-01-19", message_text_content(line.push_requests[-1][1][0])
         )
 
-        # Same trip_days cache hit: direct reply, no ACK and no push.
+        # Same criteria cache hit: direct reply, no ACK and no push.
         line.reply_event.clear()
         pushes_before = len(line.push_requests)
         replies_before = len(line.reply_requests)
         self.assertEqual(
-            await self._post_event(client, settings, "U-a", "立即查詢"), 200
+            await self._post_event(client, settings, "U-a", "/查詢"), 200
         )
         await asyncio.wait_for(line.reply_event.wait(), timeout=2)
         while len(line.reply_requests) == replies_before:
@@ -387,11 +404,13 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
         # A different trip_days has no cache and the daily quota of 1 is spent:
         # direct quota reply, no ACK, no push.
-        app.state.service.store.set_user_trip_days("U-a", 8, NOW)
+        app.state.service.store.save_user_search_settings(
+            "U-a", UserSearchSettings(trip_days=8), NOW
+        )
         line.reply_event.clear()
         replies_before = len(line.reply_requests)
         self.assertEqual(
-            await self._post_event(client, settings, "U-a", "立即查詢"), 200
+            await self._post_event(client, settings, "U-a", "/查詢"), 200
         )
         await asyncio.wait_for(line.reply_event.wait(), timeout=2)
         while len(line.reply_requests) == replies_before:
@@ -407,8 +426,6 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
         failure_root.mkdir()
         failure_settings = make_settings(
             failure_root,
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
             line_allowed_user_ids=("U-a",),
         )
         failure_line = FakeLineClient()
@@ -420,7 +437,7 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs("travelbot.service", level="WARNING") as logs:
             self.assertEqual(
                 await self._post_event(
-                    client2, failure_settings, "U-a", "立即查詢"
+                    client2, failure_settings, "U-a", "/查詢"
                 ),
                 200,
             )
@@ -432,7 +449,7 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.assertIn(
-            "回程 2027-02-13",
+            "回程 2027-01-19",
             message_text_content(failure_line.push_requests[-1][1][0]),
         )
 

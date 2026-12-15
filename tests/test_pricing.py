@@ -4,7 +4,13 @@ import unittest
 from datetime import date, time
 from pathlib import Path
 
-from tests.helpers import make_date_result, make_offer, make_settings
+from tests.helpers import (
+    make_criteria,
+    make_date_result,
+    make_offer,
+    make_settings,
+)
+from travelbot.criteria import SearchValidationError
 from travelbot.models import DateSearchResult
 from travelbot.pricing import (
     build_offer_bubble,
@@ -18,42 +24,74 @@ from travelbot.pricing import (
 
 
 class SearchPlanTests(unittest.TestCase):
-    def test_builds_inclusive_departure_dates_and_skips_past(self) -> None:
+    def test_AC7_builds_only_round_trips_inside_range_and_skips_past(self) -> None:
         settings = make_settings(Path("/tmp"))
-        plan = build_search_plan(settings, today=date(2027, 2, 10))
+        criteria = make_criteria()
+        plan = build_search_plan(settings, criteria, today=date(2027, 2, 10))
         self.assertEqual(plan.origin, "TPE")
         self.assertEqual(plan.destination, "FUK")
         self.assertEqual(plan.trip_days, 6)
         self.assertEqual(plan.airlines, ("CI", "BR", "JL", "CX", "JX", "IT"))
         self.assertEqual(plan.departure_dates[0], date(2027, 2, 10))
-        self.assertEqual(plan.departure_dates[-1], date(2027, 2, 22))
-        self.assertEqual(len(plan.departure_dates), 13)
+        self.assertEqual(plan.departure_dates[-1], date(2027, 2, 16))
+        self.assertEqual(len(plan.departure_dates), 7)
         self.assertEqual(plan.return_date(date(2027, 2, 8)), date(2027, 2, 13))
 
-    def test_builds_all_dates_when_today_is_before_start(self) -> None:
+    def test_AC7_builds_all_departure_dates_inside_full_travel_window(self) -> None:
         settings = make_settings(Path("/tmp"))
-        plan = build_search_plan(settings, today=date(2026, 12, 14))
-        self.assertEqual(len(plan.departure_dates), 15)
+        plan = build_search_plan(
+            settings, make_criteria(), today=date(2026, 12, 14)
+        )
+        self.assertEqual(len(plan.departure_dates), 9)
         self.assertEqual(plan.departure_dates[0], date(2027, 2, 8))
-        self.assertEqual(plan.departure_dates[-1], date(2027, 2, 22))
-        self.assertEqual(plan.return_date(date(2027, 2, 22)), date(2027, 2, 27))
+        self.assertEqual(plan.departure_dates[-1], date(2027, 2, 16))
+        self.assertEqual(plan.return_date(date(2027, 2, 8)), date(2027, 2, 13))
+        self.assertEqual(plan.return_date(date(2027, 2, 16)), date(2027, 2, 21))
 
     def test_all_dates_past_produces_empty_plan(self) -> None:
         settings = make_settings(Path("/tmp"))
-        plan = build_search_plan(settings, today=date(2027, 2, 23))
+        plan = build_search_plan(
+            settings, make_criteria(), today=date(2027, 2, 17)
+        )
         self.assertEqual(plan.departure_dates, ())
 
-    def test_trip_days_override_changes_return_date(self) -> None:
+    def test_trip_days_changes_return_date_and_last_departure(self) -> None:
         settings = make_settings(Path("/tmp"), trip_days=6)
         plan = build_search_plan(
-            settings, today=date(2026, 12, 14), trip_days=8
+            settings,
+            make_criteria(trip_days=8),
+            today=date(2026, 12, 14),
         )
         self.assertEqual(plan.trip_days, 8)
+        self.assertEqual(plan.departure_dates[-1], date(2027, 2, 14))
         self.assertEqual(
             plan.return_date(date(2027, 2, 8)), date(2027, 2, 15)
         )
-        default_plan = build_search_plan(settings, today=date(2026, 12, 14))
+        default_plan = build_search_plan(
+            settings, make_criteria(), today=date(2026, 12, 14)
+        )
         self.assertEqual(default_plan.trip_days, 6)
+
+    def test_rejects_invalid_criteria(self) -> None:
+        settings = make_settings(Path("/tmp"))
+        with self.assertRaises(SearchValidationError):
+            build_search_plan(
+                settings,
+                make_criteria(
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 22),
+                ),
+            )
+        with self.assertRaises(SearchValidationError):
+            build_search_plan(
+                settings,
+                make_criteria(
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 12),
+                    trip_days=6,
+                ),
+                today=date(2026, 12, 14),
+            )
 
 
 class SelectOutcomeTests(unittest.TestCase):

@@ -7,6 +7,7 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from travelbot.models import UserSearchSettings
 from travelbot.store import NotificationStore
 
 
@@ -146,6 +147,7 @@ class NotificationStoreTests(unittest.TestCase):
                     "webhook_events",
                     "source_budget_daily",
                     "user_trip_days",
+                    "user_search_settings",
                 },
             )
             columns = {
@@ -184,6 +186,7 @@ class NotificationStoreTests(unittest.TestCase):
                     "webhook_events",
                     "source_budget_daily",
                     "user_trip_days",
+                    "user_search_settings",
                 },
             )
             self.assertEqual(
@@ -285,6 +288,182 @@ class NotificationStoreTests(unittest.TestCase):
             self.assertIsNone(store.get_user_trip_days("U-a"))
             store.set_user_trip_days("U-a", 8, self.now)
             self.assertEqual(store.get_user_trip_days("U-a"), 8)
+        finally:
+            store.close()
+
+
+class UserSearchSettingsStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp_dir.name) / "state.sqlite3"
+        self.now = datetime(2026, 12, 16, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def test_AC1_saves_reads_clears_and_persists_per_user(self) -> None:
+        store = NotificationStore(self.path)
+        try:
+            self.assertEqual(
+                store.get_user_search_settings("U-a"), UserSearchSettings()
+            )
+            store.save_user_search_settings(
+                "U-a",
+                UserSearchSettings(
+                    destination="KIX",
+                    trip_days=8,
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 21),
+                ),
+                self.now,
+            )
+            store.save_user_search_settings(
+                "U-b", UserSearchSettings(destination="NRT"), self.now
+            )
+            self.assertEqual(
+                store.get_user_search_settings("U-a"),
+                UserSearchSettings(
+                    destination="KIX",
+                    trip_days=8,
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 21),
+                ),
+            )
+            self.assertEqual(
+                store.get_user_search_settings("U-b"),
+                UserSearchSettings(destination="NRT"),
+            )
+        finally:
+            store.close()
+
+        reopened = NotificationStore(self.path)
+        try:
+            self.assertEqual(
+                reopened.get_user_search_settings("U-a").destination, "KIX"
+            )
+            reopened.clear_user_search_settings("U-a")
+            self.assertEqual(
+                reopened.get_user_search_settings("U-a"), UserSearchSettings()
+            )
+            self.assertEqual(
+                reopened.get_user_search_settings("U-b").destination, "NRT"
+            )
+        finally:
+            reopened.close()
+
+    def test_rejects_invalid_settings_at_save(self) -> None:
+        store = NotificationStore(self.path)
+        try:
+            invalid = (
+                UserSearchSettings(destination="fuk"),
+                UserSearchSettings(destination="TP1"),
+                UserSearchSettings(trip_days=1),
+                UserSearchSettings(trip_days=15),
+                UserSearchSettings(trip_days=True),
+                UserSearchSettings(date_start=date(2027, 2, 8)),
+                UserSearchSettings(
+                    date_start=date(2027, 2, 9), date_end=date(2027, 2, 8)
+                ),
+                UserSearchSettings(
+                    date_start=date(2027, 2, 8), date_end=date(2027, 2, 22)
+                ),
+            )
+            for settings in invalid:
+                with self.subTest(settings=settings):
+                    with self.assertRaises(ValueError):
+                        store.save_user_search_settings("U-bad", settings, self.now)
+            self.assertEqual(
+                store.get_user_search_settings("U-bad"), UserSearchSettings()
+            )
+        finally:
+            store.close()
+
+    def test_invalid_stored_fields_are_ignored_with_warnings(self) -> None:
+        store = NotificationStore(self.path)
+        try:
+            with store._lock:
+                store._connection.execute(
+                    "INSERT INTO user_search_settings "
+                    "(user_id, destination, trip_days, date_start, date_end, updated_at) "
+                    "VALUES ('U-bad', 'bad', 99, '2027-02-08', '2027-02-22', ?)",
+                    (self.now.isoformat(),),
+                )
+            with self.assertLogs("travelbot.store", level="WARNING") as logs:
+                settings = store.get_user_search_settings("U-bad")
+            self.assertEqual(settings, UserSearchSettings())
+            self.assertTrue(
+                any("invalid stored destination" in line for line in logs.output)
+            )
+            self.assertTrue(
+                any("invalid stored trip_days" in line for line in logs.output)
+            )
+            self.assertTrue(
+                any("invalid stored date range" in line for line in logs.output)
+            )
+        finally:
+            store.close()
+
+    def test_additive_schema_migrates_valid_legacy_trip_days_without_reset(
+        self,
+    ) -> None:
+        connection = sqlite3.connect(self.path)
+        with connection:
+            connection.executescript(
+                """
+                CREATE TABLE schedule_runs (
+                    local_date TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE webhook_events (
+                    event_id TEXT PRIMARY KEY,
+                    seen_at TEXT NOT NULL
+                );
+                CREATE TABLE source_budget_daily (
+                    local_date TEXT PRIMARY KEY,
+                    manual_queries INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE user_trip_days (
+                    user_id TEXT PRIMARY KEY,
+                    trip_days INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO schedule_runs VALUES (
+                    '2026-12-16', 'notified', '2026-12-16T09:00:00+08:00'
+                );
+                INSERT INTO source_budget_daily VALUES (
+                    '2026-12-16', 2, '2026-12-16T09:00:00+08:00'
+                );
+                INSERT INTO user_trip_days VALUES
+                    ('U-valid', 8, '2026-12-16T09:00:00+08:00'),
+                    ('U-old', 60, '2026-12-16T09:00:00+08:00');
+                PRAGMA user_version = 2;
+                """
+            )
+        connection.close()
+        # Simulate the old v2 DB before the additive table existed by removing
+        # it would require running before init; instead verify the migration
+        # preserves existing tables/data and copies only valid trip_days.
+        with self.assertLogs("travelbot.store", level="WARNING") as logs:
+            store = NotificationStore(self.path)
+        try:
+            self.assertTrue(
+                any("invalid legacy trip_days" in line for line in logs.output)
+            )
+            self.assertEqual(
+                store.schedule_status(date(2026, 12, 16)), "notified"
+            )
+            self.assertEqual(store.search_count(date(2026, 12, 16)), 2)
+            self.assertEqual(
+                store.get_user_search_settings("U-valid"),
+                UserSearchSettings(trip_days=8),
+            )
+            self.assertEqual(
+                store.get_user_search_settings("U-old"), UserSearchSettings()
+            )
+            store.clear_user_search_settings("U-valid")
+            self.assertIsNone(store.get_user_trip_days("U-valid"))
         finally:
             store.close()
 

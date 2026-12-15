@@ -23,6 +23,12 @@ from travelbot.store import NotificationStore
 
 NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 TOKEN = "behavior-query-token-0123456789abcdef"
+QUERY_PATH = "/explore-flights-price"
+QUERY_PARAMS = {
+    "date_start": "2027-02-08",
+    "date_end": "2027-02-10",
+    "trip_days": "2",
+}
 STARTUP_TIMEOUT_SECONDS = 10.0
 
 
@@ -48,7 +54,7 @@ async def _stop_server(server: uvicorn.Server, task: asyncio.Task) -> None:
 
 
 class QueryEndpointBehaviorTests(unittest.IsolatedAsyncioTestCase):
-    """Black-box checks of GET /query over a real HTTP socket.
+    """Black-box checks of GET /explore-flights-price over a real HTTP socket.
 
     The app is real FastAPI wired to a real SQLite store (temp DB) and the
     real in-process search pipeline; only the flight provider and LINE
@@ -58,17 +64,19 @@ class QueryEndpointBehaviorTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
-        self.settings = make_settings(
-            self.root,
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 9),
-            query_token=TOKEN,
-        )
+        self.settings = make_settings(self.root, query_token=TOKEN)
         self.store = NotificationStore(self.root / "state.sqlite3")
         self.provider = FakeFlightProvider(
             (
                 make_date_result(
-                    date(2027, 2, 8), offers=(make_offer(),)
+                    date(2027, 2, 8),
+                    return_date=date(2027, 2, 9),
+                    offers=(
+                        make_offer(
+                            departure_date=date(2027, 2, 8),
+                            return_date=date(2027, 2, 9),
+                        ),
+                    ),
                 ),
                 make_date_result(
                     date(2027, 2, 9),
@@ -99,36 +107,61 @@ class QueryEndpointBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.temp_dir.cleanup()
 
     async def test_real_http_query_returns_result_json(self) -> None:
-        response = await self.client.get("/query")
+        response = await self.client.get(QUERY_PATH, params=QUERY_PARAMS)
         self.assertEqual(response.status_code, 200)
         payload = response.json()
         self.assertEqual(payload["status"], "results")
         self.assertEqual(len(payload["offers"]), 1)
         offer = payload["offers"][0]
         self.assertEqual(offer["departure_date"], "2027-02-08")
+        self.assertEqual(offer["return_date"], "2027-02-09")
         self.assertEqual(offer["total_price_twd"], 16780)
         self.assertEqual(payload["failed_dates"], ["2027-02-09"])
 
     async def test_real_http_second_query_hits_cache(self) -> None:
-        first = await self.client.get("/query")
-        second = await self.client.get("/query")
+        first = await self.client.get(QUERY_PATH, params=QUERY_PARAMS)
+        second = await self.client.get(QUERY_PATH, params=QUERY_PARAMS)
         self.assertEqual(first.content, second.content)
         self.assertEqual(len(self.provider.plans), 1)
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
 
     async def test_real_http_rejects_bad_token_before_searching(self) -> None:
         response = await self.client.get(
-            "/query", headers={"Authorization": "Bearer wrong"}
+            QUERY_PATH,
+            params=QUERY_PARAMS,
+            headers={"Authorization": "Bearer wrong"},
         )
         self.assertEqual(response.status_code, 401)
         async with httpx.AsyncClient(
             base_url=f"http://127.0.0.1:{self.port}"
         ) as plain_client:
-            response = await plain_client.get("/query")
+            response = await plain_client.get(QUERY_PATH, params=QUERY_PARAMS)
         self.assertEqual(response.status_code, 401)
         self.assertEqual(len(self.provider.plans), 0)
 
+    async def test_real_http_invalid_params_return_400_without_search(self) -> None:
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{self.port}"
+        ) as client:
+            response = await client.get(
+                QUERY_PATH,
+                params={"trip_days": "abc"},
+                headers={"Authorization": f"Bearer {TOKEN}"},
+            )
+        self.assertEqual(response.status_code, 400)
+        body = response.json()
+        self.assertEqual(body["error"], "invalid_query_parameters")
+        self.assertEqual(body["field"], "trip_days")
+        self.assertEqual(len(self.provider.plans), 0)
+        self.assertEqual(self.store.search_count(NOW.date()), 0)
+
+    async def test_real_http_removes_old_query_endpoint(self) -> None:
+        response = await self.client.get("/query", params=QUERY_PARAMS)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(len(self.provider.plans), 0)
+
     async def test_real_http_does_not_send_line_messages(self) -> None:
-        await self.client.get("/query")
+        await self.client.get(QUERY_PATH, params=QUERY_PARAMS)
         self.assertEqual(self.line.replies, [])
         self.assertEqual(self.line.pushes, [])
 
@@ -154,7 +187,8 @@ class QueryEndpointUnconfiguredTokenTests(unittest.IsolatedAsyncioTestCase):
                     base_url=f"http://127.0.0.1:{port}"
                 ) as client:
                     response = await client.get(
-                        "/query",
+                        QUERY_PATH,
+                        params={"trip_days": "abc"},
                         headers={"Authorization": f"Bearer {TOKEN}"},
                     )
                 self.assertEqual(response.status_code, 503)
