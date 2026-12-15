@@ -110,14 +110,31 @@ class NotificationStore:
                     raw_value,
                 )
                 continue
-            self._connection.execute(
-                """
-                INSERT OR IGNORE INTO user_search_settings(
-                    user_id, trip_days, updated_at
-                ) VALUES (?, ?, ?)
-                """,
-                (row["user_id"], value, row["updated_at"]),
-            )
+            existing = self._connection.execute(
+                "SELECT updated_at FROM user_search_settings WHERE user_id = ?",
+                (row["user_id"],),
+            ).fetchone()
+            if existing is None:
+                self._connection.execute(
+                    """
+                    INSERT INTO user_search_settings(
+                        user_id, trip_days, updated_at
+                    ) VALUES (?, ?, ?)
+                    """,
+                    (row["user_id"], value, row["updated_at"]),
+                )
+            elif str(row["updated_at"]) > str(existing["updated_at"]):
+                # A rollback to the old version may have updated the legacy
+                # table more recently; the newer legacy trip_days wins while
+                # preserving the new destination/date overrides.
+                self._connection.execute(
+                    """
+                    UPDATE user_search_settings
+                    SET trip_days = ?, updated_at = ?
+                    WHERE user_id = ?
+                    """,
+                    (value, row["updated_at"], row["user_id"]),
+                )
 
     def _reset_if_needed(self) -> None:
         version = int(self._connection.execute("PRAGMA user_version").fetchone()[0])
@@ -355,60 +372,6 @@ class NotificationStore:
                 "DELETE FROM user_search_settings WHERE user_id = ?",
                 (user_id,),
             )
-            self._connection.execute(
-                "DELETE FROM user_trip_days WHERE user_id = ?",
-                (user_id,),
-            )
-
-    def get_user_trip_days(self, user_id: str) -> int | None:
-        """Return a user's stored trip_days, ignoring invalid rows."""
-        with self._lock:
-            row = self._connection.execute(
-                "SELECT trip_days FROM user_trip_days WHERE user_id = ?",
-                (user_id,),
-            ).fetchone()
-        if row is None:
-            return None
-        raw_value = row["trip_days"]
-        try:
-            value = int(raw_value)
-        except (TypeError, ValueError):
-            value = None
-        if value is None or value < MIN_TRIP_DAYS or value > MAX_TRIP_DAYS:
-            logger.warning(
-                "Ignoring invalid stored trip_days for %s: %r",
-                user_id[:3] + "..." if len(user_id) > 6 else "***",
-                raw_value,
-            )
-            return None
-        return value
-
-    def set_user_trip_days(
-        self, user_id: str, trip_days: int, now: datetime
-    ) -> None:
-        if (
-            isinstance(trip_days, bool)
-            or not isinstance(trip_days, int)
-            or trip_days < MIN_TRIP_DAYS
-            or trip_days > MAX_TRIP_DAYS
-        ):
-            raise ValueError(
-                f"trip_days must be an integer between {MIN_TRIP_DAYS} and {MAX_TRIP_DAYS}."
-            )
-        with self._lock:
-            self._connection.execute(
-                """
-                INSERT INTO user_trip_days(user_id, trip_days, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    trip_days = excluded.trip_days,
-                    updated_at = excluded.updated_at
-                """,
-                (user_id, trip_days, now.isoformat()),
-            )
-
-    def clear_user_trip_days(self, user_id: str) -> None:
-        with self._lock:
             self._connection.execute(
                 "DELETE FROM user_trip_days WHERE user_id = ?",
                 (user_id,),

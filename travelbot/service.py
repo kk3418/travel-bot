@@ -18,6 +18,7 @@ from .criteria import (
     default_criteria,
     normalize_destination,
     recover_effective_criteria,
+    repair_user_settings,
     resolve_criteria,
     validate_criteria,
 )
@@ -93,21 +94,23 @@ class TravelBotService:
     def get_user_search_settings(self, user_id: str) -> UserSearchSettings:
         return self.store.get_user_search_settings(user_id)
 
-    def effective_criteria(
-        self, user_id: str, *, today: date | None = None
+    def _criteria_from_overrides(
+        self,
+        overrides: UserSearchSettings,
+        *,
+        today: date,
+        user_id: str | None = None,
     ) -> SearchCriteria:
-        local_today = today or self.now().date()
-        overrides = self.store.get_user_search_settings(user_id)
         try:
-            return resolve_criteria(self.settings, overrides, today=local_today)
+            return resolve_criteria(self.settings, overrides, today=today)
         except SearchValidationError as error:
             recovered = recover_effective_criteria(
-                self.settings, overrides, today=local_today
+                self.settings, overrides, today=today
             )
             logger.warning(
                 "Stored settings for %s conflict with current config (%s); "
                 "recovered criteria: destination=%s dates=%s..%s trip_days=%s.",
-                _mask_user_id(user_id),
+                _mask_user_id(user_id) if user_id else "daily group",
                 error,
                 recovered.destination,
                 recovered.date_start.isoformat(),
@@ -116,8 +119,15 @@ class TravelBotService:
             )
             return recovered
 
-    def effective_trip_days(self, user_id: str) -> int:
-        return self.effective_criteria(user_id).trip_days
+    def effective_criteria(
+        self, user_id: str, *, today: date | None = None
+    ) -> SearchCriteria:
+        local_today = today or self.now().date()
+        return self._criteria_from_overrides(
+            self.store.get_user_search_settings(user_id),
+            today=local_today,
+            user_id=user_id,
+        )
 
     def default_criteria_for_day(self, *, today: date | None = None) -> SearchCriteria:
         local_today = today or self.now().date()
@@ -453,11 +463,14 @@ class TravelBotService:
                         f"（出發地：{criteria.origin}）。"
                     )
                 elif action == "set_destination":
+                    baseline = repair_user_settings(
+                        self.settings, current_settings, today=today
+                    )
                     destination = normalize_destination(
                         command.destination or "", origin=self.settings.origin
                     )
                     candidate = replace(
-                        current_settings, destination=destination
+                        baseline, destination=destination
                     )
                     criteria = resolve_criteria(
                         self.settings, candidate, today=today
@@ -480,8 +493,11 @@ class TravelBotService:
                 elif action == "set_trip_days":
                     if command.trip_days is None:
                         raise ValueError("Missing trip_days value.")
+                    baseline = repair_user_settings(
+                        self.settings, current_settings, today=today
+                    )
                     candidate = replace(
-                        current_settings, trip_days=command.trip_days
+                        baseline, trip_days=command.trip_days
                     )
                     criteria = resolve_criteria(
                         self.settings, candidate, today=today
@@ -505,8 +521,11 @@ class TravelBotService:
                 elif action == "set_dates":
                     if command.date_start is None or command.date_end is None:
                         raise ValueError("Missing date range values.")
+                    baseline = repair_user_settings(
+                        self.settings, current_settings, today=today
+                    )
                     candidate = replace(
-                        current_settings,
+                        baseline,
                         date_start=command.date_start,
                         date_end=command.date_end,
                     )
@@ -576,8 +595,26 @@ class TravelBotService:
             return RunResult(status="already_run")
 
         def finish(status: str, at: datetime) -> None:
-            if scheduled:
-                self.store.finish_schedule_run(local_date, status, at)
+            if not scheduled:
+                return
+            effective_at = at.astimezone(self.settings.timezone)
+            finish_date = effective_at.date()
+            if finish_date == local_date:
+                self.store.finish_schedule_run(local_date, status, effective_at)
+                return
+            # A long search crossed local midnight. The quota/cache entries
+            # belong to the new day, so record the completion for the new day
+            # (preventing a duplicate 09:00 push from the same-day cache) and
+            # mark the displaced original slot as interrupted.
+            self.store.finish_schedule_run(
+                local_date, "interrupted", effective_at
+            )
+            if status != "interrupted" and self.store.claim_schedule_run(
+                finish_date, effective_at
+            ):
+                self.store.finish_schedule_run(
+                    finish_date, status, effective_at
+                )
 
         if not self.provider.configured:
             logger.warning("%s skipped: no flight source is configured.", label)
@@ -587,17 +624,18 @@ class TravelBotService:
         try:
             groups: dict[
                 tuple[str, str, date, date, int],
-                tuple[SearchCriteria, list[str]],
+                tuple[SearchCriteria, UserSearchSettings, list[str]],
             ] = {}
             for recipient in recipients:
-                criteria = self.effective_criteria(
-                    recipient, today=local_date
+                overrides = self.store.get_user_search_settings(recipient)
+                criteria = self._criteria_from_overrides(
+                    overrides, today=local_date, user_id=recipient
                 )
                 key = criteria.as_key()
                 if key in groups:
-                    groups[key][1].append(recipient)
+                    groups[key][2].append(recipient)
                 else:
-                    groups[key] = (criteria, [recipient])
+                    groups[key] = (criteria, overrides, [recipient])
             if len(groups) > 1:
                 return await self._run_grouped_daily_search(
                     groups,
@@ -606,11 +644,13 @@ class TravelBotService:
                     finish=finish,
                 )
 
-            criteria, members = next(iter(groups.values()))
+            _, overrides, members = next(iter(groups.values()))
             outcome = await self.search(
                 manual=not scheduled,
-                criteria_factory=lambda today, members=members: (
-                    self.effective_criteria(members[0], today=today)
+                criteria_factory=lambda today, overrides=overrides: (
+                    self._criteria_from_overrides(
+                        overrides, today=today, user_id=members[0]
+                    )
                 ),
             )
             if outcome.status == "error":
@@ -679,7 +719,7 @@ class TravelBotService:
         self,
         groups: dict[
             tuple[str, str, date, date, int],
-            tuple[SearchCriteria, list[str]],
+            tuple[SearchCriteria, UserSearchSettings, list[str]],
         ],
         *,
         scheduled: bool,
@@ -692,7 +732,7 @@ class TravelBotService:
         delivered_offers = 0
         failure_kinds: list[str] = []
 
-        for criteria, members in groups.values():
+        for criteria, overrides, members in groups.values():
             group_label = (
                 f"{label} {criteria.destination} "
                 f"{criteria.date_start.isoformat()}..{criteria.date_end.isoformat()} "
@@ -701,8 +741,10 @@ class TravelBotService:
             try:
                 outcome = await self.search(
                     manual=not scheduled,
-                    criteria_factory=lambda today, members=members: (
-                        self.effective_criteria(members[0], today=today)
+                    criteria_factory=lambda today, overrides=overrides, members=members: (
+                        self._criteria_from_overrides(
+                            overrides, today=today, user_id=members[0]
+                        )
                     ),
                 )
             except asyncio.CancelledError:

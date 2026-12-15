@@ -252,3 +252,54 @@ def recover_effective_criteria(
     except SearchValidationError:
         return default_criteria(settings, today=today)
     return criteria
+
+
+def repair_user_settings(
+    settings: Settings, overrides: UserSearchSettings, *, today: date
+) -> UserSearchSettings:
+    """Return a strictly resolvable baseline matching recovered criteria.
+
+    Used by setting commands after a config change made stored overrides
+    conflict with the new config: display the recovered values and let a
+    setting command persist a repaired baseline plus its new field.
+    """
+    try:
+        resolve_criteria(settings, overrides, today=today)
+        return overrides
+    except SearchValidationError:
+        pass
+    recovered = recover_effective_criteria(settings, overrides, today=today)
+    destination = (
+        overrides.destination
+        if overrides.destination is not None
+        and overrides.destination == recovered.destination
+        else None
+    )
+    if (
+        overrides.date_start is not None
+        and overrides.date_end is not None
+        and overrides.date_start == recovered.date_start
+        and overrides.date_end == recovered.date_end
+    ):
+        date_start, date_end = overrides.date_start, overrides.date_end
+    else:
+        date_start = date_end = None
+    trip_days: int | None = None
+    if (
+        overrides.trip_days is not None
+        and overrides.trip_days == recovered.trip_days
+    ):
+        trip_days = overrides.trip_days
+    elif (
+        overrides.trip_days is None
+        and recovered.trip_days != settings.trip_days
+    ):
+        # Recovery clamped the config fallback to fit an explicit date range;
+        # materialize that displayed value so the candidate stays valid.
+        trip_days = recovered.trip_days
+    return UserSearchSettings(
+        destination=destination,
+        trip_days=trip_days,
+        date_start=date_start,
+        date_end=date_end,
+    )

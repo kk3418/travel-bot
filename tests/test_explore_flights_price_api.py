@@ -61,7 +61,7 @@ def provider_results() -> tuple:
     )
 
 
-class QueryApiTests(unittest.IsolatedAsyncioTestCase):
+class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.settings = make_settings(
@@ -460,7 +460,7 @@ class QueryApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.search_count(NOW.date()), 1)
 
 
-class QueryApiCrossMidnightTests(unittest.IsolatedAsyncioTestCase):
+class ExploreFlightsPriceCrossMidnightTests(unittest.IsolatedAsyncioTestCase):
     async def test_ac6_default_dates_are_recomputed_after_lock_wait_crosses_midnight(
         self,
     ) -> None:
@@ -550,7 +550,7 @@ class QueryApiCrossMidnightTests(unittest.IsolatedAsyncioTestCase):
                 store.close()
 
 
-class QueryAuthUnitTests(unittest.TestCase):
+class ExploreFlightsPriceAuthUnitTests(unittest.TestCase):
     def test_accepts_correct_bearer_token(self) -> None:
         self.assertTrue(_authorized(f"Bearer {TOKEN}", TOKEN))
 
@@ -571,7 +571,7 @@ class QueryAuthUnitTests(unittest.TestCase):
         self.assertTrue(_authorized(f"Bearer {TOKEN} ", TOKEN))
 
 
-class QuerySerializationUnitTests(unittest.TestCase):
+class ExploreFlightsPriceSerializationUnitTests(unittest.TestCase):
     def test_serializes_offers_failed_dates_and_messages(self) -> None:
         offer = make_offer(departure_date=date(2027, 2, 8))
         outcome = SearchOutcome(
@@ -612,7 +612,7 @@ class QuerySerializationUnitTests(unittest.TestCase):
         self.assertEqual(payload["message"], QUOTA_EXHAUSTED_MESSAGE)
 
 
-class QueryConfigTests(unittest.TestCase):
+class ExploreFlightsPriceConfigTests(unittest.TestCase):
     def test_settings_reads_token_from_env_and_fails_closed(self) -> None:
         from tests.test_config import BASE_CONFIG, write_config
 

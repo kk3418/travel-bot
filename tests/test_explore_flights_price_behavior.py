@@ -53,7 +53,7 @@ async def _stop_server(server: uvicorn.Server, task: asyncio.Task) -> None:
     await task
 
 
-class QueryEndpointBehaviorTests(unittest.IsolatedAsyncioTestCase):
+class ExploreFlightsPriceEndpointBehaviorTests(unittest.IsolatedAsyncioTestCase):
     """Black-box checks of GET /explore-flights-price over a real HTTP socket.
 
     The app is real FastAPI wired to a real SQLite store (temp DB) and the
@@ -180,7 +180,7 @@ class QueryEndpointBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.line.pushes, [])
 
 
-class QueryEndpointUnconfiguredTokenTests(unittest.IsolatedAsyncioTestCase):
+class ExploreFlightsPriceUnconfiguredTokenTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_http_fails_closed_without_token(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

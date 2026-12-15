@@ -32,7 +32,7 @@ from travelbot.service import (
 NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 
 
-class TripDaysProvider:
+class SearchSettingsProvider:
     configured = True
 
     def __init__(self, *, fail_trip_days: int | None = None) -> None:
@@ -118,7 +118,7 @@ async def _start_server(app):
     return server, task, port
 
 
-class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
+class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
@@ -226,7 +226,7 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
             self.root,
             line_allowed_user_ids=("U-a", "U-b"),
         )
-        provider = TripDaysProvider()
+        provider = SearchSettingsProvider()
         line = FakeLineClient()
         app, client = await self._launch(settings, provider, line)
 
@@ -281,7 +281,7 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
         await self._stop_server(*self._servers.pop())
         # Restart the service against the same SQLite database.
-        provider2 = TripDaysProvider()
+        provider2 = SearchSettingsProvider()
         line2 = FakeLineClient()
         _, client2 = await self._launch(settings, provider2, line2)
         await self._command(client2, settings, line2, "U-a", "/天數")
@@ -302,7 +302,7 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
             self.root,
             line_allowed_user_ids=("U-a", "U-b", "U-c"),
         )
-        provider = TripDaysProvider()
+        provider = SearchSettingsProvider()
         line = FakeLineClient()
         app, client = await self._launch(settings, provider, line)
         for user_id in ("U-a", "U-b", "U-c"):
@@ -344,7 +344,7 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
             failure_root,
             line_allowed_user_ids=("U-a", "U-b"),
         )
-        failing_provider = TripDaysProvider(fail_trip_days=6)
+        failing_provider = SearchSettingsProvider(fail_trip_days=6)
         failing_line = FakeLineClient()
         app2, client2 = await self._launch(
             failing_settings, failing_provider, failing_line
@@ -365,7 +365,7 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
             self.root,
             line_allowed_user_ids=("U-a", "U-b", "U-c"),
         )
-        provider = TripDaysProvider()
+        provider = SearchSettingsProvider()
         line = FakeLineClient()
         app, client = await self._launch(settings, provider, line)
         for user_id, destination in (("U-a", "kix"), ("U-c", "KIX")):
@@ -489,7 +489,7 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
         )
         failure_line = FakeLineClient()
         failure_line.fail_reply_request_at = 1
-        failure_provider = TripDaysProvider()
+        failure_provider = SearchSettingsProvider()
         _, client2 = await self._launch(
             failure_settings, failure_provider, failure_line
         )

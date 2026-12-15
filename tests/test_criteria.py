@@ -14,6 +14,7 @@ from travelbot.criteria import (
     parse_date_value,
     parse_trip_days_value,
     recover_effective_criteria,
+    repair_user_settings,
     resolve_criteria,
     validate_criteria,
 )
@@ -268,6 +269,56 @@ class RecoveryCriteriaTests(unittest.TestCase):
         self.assertEqual(criteria.date_start, date(2027, 1, 16))
         self.assertEqual(criteria.date_end, date(2027, 1, 29))
         self.assertEqual(criteria.trip_days, 6)
+
+    def test_repair_user_settings_returns_strictly_resolvable_baseline(
+        self,
+    ) -> None:
+        today = date(2026, 12, 16)
+        valid = UserSearchSettings(destination="KIX", trip_days=8)
+        settings = make_settings(Path("/tmp"), trip_days=6)
+        self.assertEqual(
+            repair_user_settings(settings, valid, today=today), valid
+        )
+
+        conflict_origin = make_settings(
+            Path("/tmp"), origin="KIX", destination="FUK", trip_days=6
+        )
+        repaired = repair_user_settings(
+            conflict_origin,
+            UserSearchSettings(destination="KIX"),
+            today=today,
+        )
+        self.assertEqual(repaired.destination, None)
+        self.assertEqual(
+            resolve_criteria(
+                conflict_origin, repaired, today=today
+            ).destination,
+            "FUK",
+        )
+
+        conflict_days = make_settings(Path("/tmp"), trip_days=10)
+        repaired = repair_user_settings(
+            conflict_days,
+            UserSearchSettings(
+                destination="KIX",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 14),
+            ),
+            today=today,
+        )
+        self.assertEqual(
+            repaired,
+            UserSearchSettings(
+                destination="KIX",
+                trip_days=7,
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 14),
+            ),
+        )
+        criteria = resolve_criteria(
+            conflict_days, repaired, today=today
+        )
+        self.assertEqual(criteria.trip_days, 7)
 
 
 if __name__ == "__main__":
