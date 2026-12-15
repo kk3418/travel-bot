@@ -49,6 +49,7 @@ class Settings:
     line_channel_secret: str
     line_channel_access_token: str
     line_allowed_user_ids: tuple[str, ...]
+    query_token: str = ""
 
 
 def load_dotenv(path: Path | None = None) -> None:
@@ -164,6 +165,7 @@ def load_settings(
         line_channel_secret=env.get("LINE_CHANNEL_SECRET", ""),
         line_channel_access_token=env.get("LINE_CHANNEL_ACCESS_TOKEN", ""),
         line_allowed_user_ids=line_allowed_user_ids,
+        query_token=env.get("HTTP_QUERY_TOKEN", "").strip(),
     )
 
 

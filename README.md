@@ -9,6 +9,7 @@
 - 在 LINE 傳「立即查詢」或點訊息下方的 quick reply 按鈕，可隨時查詢；若當天該天數尚無快取、需要實際爬 Google Flights，會先回覆「查詢中，完成後會再傳送結果。」，完成後再以 push 傳送結果。每日查詢次數預設 10 次（`daily_search_limit`；本機 `config.json` 目前設為 20），全體 allowlist 使用者共用；每個相異 `trip_days` 實際呼叫 Google Flights 的搜尋各計 1 次，快取命中不計。
 - 多使用者：`.env` 的 `LINE_ALLOWED_USER_IDS` 設定允許的 LINE userId。名單內所有人共用同一份航線／日期區間／航空公司搜尋設定，但 `trip_days` 可各自個人化；名單外使用者完全靜默。未設定新變數時會 fallback 到舊的 `LINE_ALLOWED_USER_ID`，再 fallback 到 `LINE_USER_ID`。
 - 只找直飛（`max_stops=0`）；早於今天的出發日會自動跳過；日期區間最多 31 天。
+- 另提供 token 保護的 HTTP JSON 查詢端點 `GET /query`，讓 LINE 以外的 client（例如 iPhone 捷徑／Apple Intelligence 經由 Siri）也能查詢同一份結果；詳見「HTTP 查詢」。
 - fast-flights 相鄰出發日查詢間隔與重試延遲加入隨機 jitter（基準 × U(2/3, 4/3)：預設 1.5 秒→1.0～2.0 秒、2.0 秒→約 1.33～2.67 秒），降低固定節奏特徵；這不保證避免 Google 驗證頁或限流。
 
 ## LINE 會收到什麼
@@ -77,6 +78,58 @@ LINE_ALLOWED_USER_IDS=Uxxxxxxxx,Uyyyyyyyy
 - 名單為空或 LINE 未設定時，排程不會 claim 當日 schedule slot，也不會寫 `schedule_runs`；修正設定後，30 秒一次的 catch-up 會補跑。這種情況只看得到 log warning，DB 不會有 `no_recipients`／`line_unconfigured` 狀態列。
 - LINE 官方帳號的 push 訊息額度以收件人數計算；allowlist 目前預期 2～3 人，請確認你的 LINE 方案足夠每日推播。另外「立即查詢」遇到需要爬蟲時會多送一則結果 push（ACK 是 reply），也會計入 push 額度。
 
+## HTTP 查詢
+
+`GET /query` 回傳與「立即查詢」同一管線的結果（同 `config.json` 條件、同日快取、共用 `daily_search_limit` 額度），格式為機器可讀的 JSON，給 LINE 以外的 client 使用。查詢天數固定使用 `config.json` 的 `trip_days`（LINE 的「天數 N」個人化設定不套用到 HTTP 查詢）。
+
+設定 `.env`：
+
+```sh
+# HTTP 查詢 token；空白＝未設定，端點會回 503（fail closed）
+HTTP_QUERY_TOKEN=<32 字元以上隨機字串>
+```
+
+呼叫方式：
+
+```sh
+curl -H "Authorization: Bearer <HTTP_QUERY_TOKEN>" \
+  http://127.0.0.1:8080/query
+```
+
+經 ngrok 對外時（reserved domain 視實際設定）：
+
+```sh
+curl -H "Authorization: Bearer <HTTP_QUERY_TOKEN>" \
+  -H "ngrok-skip-browser-warning: 1" \
+  https://<你的-ngrok-domain>/query
+```
+
+回應契約：
+
+- 所有「查詢有完成」的狀態（含額度用盡、無結果）都回 **HTTP 200**，用 `status` 欄位區分：`results`／`quota_exhausted`／`unconfigured`／`no_results`／`error`；非 `results` 狀態附人類可讀的 `message`（`error` 另附 `error_message` 細節）。
+- `status=results` 時，`offers` 為**每個出發日最便宜一筆、全部日期**（不套用 LINE carousel 的前 8 天上限），依總價排序；每筆含 `origin`／`destination`／`departure_date`／`return_date`／`airline`／`airline_code`／`departure_time`／`arrival_time`／`duration_minutes`／`total_price_twd`／`booking_url`／`source`／`queried_at`。
+- `failed_dates` 是查價失敗的出發日；**不在 `offers` 也不在 `failed_dates` 的出發日＝查價完成但無符合條件的航班**。
+- 驗證失敗：未帶或錯誤 token → **401**；`.env` 未設定 `HTTP_QUERY_TOKEN` → **503**。兩者都不執行查詢、不計額度。
+- 查詢只讀結果：不會觸發任何 LINE 訊息。
+- 同一天已有快取（不論快取由 LINE 或 HTTP 查詢產生）直接回快取，不打 Google Flights、不計額度。
+
+### iPhone 捷徑（Shortcuts／Siri）設定
+
+在「捷徑」app 新增捷徑，加入「取得 URL 內容」（Get Contents of URL）動作：
+
+1. URL 填 `https://<你的-ngrok-domain>/query`。
+2. 展開動作，方法保持 `GET`。
+3. Headers 加兩條：
+   - `Authorization`：`Bearer <HTTP_QUERY_TOKEN>`
+   - `ngrok-skip-browser-warning`：`1`（ngrok 免費方案的瀏覽器警告頁保險；少了它，若請求被判定為瀏覽器會拿到 HTML 警告頁而非 JSON）
+4. 執行後回傳的 JSON 可接「取得字典值」（Get Dictionary Value）取 `status`／`offers` 等欄位。
+5. 命名後可用 Siri 說「執行〈捷徑名稱〉」觸發。
+
+已知行為：
+
+- **冷查詢延遲**：當天尚無快取時（09:00 排程前、或服務重啟後第一次查詢），15 個出發日的真實搜尋約需 **40～60 秒**；09:00 排程與啟動 catch-up 會暖快取，之後的查詢都走快取、幾乎秒回。捷徑等太久可能逾時失敗，屬已知限制。
+- 每日額度與 LINE 共用：HTTP 查詢也會消耗 `daily_search_limit`（快取命中不計）。
+
 ## 本機啟動
 
 需要 Python 3.10 以上。
@@ -105,9 +158,11 @@ fast-flights 的真實網路呼叫不在 unit test 內；需要時另外做 live
 ## 已知限制
 
 - 當日快取只存在記憶體；服務重啟後同一天可能重新查詢，結果可能與重啟前不同。
+- 只有成功的搜尋結果會進當日快取；查詢失敗（`error`）或查無符合航班（`no_results`）不會快取，同一天每次重試都會重新搜尋並計入 `daily_search_limit`。HTTP 端點讓重試變得更容易，失敗的日子裡請避免連續重試把額度燒完。
 - 快取與查詢鎖只在單一 service process 內有效；請維持單一 uvicorn process，不要使用多 worker。
 - Google Flights 可能以驗證頁限流，這是外部來源風險，不是程式錯誤；jitter 只降低固定節奏特徵，不保證避免驗證頁或限流。
 - 多使用者每日推播會按收件人數消耗 LINE push 額度；額度用盡時該次推播會失敗。同日不同 `trip_days` 各自搜尋時會增加 Google Flights 請求數與整輪排程時間，並分別消耗每日共用額度。
 - 「立即查詢」的個人 trip_days 設定持久化在 SQLite；當日結果快取仍只在記憶體，重啟後消失。
 - 中斷後的排程補送與 reply／push fallback 都是 at-least-once，可能重複一次。
 - Quick reply 按鈕主要支援 LINE iOS／Android；桌面版可能不顯示，仍可直接輸入「立即查詢」。
+- `GET /query` 經 ngrok 對外公開，僅由單一靜態 token 保護；沒有 per-client 金鑰或嘗試次數鎖定，token 外洩時直接更換 `.env` 的 `HTTP_QUERY_TOKEN` 並重啟即可。

@@ -26,6 +26,7 @@ def make_settings(
     airlines: tuple[str, ...] = ("CI", "BR", "JL", "CX", "JX", "IT"),
     daily_search_limit: int = 10,
     line_allowed_user_ids: tuple[str, ...] = ("U-allowed",),
+    query_token: str = "",
 ) -> Settings:
     return Settings(
         root=root,
@@ -42,6 +43,7 @@ def make_settings(
         line_channel_secret="test-channel-secret",
         line_channel_access_token="test-token",
         line_allowed_user_ids=line_allowed_user_ids,
+        query_token=query_token,
     )
 
 
