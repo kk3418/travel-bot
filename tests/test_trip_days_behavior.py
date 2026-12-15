@@ -358,6 +358,65 @@ class TripDaysBehaviorTests(unittest.IsolatedAsyncioTestCase):
             [recipient for recipient, _ in failing_line.push_requests], ["U-a"]
         )
 
+    async def test_AC1_AC8_per_user_destination_dates_and_daily_grouping(
+        self,
+    ) -> None:
+        settings = make_settings(
+            self.root,
+            line_allowed_user_ids=("U-a", "U-b", "U-c"),
+        )
+        provider = TripDaysProvider()
+        line = FakeLineClient()
+        app, client = await self._launch(settings, provider, line)
+        for user_id, destination in (("U-a", "kix"), ("U-c", "KIX")):
+            await self._command(
+                client, settings, line, user_id, f"/目的地 {destination}"
+            )
+            await self._command(
+                client,
+                settings,
+                line,
+                user_id,
+                "/日期 2027-02-08 2027-02-21",
+            )
+            await self._command(client, settings, line, user_id, "/天數 8")
+        await self._command(
+            client,
+            settings,
+            line,
+            "U-b",
+            "/日期 2027-02-08 2027-02-21",
+        )
+        result = await app.state.service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(
+            [(plan.destination, plan.trip_days) for plan in provider.plans],
+            [("KIX", 8), ("FUK", 6)],
+        )
+        self.assertEqual(
+            [recipient for recipient, _ in line.push_requests],
+            ["U-a", "U-c", "U-b"],
+        )
+        by_recipient = {
+            recipient: messages[0] for recipient, messages in line.push_requests
+        }
+        self.assertEqual(
+            (by_recipient["U-a"].text, by_recipient["U-a"].flex),
+            (by_recipient["U-c"].text, by_recipient["U-c"].flex),
+        )
+        self.assertIn(
+            "TPE ⇄ KIX", message_text_content(by_recipient["U-a"])
+        )
+        self.assertIn(
+            "回程 2027-02-15", message_text_content(by_recipient["U-a"])
+        )
+        self.assertIn(
+            "TPE ⇄ FUK", message_text_content(by_recipient["U-b"])
+        )
+        self.assertIn(
+            "回程 2027-02-13", message_text_content(by_recipient["U-b"])
+        )
+
     async def test_AC7_AC8_AC9_ack_order_failure_and_direct_statuses(self) -> None:
         settings = make_settings(
             self.root,

@@ -125,6 +125,20 @@ class QueryEndpointBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.provider.plans), 1)
         self.assertEqual(self.store.search_count(NOW.date()), 1)
 
+    async def test_real_http_parameters_override_config_conditions(self) -> None:
+        params = dict(QUERY_PARAMS)
+        params["destination"] = " kix "
+        response = await self.client.get(QUERY_PATH, params=params)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "results")
+        plan = self.provider.plans[-1]
+        self.assertEqual(plan.destination, "KIX")
+        self.assertEqual(plan.trip_days, 2)
+        self.assertEqual(
+            plan.departure_dates, (date(2027, 2, 8), date(2027, 2, 9))
+        )
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+
     async def test_real_http_rejects_bad_token_before_searching(self) -> None:
         response = await self.client.get(
             QUERY_PATH,
