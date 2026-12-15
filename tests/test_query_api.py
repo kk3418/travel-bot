@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta
@@ -457,6 +458,96 @@ class QueryApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome.status, "results")
         self.assertEqual(len(self.provider.plans), 1)
         self.assertEqual(self.store.search_count(NOW.date()), 1)
+
+
+class QueryApiCrossMidnightTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ac6_default_dates_are_recomputed_after_lock_wait_crosses_midnight(
+        self,
+    ) -> None:
+        class BlockingProvider:
+            configured = True
+
+            def __init__(self) -> None:
+                self.plans = []
+                self.started = asyncio.Event()
+                self.release = asyncio.Event()
+
+            async def search(self, plan, *, now):
+                self.plans.append(plan)
+                if len(self.plans) == 1:
+                    self.started.set()
+                    await self.release.wait()
+                return tuple(
+                    make_date_result(
+                        departure_date, status="no_results"
+                    )
+                    for departure_date in plan.departure_dates
+                )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            settings = make_settings(root, query_token=TOKEN)
+            store = NotificationStore(root / "state.sqlite3")
+            provider = BlockingProvider()
+            clock = [
+                datetime(
+                    2026, 12, 14, 23, 59, 50, tzinfo=ZoneInfo("Asia/Taipei")
+                )
+            ]
+            app = create_app(
+                settings,
+                provider=provider,  # type: ignore[arg-type]
+                line_client=FakeLineClient(),
+                store=store,
+                start_scheduler=False,
+                clock=lambda: clock[0],
+            )
+            try:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://test",
+                ) as client:
+                    service = app.state.service
+                    first = asyncio.create_task(service.search())
+                    await asyncio.wait_for(provider.started.wait(), timeout=1)
+                    response_task = asyncio.create_task(
+                        client.get(
+                            QUERY_PATH,
+                            headers={"Authorization": f"Bearer {TOKEN}"},
+                        )
+                    )
+                    for _ in range(50):
+                        if service._search_lock._waiters:
+                            break
+                        await asyncio.sleep(0)
+                    self.assertTrue(service._search_lock._waiters)
+                    clock[0] = datetime(
+                        2026,
+                        12,
+                        15,
+                        0,
+                        0,
+                        10,
+                        tzinfo=ZoneInfo("Asia/Taipei"),
+                    )
+                    provider.release.set()
+                    await asyncio.wait_for(first, timeout=2)
+                    response = await asyncio.wait_for(
+                        response_task, timeout=2
+                    )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["status"], "no_results")
+                self.assertEqual(len(provider.plans), 2)
+                self.assertEqual(
+                    provider.plans[1].departure_dates[0], date(2027, 1, 15)
+                )
+                self.assertEqual(
+                    provider.plans[1].departure_dates[-1], date(2027, 1, 23)
+                )
+                self.assertEqual(store.search_count(date(2026, 12, 14)), 1)
+                self.assertEqual(store.search_count(date(2026, 12, 15)), 1)
+            finally:
+                store.close()
 
 
 class QueryAuthUnitTests(unittest.TestCase):

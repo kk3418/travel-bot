@@ -1511,6 +1511,57 @@ class TripDaysPersonalizationTests(ServiceTestsBase):
         self.assertEqual(provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
 
+    async def test_AC2_AC3_commands_recover_after_config_change_and_reset_clears(
+        self,
+    ) -> None:
+        provider = PlanAwareProvider(results_for_plan)
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            origin="KIX",
+            destination="FUK",
+            trip_days=6,
+        )
+        self.store.save_user_search_settings(
+            "U-a", UserSearchSettings(destination="KIX"), NOW
+        )
+        await self.send_slash(service, "r1", "U-a", "/目的地")
+        self.assertIn("FUK", line.reply_requests[-1][1][0].text)
+        await self.send_slash(service, "r2", "U-a", "/查詢")
+        self.assertEqual(provider.plans[-1].destination, "FUK")
+        await self.send_slash(service, "r3", "U-a", "/重設")
+        self.assertEqual(
+            self.store.get_user_search_settings("U-a"),
+            UserSearchSettings(),
+        )
+        self.assertIn("FUK", line.reply_requests[-1][1][0].text)
+
+        provider2 = PlanAwareProvider(results_for_plan)
+        service2, provider2, line2 = self.make_service(
+            provider2,  # type: ignore[arg-type]
+            trip_days=10,
+        )
+        self.store.save_user_search_settings(
+            "U-b",
+            UserSearchSettings(
+                destination="KIX",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 14),
+            ),
+            NOW,
+        )
+        await self.send_slash(service2, "r4", "U-b", "/天數")
+        self.assertIn("7 天", line2.reply_requests[-1][1][0].text)
+        await self.send_slash(service2, "r5", "U-b", "/日期")
+        date_text = line2.reply_requests[-1][1][0].text
+        self.assertIn("2027-02-08", date_text)
+        self.assertIn("2027-02-14", date_text)
+        await service2.handle_immediate_query("r6", "U-b")
+        plan = provider2.plans[-1]
+        self.assertEqual(plan.destination, "KIX")
+        self.assertEqual(plan.trip_days, 7)
+        self.assertEqual(plan.departure_dates, (date(2027, 2, 8),))
+        self.assertEqual(plan.return_date(date(2027, 2, 8)), date(2027, 2, 14))
+
     async def test_AC6_default_dates_are_dynamic_and_reset_restores_them(
         self,
     ) -> None:
@@ -1858,6 +1909,64 @@ class GroupedDailyRunTests(ServiceTestsBase):
                 for _, messages in line.push_requests
             )
         )
+
+    async def test_AC8_daily_search_rechecks_dynamic_dates_across_midnight(
+        self,
+    ) -> None:
+        class MidnightProvider:
+            configured = True
+
+            def __init__(self) -> None:
+                self.plans = []
+                self.started = asyncio.Event()
+                self.release = asyncio.Event()
+
+            async def search(self, plan, *, now):
+                self.plans.append(plan)
+                if len(self.plans) == 1:
+                    self.started.set()
+                    await self.release.wait()
+                return results_for_plan(plan)
+
+        provider = MidnightProvider()
+        service, provider, line = self.make_service(provider)
+        clock = [
+            datetime(
+                2026, 12, 14, 23, 59, 50, tzinfo=ZoneInfo("Asia/Taipei")
+            )
+        ]
+        service._clock = lambda: clock[0]
+        first = asyncio.create_task(service.search())
+        await asyncio.wait_for(provider.started.wait(), timeout=1)
+        daily = asyncio.create_task(service.run_daily_search(clock[0]))
+        for _ in range(50):
+            if service._search_lock._waiters:
+                break
+            await asyncio.sleep(0)
+        self.assertTrue(service._search_lock._waiters)
+        clock[0] = datetime(
+            2026, 12, 15, 0, 0, 10, tzinfo=ZoneInfo("Asia/Taipei")
+        )
+        provider.release.set()
+        first_outcome, daily_result = await asyncio.wait_for(
+            asyncio.gather(first, daily), timeout=2
+        )
+        self.assertEqual(first_outcome.status, "results")
+        self.assertEqual(daily_result.status, "notified")
+        self.assertEqual(len(provider.plans), 2)
+        self.assertEqual(
+            provider.plans[1].departure_dates[0], date(2027, 1, 15)
+        )
+        self.assertEqual(
+            provider.plans[1].departure_dates[-1], date(2027, 1, 23)
+        )
+        self.assertEqual(
+            self.store.search_count(date(2026, 12, 14)), 1
+        )
+        self.assertEqual(
+            self.store.search_count(date(2026, 12, 15)), 1
+        )
+        self.assertEqual(len(line.push_requests), 1)
 
     async def test_AC6b_single_group_existing_statuses_unchanged(self) -> None:
         provider = PlanAwareProvider(results_for_plan)

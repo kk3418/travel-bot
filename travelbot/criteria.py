@@ -174,3 +174,81 @@ def resolve_criteria(
 
 def default_criteria(settings: Settings, *, today: date) -> SearchCriteria:
     return resolve_criteria(settings, UserSearchSettings(), today=today)
+
+
+def recover_effective_criteria(
+    settings: Settings, overrides: UserSearchSettings, *, today: date
+) -> SearchCriteria:
+    """Recover a valid criteria from stored overrides after config changes.
+
+    Unlike ``resolve_criteria`` (which strictly rejects invalid new input),
+    this keeps every override that is still valid and only drops/adapts the
+    conflicting part:
+
+    - a destination equal to the current origin falls back to config;
+    - an invalid / impossible stored date range falls back to the dynamic
+      default window;
+    - if the user explicitly set a valid date range but the config default
+      trip_days now exceeds it, the explicit date range wins and trip_days is
+      clamped to the range length;
+    - if an explicit trip_days conflicts with explicit dates, the default
+      14-day window is used so the explicit trip_days is preserved.
+    """
+    destination = overrides.destination
+    if destination is not None:
+        try:
+            destination = normalize_destination(
+                destination, origin=settings.origin
+            )
+        except SearchValidationError:
+            destination = None
+
+    date_start, date_end = overrides.date_start, overrides.date_end
+    explicit_dates = date_start is not None and date_end is not None
+    if (
+        not explicit_dates
+        or date_start > date_end
+        or (date_end - date_start).days + 1 > MAX_DATE_RANGE_DAYS
+    ):
+        date_start, date_end = default_date_range(today)
+        explicit_dates = False
+    search_days = (date_end - date_start).days + 1
+    if search_days < MIN_TRIP_DAYS:
+        date_start, date_end = default_date_range(today)
+        search_days = MAX_DATE_RANGE_DAYS
+        explicit_dates = False
+
+    trip_days = (
+        settings.trip_days if overrides.trip_days is None else overrides.trip_days
+    )
+    if (
+        isinstance(trip_days, bool)
+        or not isinstance(trip_days, int)
+        or trip_days < MIN_TRIP_DAYS
+        or trip_days > MAX_TRIP_DAYS
+    ):
+        trip_days = settings.trip_days
+    if trip_days > search_days:
+        if explicit_dates and overrides.trip_days is None:
+            # Preserve the user's explicit date range; adapt config fallback.
+            trip_days = search_days
+        else:
+            # Conflicting explicit overrides: keep explicit trip_days and
+            # fall back dates to the dynamic 14-day window.
+            date_start, date_end = default_date_range(today)
+            search_days = MAX_DATE_RANGE_DAYS
+            if trip_days > search_days:
+                trip_days = search_days
+
+    criteria = SearchCriteria(
+        origin=settings.origin,
+        destination=destination or settings.destination,
+        date_start=date_start,
+        date_end=date_end,
+        trip_days=trip_days,
+    )
+    try:
+        validate_criteria(criteria)
+    except SearchValidationError:
+        return default_criteria(settings, today=today)
+    return criteria

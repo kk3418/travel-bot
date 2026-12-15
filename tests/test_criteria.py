@@ -13,6 +13,7 @@ from travelbot.criteria import (
     normalize_destination,
     parse_date_value,
     parse_trip_days_value,
+    recover_effective_criteria,
     resolve_criteria,
     validate_criteria,
 )
@@ -202,6 +203,71 @@ class ResolveCriteriaTests(unittest.TestCase):
         self.assertEqual(criteria.destination, "KIX")
         self.assertEqual(criteria.date_start, date(2027, 1, 16))
         self.assertEqual(criteria.date_end, date(2027, 1, 29))
+
+
+class RecoveryCriteriaTests(unittest.TestCase):
+    def test_drops_destination_override_conflicting_with_new_origin(self) -> None:
+        settings = make_settings(
+            Path("/tmp"), origin="KIX", destination="FUK", trip_days=6
+        )
+        criteria = recover_effective_criteria(
+            settings,
+            UserSearchSettings(destination="KIX"),
+            today=date(2026, 12, 16),
+        )
+        self.assertEqual(criteria.destination, "FUK")
+        self.assertEqual(criteria.date_start, date(2027, 1, 16))
+        self.assertEqual(criteria.date_end, date(2027, 1, 29))
+        self.assertEqual(criteria.trip_days, 6)
+
+    def test_preserves_explicit_dates_and_clamps_fallback_trip_days(
+        self,
+    ) -> None:
+        settings = make_settings(Path("/tmp"), trip_days=10)
+        criteria = recover_effective_criteria(
+            settings,
+            UserSearchSettings(
+                destination="KIX",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 14),
+            ),
+            today=date(2026, 12, 16),
+        )
+        self.assertEqual(criteria.destination, "KIX")
+        self.assertEqual(criteria.date_start, date(2027, 2, 8))
+        self.assertEqual(criteria.date_end, date(2027, 2, 14))
+        self.assertEqual(criteria.trip_days, 7)
+
+    def test_conflicting_explicit_overrides_keep_trip_days_default_dates(
+        self,
+    ) -> None:
+        settings = make_settings(Path("/tmp"), trip_days=6)
+        criteria = recover_effective_criteria(
+            settings,
+            UserSearchSettings(
+                trip_days=8,
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 14),
+            ),
+            today=date(2026, 12, 16),
+        )
+        self.assertEqual(criteria.trip_days, 8)
+        self.assertEqual(criteria.date_start, date(2027, 1, 16))
+        self.assertEqual(criteria.date_end, date(2027, 1, 29))
+
+    def test_one_day_stored_dates_fall_back_to_dynamic_default(self) -> None:
+        settings = make_settings(Path("/tmp"), trip_days=6)
+        criteria = recover_effective_criteria(
+            settings,
+            UserSearchSettings(
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 8),
+            ),
+            today=date(2026, 12, 16),
+        )
+        self.assertEqual(criteria.date_start, date(2027, 1, 16))
+        self.assertEqual(criteria.date_end, date(2027, 1, 29))
+        self.assertEqual(criteria.trip_days, 6)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ from .criteria import (
     SearchValidationError,
     default_criteria,
     normalize_destination,
+    recover_effective_criteria,
     resolve_criteria,
     validate_criteria,
 )
@@ -96,19 +97,24 @@ class TravelBotService:
         self, user_id: str, *, today: date | None = None
     ) -> SearchCriteria:
         local_today = today or self.now().date()
+        overrides = self.store.get_user_search_settings(user_id)
         try:
-            return resolve_criteria(
-                self.settings,
-                self.store.get_user_search_settings(user_id),
-                today=local_today,
-            )
+            return resolve_criteria(self.settings, overrides, today=local_today)
         except SearchValidationError as error:
+            recovered = recover_effective_criteria(
+                self.settings, overrides, today=local_today
+            )
             logger.warning(
-                "Stored settings for %s are invalid (%s); using config defaults.",
+                "Stored settings for %s conflict with current config (%s); "
+                "recovered criteria: destination=%s dates=%s..%s trip_days=%s.",
                 _mask_user_id(user_id),
                 error,
+                recovered.destination,
+                recovered.date_start.isoformat(),
+                recovered.date_end.isoformat(),
+                recovered.trip_days,
             )
-            return default_criteria(self.settings, today=local_today)
+            return recovered
 
     def effective_trip_days(self, user_id: str) -> int:
         return self.effective_criteria(user_id).trip_days
@@ -418,77 +424,9 @@ class TravelBotService:
         action = command.action
         try:
             today = self.now().date()
-            current_settings = self.store.get_user_search_settings(user_id)
-            criteria = resolve_criteria(
-                self.settings, current_settings, today=today
-            )
-            if action == "get_destination":
-                message = (
-                    f"目前旅遊目的地：{criteria.destination}"
-                    f"（出發地：{criteria.origin}）。"
-                )
-            elif action == "set_destination":
-                destination = normalize_destination(
-                    command.destination or "", origin=self.settings.origin
-                )
-                candidate = replace(current_settings, destination=destination)
-                criteria = resolve_criteria(
-                    self.settings, candidate, today=today
-                )
-                self.store.save_user_search_settings(
-                    user_id, candidate, self.now()
-                )
-                message = (
-                    f"已將旅遊目的地設為 {criteria.destination}"
-                    f"（{criteria.origin} ⇄ {criteria.destination}）。"
-                )
-            elif action == "get_trip_days":
-                message = (
-                    f"目前旅遊天數：{criteria.trip_days} 天"
-                    f"（{criteria.trip_days} 天 {criteria.trip_days - 1} 夜）。"
-                )
-            elif action == "set_trip_days":
-                if command.trip_days is None:
-                    raise ValueError("Missing trip_days value.")
-                candidate = replace(
-                    current_settings, trip_days=command.trip_days
-                )
-                criteria = resolve_criteria(
-                    self.settings, candidate, today=today
-                )
-                self.store.save_user_search_settings(
-                    user_id, candidate, self.now()
-                )
-                message = (
-                    f"已將旅遊天數設為 {criteria.trip_days} 天"
-                    f"（{criteria.trip_days} 天 {criteria.trip_days - 1} 夜）。"
-                )
-            elif action == "get_dates":
-                message = (
-                    f"目前搜索日期：{criteria.date_start.isoformat()}～"
-                    f"{criteria.date_end.isoformat()}"
-                    f"（共 {criteria.search_days} 天）。"
-                )
-            elif action == "set_dates":
-                if command.date_start is None or command.date_end is None:
-                    raise ValueError("Missing date range values.")
-                candidate = replace(
-                    current_settings,
-                    date_start=command.date_start,
-                    date_end=command.date_end,
-                )
-                criteria = resolve_criteria(
-                    self.settings, candidate, today=today
-                )
-                self.store.save_user_search_settings(
-                    user_id, candidate, self.now()
-                )
-                message = (
-                    f"已將搜索日期設為 {criteria.date_start.isoformat()}～"
-                    f"{criteria.date_end.isoformat()}"
-                    f"（共 {criteria.search_days} 天）。"
-                )
-            elif action == "reset":
+            if action == "reset":
+                # Clear first so /重設 also works when a config change made
+                # the stored overrides invalid.
                 self.store.clear_user_search_settings(user_id)
                 criteria = resolve_criteria(
                     self.settings,
@@ -505,7 +443,88 @@ class TravelBotService:
                     f"（共 {criteria.search_days} 天）"
                 )
             else:
-                raise ValueError(f"Unknown slash command action: {action}")
+                current_settings = self.store.get_user_search_settings(user_id)
+                if action == "get_destination":
+                    criteria = self.effective_criteria(
+                        user_id, today=today
+                    )
+                    message = (
+                        f"目前旅遊目的地：{criteria.destination}"
+                        f"（出發地：{criteria.origin}）。"
+                    )
+                elif action == "set_destination":
+                    destination = normalize_destination(
+                        command.destination or "", origin=self.settings.origin
+                    )
+                    candidate = replace(
+                        current_settings, destination=destination
+                    )
+                    criteria = resolve_criteria(
+                        self.settings, candidate, today=today
+                    )
+                    self.store.save_user_search_settings(
+                        user_id, candidate, self.now()
+                    )
+                    message = (
+                        f"已將旅遊目的地設為 {criteria.destination}"
+                        f"（{criteria.origin} ⇄ {criteria.destination}）。"
+                    )
+                elif action == "get_trip_days":
+                    criteria = self.effective_criteria(
+                        user_id, today=today
+                    )
+                    message = (
+                        f"目前旅遊天數：{criteria.trip_days} 天"
+                        f"（{criteria.trip_days} 天 {criteria.trip_days - 1} 夜）。"
+                    )
+                elif action == "set_trip_days":
+                    if command.trip_days is None:
+                        raise ValueError("Missing trip_days value.")
+                    candidate = replace(
+                        current_settings, trip_days=command.trip_days
+                    )
+                    criteria = resolve_criteria(
+                        self.settings, candidate, today=today
+                    )
+                    self.store.save_user_search_settings(
+                        user_id, candidate, self.now()
+                    )
+                    message = (
+                        f"已將旅遊天數設為 {criteria.trip_days} 天"
+                        f"（{criteria.trip_days} 天 {criteria.trip_days - 1} 夜）。"
+                    )
+                elif action == "get_dates":
+                    criteria = self.effective_criteria(
+                        user_id, today=today
+                    )
+                    message = (
+                        f"目前搜索日期：{criteria.date_start.isoformat()}～"
+                        f"{criteria.date_end.isoformat()}"
+                        f"（共 {criteria.search_days} 天）。"
+                    )
+                elif action == "set_dates":
+                    if command.date_start is None or command.date_end is None:
+                        raise ValueError("Missing date range values.")
+                    candidate = replace(
+                        current_settings,
+                        date_start=command.date_start,
+                        date_end=command.date_end,
+                    )
+                    criteria = resolve_criteria(
+                        self.settings, candidate, today=today
+                    )
+                    self.store.save_user_search_settings(
+                        user_id, candidate, self.now()
+                    )
+                    message = (
+                        f"已將搜索日期設為 {criteria.date_start.isoformat()}～"
+                        f"{criteria.date_end.isoformat()}"
+                        f"（共 {criteria.search_days} 天）。"
+                    )
+                else:
+                    raise ValueError(
+                        f"Unknown slash command action: {action}"
+                    )
         except SearchValidationError as error:
             message = str(error)
         try:
@@ -589,7 +608,10 @@ class TravelBotService:
 
             criteria, members = next(iter(groups.values()))
             outcome = await self.search(
-                manual=not scheduled, criteria=criteria
+                manual=not scheduled,
+                criteria_factory=lambda today, members=members: (
+                    self.effective_criteria(members[0], today=today)
+                ),
             )
             if outcome.status == "error":
                 finish("provider_error", self.now())
@@ -678,7 +700,10 @@ class TravelBotService:
             )
             try:
                 outcome = await self.search(
-                    manual=not scheduled, criteria=criteria
+                    manual=not scheduled,
+                    criteria_factory=lambda today, members=members: (
+                        self.effective_criteria(members[0], today=today)
+                    ),
                 )
             except asyncio.CancelledError:
                 raise

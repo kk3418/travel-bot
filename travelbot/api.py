@@ -173,7 +173,7 @@ def create_app(
             )
             return JSONResponse({"error": "unauthorized"}, status_code=401)
         try:
-            criteria = _parse_api_criteria(
+            _parse_api_criteria(
                 settings,
                 today=service.now().date(),
                 destination=destination,
@@ -182,17 +182,39 @@ def create_app(
                 date_end=date_end,
             )
         except SearchValidationError as error:
-            payload: dict[str, object] = {
-                "error": "invalid_query_parameters",
-                "message": str(error),
-            }
-            if error.field:
-                payload["field"] = error.field
-            return JSONResponse(payload, status_code=400)
-        outcome = await service.search(manual=True, criteria=criteria)
+            return _invalid_query_parameters_response(error)
+
+        def criteria_factory(day: date) -> SearchCriteria:
+            return _parse_api_criteria(
+                settings,
+                today=day,
+                destination=destination,
+                trip_days=trip_days,
+                date_start=date_start,
+                date_end=date_end,
+            )
+
+        try:
+            outcome = await service.search(
+                manual=True, criteria_factory=criteria_factory
+            )
+        except SearchValidationError as error:
+            return _invalid_query_parameters_response(error)
         return JSONResponse(_serialize_outcome(outcome))
 
     return app
+
+
+def _invalid_query_parameters_response(
+    error: SearchValidationError,
+) -> JSONResponse:
+    payload: dict[str, object] = {
+        "error": "invalid_query_parameters",
+        "message": str(error),
+    }
+    if error.field:
+        payload["field"] = error.field
+    return JSONResponse(payload, status_code=400)
 
 
 def _parse_api_criteria(
