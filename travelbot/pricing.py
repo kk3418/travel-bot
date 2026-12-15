@@ -10,7 +10,12 @@ OVERSIZED_OFFER_WARNING = (
 )
 
 
-def build_search_plan(settings: Settings, today: date | None = None) -> SearchPlan:
+def build_search_plan(
+    settings: Settings,
+    today: date | None = None,
+    *,
+    trip_days: int | None = None,
+) -> SearchPlan:
     """Build the single-route plan, skipping departure dates before today."""
     local_today = today or date.today()
     start = max(settings.date_start, local_today)
@@ -23,7 +28,7 @@ def build_search_plan(settings: Settings, today: date | None = None) -> SearchPl
         origin=settings.origin,
         destination=settings.destination,
         departure_dates=departure_dates,
-        trip_days=settings.trip_days,
+        trip_days=settings.trip_days if trip_days is None else trip_days,
         airlines=settings.airlines,
     )
 

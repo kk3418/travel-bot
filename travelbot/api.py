@@ -249,12 +249,24 @@ async def _handle_event(
             logger.exception("Could not process LINE follow event.")
         return
 
-    from .commands import CommandError, parse_immediate_command
+    from .commands import (
+        CommandError,
+        parse_immediate_command,
+        parse_trip_days_command,
+    )
 
+    text = str(message.get("text", ""))
     try:
-        if not parse_immediate_command(str(message.get("text", ""))):
+        if parse_immediate_command(text):
+            await service.handle_immediate_query(reply_token, sender_id)
             return
-        await service.handle_immediate_query(reply_token, sender_id)
+        trip_days_command = parse_trip_days_command(text)
+        if trip_days_command is None:
+            return
+        action, value = trip_days_command
+        await service.handle_trip_days_command(
+            reply_token, sender_id, action, value
+        )
     except CommandError as error:
         try:
             await line.reply(reply_token, str(error))

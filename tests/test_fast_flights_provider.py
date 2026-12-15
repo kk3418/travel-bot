@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 from datetime import date, datetime, time
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from fast_flights.model import (
@@ -269,6 +270,107 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         results = await provider.search(PLAN, now=NOW)
         self.assertEqual(results[0].status, "ok")
         self.assertEqual(calls, 2)
+
+    async def test_jitter_applies_to_date_interval_and_retry_delay(self) -> None:
+        plan = SearchPlan(
+            origin="TPE",
+            destination="FUK",
+            departure_dates=(
+                date(2027, 2, 8),
+                date(2027, 2, 9),
+                date(2027, 2, 10),
+            ),
+            trip_days=6,
+            airlines=("IT", "CI"),
+        )
+        factors = iter([4.0 / 3.0, 2.0 / 3.0, 1.0])
+        factor_calls = 0
+
+        def next_factor() -> float:
+            nonlocal factor_calls
+            factor_calls += 1
+            return next(factors)
+
+        sleeps: list[float] = []
+
+        async def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+
+        calls = 0
+
+        def fetch(_: object) -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("temporary network error")
+            return FAKE_HTML
+
+        provider = FastFlightsProvider(
+            fetch_html=fetch,
+            parse_html=lambda _: make_result_list([]),
+            request_interval_seconds=1.5,
+            retry_delay_seconds=2.0,
+            max_attempts=2,
+            jitter_factor=next_factor,
+        )
+        with patch(
+            "travelbot.fast_flights_provider.asyncio.sleep", side_effect=fake_sleep
+        ):
+            results = await provider.search(plan, now=NOW)
+
+        self.assertEqual(len(results), 3)
+        self.assertEqual(factor_calls, 3)
+        self.assertEqual(len(sleeps), 3)
+        self.assertAlmostEqual(sleeps[0], 1.5 * 4.0 / 3.0)
+        self.assertAlmostEqual(sleeps[1], 2.0 * 2.0 / 3.0)
+        self.assertAlmostEqual(sleeps[2], 1.5)
+
+    async def test_zero_bases_skip_waiting_and_jitter_draws(self) -> None:
+        plan = SearchPlan(
+            origin="TPE",
+            destination="FUK",
+            departure_dates=(date(2027, 2, 8), date(2027, 2, 9)),
+            trip_days=6,
+            airlines=("IT", "CI"),
+        )
+        draws = 0
+
+        def factor() -> float:
+            nonlocal draws
+            draws += 1
+            return 1.0
+
+        async def fail_sleep(_: float) -> None:
+            self.fail("sleep should not be called for zero bases")
+
+        provider = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=lambda _: make_result_list([]),
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+            jitter_factor=factor,
+        )
+        with patch(
+            "travelbot.fast_flights_provider.asyncio.sleep", side_effect=fail_sleep
+        ):
+            await provider.search(plan, now=NOW)
+        self.assertEqual(draws, 0)
+
+    def test_default_jitter_stays_within_expected_bounds(self) -> None:
+        provider = FastFlightsProvider()
+        self.assertEqual(provider._wait_seconds(0), 0.0)
+        interval_values = [provider._wait_seconds(1.5) for _ in range(50)]
+        retry_values = [provider._wait_seconds(2.0) for _ in range(50)]
+        self.assertTrue(
+            all(1.0 <= value <= 2.0 for value in interval_values), interval_values
+        )
+        self.assertTrue(
+            all(
+                4.0 / 3.0 <= value <= 8.0 / 3.0 for value in retry_values
+            ),
+            retry_values,
+        )
+        self.assertGreater(len(set(interval_values)), 1)
 
     async def test_nonstop_airport_and_date_mismatches_are_skipped(self) -> None:
         parsed = make_result_list(

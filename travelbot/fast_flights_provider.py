@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import re
 from datetime import date, datetime, time
 from typing import Any, Callable, Iterable
@@ -39,6 +40,7 @@ class FastFlightsProvider:
         retry_delay_seconds: float = 2.0,
         per_request_timeout_seconds: float = 30.0,
         max_attempts: int = 2,
+        jitter_factor: Callable[[], float] | None = None,
     ) -> None:
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1.")
@@ -48,6 +50,14 @@ class FastFlightsProvider:
         self._retry_delay_seconds = max(0.0, retry_delay_seconds)
         self._per_request_timeout_seconds = per_request_timeout_seconds
         self._max_attempts = max_attempts
+        self._jitter_factor = jitter_factor or (
+            lambda: random.uniform(2.0 / 3.0, 4.0 / 3.0)
+        )
+
+    def _wait_seconds(self, base: float) -> float:
+        if base <= 0:
+            return 0.0
+        return base * self._jitter_factor()
 
     @property
     def configured(self) -> bool:
@@ -61,8 +71,10 @@ class FastFlightsProvider:
     ) -> tuple[DateSearchResult, ...]:
         results: list[DateSearchResult] = []
         for index, departure_date in enumerate(plan.departure_dates):
-            if index and self._request_interval_seconds:
-                await asyncio.sleep(self._request_interval_seconds)
+            if index and self._request_interval_seconds > 0:
+                await asyncio.sleep(
+                    self._wait_seconds(self._request_interval_seconds)
+                )
             results.append(await self._search_date(plan, departure_date, now))
         statuses = [result.status for result in results]
         logger.info(
@@ -149,8 +161,10 @@ class FastFlightsProvider:
                         departure_date,
                         error,
                     )
-                    if self._retry_delay_seconds:
-                        await asyncio.sleep(self._retry_delay_seconds)
+                    if self._retry_delay_seconds > 0:
+                        await asyncio.sleep(
+                            self._wait_seconds(self._retry_delay_seconds)
+                        )
         return DateSearchResult(
             departure_date=departure_date,
             return_date=return_date,
