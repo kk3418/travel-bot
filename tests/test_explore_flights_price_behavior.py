@@ -89,7 +89,7 @@ class ExploreFlightsPriceEndpointBehaviorTests(unittest.IsolatedAsyncioTestCase)
         app = create_app(
             self.settings,
             provider=self.provider,
-            line_client=self.line,
+            transport=self.line,
             store=self.store,
             start_scheduler=False,
             clock=lambda: NOW,
@@ -190,7 +190,7 @@ class ExploreFlightsPriceUnconfiguredTokenTests(unittest.IsolatedAsyncioTestCase
             app = create_app(
                 settings,
                 provider=provider,
-                line_client=FakeLineClient(),
+                transport=FakeLineClient(),
                 store=store,
                 start_scheduler=False,
                 clock=lambda: NOW,

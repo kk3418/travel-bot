@@ -73,7 +73,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.app = create_app(
             self.settings,
             provider=self.provider,
-            line_client=self.line,
+            transport=self.line,
             store=self.store,
             start_scheduler=False,
             clock=lambda: NOW,
@@ -308,7 +308,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         app = create_app(
             settings,
             provider=self.provider,
-            line_client=self.line,
+            transport=self.line,
             store=self.store,
             start_scheduler=False,
             clock=lambda: NOW,
@@ -335,7 +335,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         app = create_app(
             settings,
             provider=provider,
-            line_client=self.line,
+            transport=self.line,
             store=store,
             start_scheduler=False,
             clock=lambda: NOW,
@@ -363,7 +363,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         app = create_app(
             settings,
             provider=provider,
-            line_client=self.line,
+            transport=self.line,
             store=store,
             start_scheduler=False,
             clock=lambda: NOW,
@@ -497,7 +497,7 @@ class ExploreFlightsPriceCrossMidnightTests(unittest.IsolatedAsyncioTestCase):
             app = create_app(
                 settings,
                 provider=provider,  # type: ignore[arg-type]
-                line_client=FakeLineClient(),
+                transport=FakeLineClient(),
                 store=store,
                 start_scheduler=False,
                 clock=lambda: clock[0],

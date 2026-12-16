@@ -19,11 +19,13 @@ from tests.helpers import (
     make_date_result,
     make_offer,
     make_settings,
+    message_text_content,
 )
 from travelbot.api import _handle_event, create_app
 from travelbot.config import load_settings
 from travelbot.fast_flights_provider import FastFlightsProvider
-from travelbot.line import _message_objects
+from travelbot.bot.line import _message_objects
+from travelbot.bot.message import CarouselMessage
 from travelbot.models import UserSearchSettings
 from travelbot.provider import UnconfiguredFlightProvider
 from travelbot.service import SOURCE_UNCONFIGURED_MESSAGE
@@ -53,7 +55,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.app = create_app(
             self.settings,
             provider=UnconfiguredFlightProvider(),
-            line_client=self.line,
+            transport=self.line,
             store=self.store,
             start_scheduler=False,
             clock=lambda: NOW,
@@ -81,7 +83,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             app = create_app(
                 settings,
                 provider=FakeFlightProvider(),
-                line_client=FakeLineClient(),
+                transport=FakeLineClient(),
                 store=store,
                 start_scheduler=False,
             )
@@ -101,7 +103,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_default_app_assembles_fast_flights_provider_without_network(self) -> None:
         app = create_app(
             self.settings,
-            line_client=self.line,
+            transport=self.line,
             store=self.store,
             start_scheduler=False,
         )
@@ -178,7 +180,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         app = create_app(
             settings,
             provider=provider,
-            line_client=line,
+            transport=line,
             store=store,
             start_scheduler=False,
             clock=lambda: NOW,
@@ -230,8 +232,8 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(len(line.push_requests), 1)
             message = line.push_requests[0][1][0]
-            self.assertIsNotNone(message.flex)
-            self.assertIn("TPE ⇄ FUK", message.text)
+            self.assertIsInstance(message, CarouselMessage)
+            self.assertIn("TPE ⇄ FUK", message_text_content(message))
         finally:
             store.close()
 

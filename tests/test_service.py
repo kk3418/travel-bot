@@ -16,7 +16,9 @@ from tests.helpers import (
     make_settings,
     message_text_content,
 )
-from travelbot.commands import CommandError, parse_slash_command
+from travelbot.bot.base import ReplyTarget
+from travelbot.bot.commands import CommandError, parse_slash_command
+from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.models import SearchCriteria, SearchOutcome, UserSearchSettings
 from travelbot.service import (
     GLOBAL_ERROR_MESSAGE,
@@ -95,10 +97,11 @@ class ServiceTestsBase(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         command = parse_slash_command(text)
         assert command is not None
+        target = ReplyTarget(reply_token)
         if command.action == "query":
-            await service.handle_immediate_query(reply_token, user_id)
+            await service.handle_immediate_query(target, user_id)
         else:
-            await service.handle_search_command(reply_token, user_id, command)
+            await service.handle_search_command(target, user_id, command)
 
 
 class CountingProvider:
@@ -332,8 +335,8 @@ class SearchTests(ServiceTestsBase):
         self.assertIs(second, first)
         second_messages = service.format_outcome_messages(second)
         self.assertEqual(
-            [(message.text, message.flex) for message in first_messages],
-            [(message.text, message.flex) for message in second_messages],
+            first_messages,
+            second_messages,
         )
         self.assertEqual(len(provider.plans), 1)
         self.assertEqual(self.store.search_count(NOW.date()), 1)
@@ -641,7 +644,7 @@ class FormattingTests(ServiceTestsBase):
         messages = service.format_push_messages(outcome)
         self.assertEqual(len(messages), 1)
         self.assertEqual(len(messages[0].offers), 1)
-        self.assertIsNotNone(messages[0].flex)
+        self.assertIsInstance(messages[0], CarouselMessage)
         content = message_text_content(messages[0])
         self.assertIn("TPE ⇄ FUK｜台灣虎航", content)
         self.assertIn("去程 2027-02-08｜08:30–12:00", content)
@@ -853,7 +856,7 @@ class DailyRunTests(ServiceTestsBase):
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 13),
         )
-        await service.handle_immediate_query("reply-token", "user-id")
+        await service.handle_immediate_query(ReplyTarget("reply-token"), "user-id")
         self.assertEqual(len(line.reply_requests), 1)
         self.assertEqual(line.reply_requests[0][0], "reply-token")
         self.assertEqual(
@@ -881,19 +884,19 @@ class DailyRunTests(ServiceTestsBase):
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 13),
         )
-        await service.handle_immediate_query("reply-1", "U-a")
-        await service.handle_immediate_query("reply-2", "U-b")
+        await service.handle_immediate_query(ReplyTarget("reply-1"), "U-a")
+        await service.handle_immediate_query(ReplyTarget("reply-2"), "U-b")
         self.assertEqual(len(line.reply_requests), 2)
         self.assertEqual(
             line.reply_requests[0][1][0].text, QUERY_IN_PROGRESS_MESSAGE
         )
-        self.assertIsNotNone(line.reply_requests[1][1][0].flex)
+        self.assertIsInstance(line.reply_requests[1][1][0], CarouselMessage)
         self.assertEqual(len(line.push_requests), 1)
         self.assertEqual(len(provider.plans), 1)
         self.assertEqual(self.store.search_count(NOW.date()), 1)
         first = line.push_requests[0][1][0]
         second = line.reply_requests[1][1][0]
-        self.assertEqual((first.text, first.flex), (second.text, second.flex))
+        self.assertEqual(first, second)
 
     async def test_immediate_query_quota_exhausted_replies_without_calling_provider(
         self,
@@ -916,7 +919,7 @@ class DailyRunTests(ServiceTestsBase):
             service._cache.clear()
             await service.search(manual=True, criteria=self.search_criteria)
         service._cache.clear()
-        await service.handle_immediate_query("reply-token", "user-id")
+        await service.handle_immediate_query(ReplyTarget("reply-token"), "user-id")
         self.assertEqual(len(line.reply_requests), 1)
         self.assertEqual(
             line.reply_requests[0][1][0].text, QUOTA_EXHAUSTED_MESSAGE
@@ -949,8 +952,8 @@ class DailyRunTests(ServiceTestsBase):
         first_messages = line.push_requests[0][1]
         second_messages = line.push_requests[1][1]
         self.assertEqual(
-            [(message.text, message.flex) for message in first_messages],
-            [(message.text, message.flex) for message in second_messages],
+            first_messages,
+            second_messages,
         )
 
     async def test_partial_push_failure_marks_notified_partial_and_continues(
@@ -1007,7 +1010,7 @@ class DailyRunTests(ServiceTestsBase):
         self.assertTrue(
             any(
                 record.levelname == "WARNING"
-                and "push batch" in record.getMessage()
+                and "push failed" in record.getMessage()
                 for record in logs.records
             )
         )
@@ -1076,7 +1079,7 @@ class DailyRunTests(ServiceTestsBase):
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 13),
         )
-        await service.handle_follow("follow-reply")
+        await service.handle_follow(ReplyTarget("follow-reply"))
         self.assertEqual(len(line.reply_requests), 1)
         self.assertEqual(line.reply_requests[0][0], "follow-reply")
         text = line.reply_requests[0][1][0].text
@@ -1089,7 +1092,7 @@ class DailyRunTests(ServiceTestsBase):
         line.fail_reply_request_at = 1
         service, _, _ = self.make_service(line=line)
         with self.assertLogs("travelbot.service", level="WARNING"):
-            await service.handle_follow("follow-reply")
+            await service.handle_follow(ReplyTarget("follow-reply"))
 
     async def test_interrupted_schedule_can_be_reclaimed(self) -> None:
         provider = SlowFakeFlightProvider(
@@ -1157,7 +1160,7 @@ class DailyRunTests(ServiceTestsBase):
         )
         line.fail_reply_request_at = 1
         with self.assertLogs("travelbot.service", level="WARNING") as logs:
-            await service.handle_immediate_query("reply-token", "user-id")
+            await service.handle_immediate_query(ReplyTarget("reply-token"), "user-id")
         self.assertTrue(
             any("in-progress ACK failed" in record.getMessage() for record in logs.records)
         )
@@ -1184,7 +1187,7 @@ class DailyRunTests(ServiceTestsBase):
             date_end=date(2027, 2, 13),
         )
         task = asyncio.create_task(
-            service.handle_immediate_query("reply-token", "user-id")
+            service.handle_immediate_query(ReplyTarget("reply-token"), "user-id")
         )
         await asyncio.wait_for(provider.started.wait(), timeout=1)
         # The ACK reply is already sent before the provider starts.
@@ -1241,12 +1244,12 @@ class FirstReplyBlockingLineClient(FakeLineClient):
         self.release_first_reply = asyncio.Event()
         self._reply_count = 0
 
-    async def reply(self, reply_token: str, text: str) -> None:
+    async def reply(self, target: ReplyTarget, messages: tuple) -> None:
         self._reply_count += 1
         if self._reply_count == 1:
             self.first_reply_started.set()
             await self.release_first_reply.wait()
-        await super().reply(reply_token, text)
+        await super().reply(target, messages)
 
 
 class BlockingReplyLineClient(FakeLineClient):
@@ -1256,16 +1259,17 @@ class BlockingReplyLineClient(FakeLineClient):
         self.release_reply = asyncio.Event()
         self.events: list[tuple[str, str]] = []
 
-    async def reply(self, reply_token: str, text: str) -> None:
+    async def reply(self, target: ReplyTarget, messages: tuple) -> None:
+        text = messages[0].text
         self.events.append(("reply_start", text))
         self.reply_started.set()
         await self.release_reply.wait()
-        await super().reply(reply_token, text)
+        await super().reply(target, messages)
         self.events.append(("reply_end", text))
 
-    async def push_messages(self, recipient_id, messages) -> None:
+    async def push(self, recipient_id: str, messages: tuple) -> None:
         self.events.append(("push", recipient_id))
-        await super().push_messages(recipient_id, messages)
+        await super().push(recipient_id, messages)
 
 
 def results_for_plan(plan):
@@ -1401,8 +1405,8 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         await self.send_slash(
             service, "r3", "U-b", "/日期 2027-02-08 2027-02-21"
         )
-        await service.handle_immediate_query("q1", "U-a")
-        await service.handle_immediate_query("q2", "U-b")
+        await service.handle_immediate_query(ReplyTarget("q1"), "U-a")
+        await service.handle_immediate_query(ReplyTarget("q2"), "U-b")
         self.assertEqual(
             [(plan.destination, plan.trip_days) for plan in provider.plans],
             [("KIX", 8), ("FUK", 6)],
@@ -1424,9 +1428,9 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
 
         pushes_before = len(line.push_requests)
         replies_before = len(line.reply_requests)
-        await service.handle_immediate_query("q3", "U-a")
+        await service.handle_immediate_query(ReplyTarget("q3"), "U-a")
         cached = line.reply_requests[replies_before][1][0]
-        self.assertEqual((cached.text, cached.flex), (a_result.text, a_result.flex))
+        self.assertEqual(cached, a_result)
         self.assertEqual(len(line.push_requests), pushes_before)
         self.assertEqual(len(provider.plans), 2)
 
@@ -1435,13 +1439,13 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         service, provider, line = self.make_service(
             provider,  # type: ignore[arg-type]
         )
-        await service.handle_immediate_query("q1", "U-a")
+        await service.handle_immediate_query(ReplyTarget("q1"), "U-a")
         await self.send_slash(service, "r1", "U-a", "/目的地 KIX")
-        await service.handle_immediate_query("q2", "U-a")
+        await service.handle_immediate_query(ReplyTarget("q2"), "U-a")
         await self.send_slash(
             service, "r2", "U-a", "/日期 2027-02-08 2027-02-21"
         )
-        await service.handle_immediate_query("q3", "U-a")
+        await service.handle_immediate_query(ReplyTarget("q3"), "U-a")
         self.assertEqual(len(provider.plans), 3)
         self.assertEqual(
             [(plan.destination, plan.departure_dates[0]) for plan in provider.plans],
@@ -1564,7 +1568,7 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
                 date_end=date(2027, 2, 14),
             ),
         )
-        await service2.handle_immediate_query("r8", "U-b")
+        await service2.handle_immediate_query(ReplyTarget("r8"), "U-b")
         plan = provider2.plans[-1]
         self.assertEqual(plan.destination, "KIX")
         self.assertEqual(plan.trip_days, 7)
@@ -1639,8 +1643,8 @@ class GroupedDailyRunTests(ServiceTestsBase):
             recipient: messages[0] for recipient, messages in line.push_requests
         }
         self.assertEqual(
-            (by_recipient["U-a"].text, by_recipient["U-a"].flex),
-            (by_recipient["U-c"].text, by_recipient["U-c"].flex),
+            by_recipient["U-a"],
+            by_recipient["U-c"],
         )
         self.assertIn(
             "TPE ⇄ KIX", message_text_content(by_recipient["U-a"])
@@ -2102,7 +2106,7 @@ class ImmediateQueryAckTests(ServiceTestsBase):
             date_end=date(2027, 2, 13),
         )
         task = asyncio.create_task(
-            service.handle_immediate_query("reply", "U-a")
+            service.handle_immediate_query(ReplyTarget("reply"), "U-a")
         )
         await asyncio.wait_for(line.reply_started.wait(), timeout=1)
         for _ in range(5):
@@ -2129,7 +2133,7 @@ class ImmediateQueryAckTests(ServiceTestsBase):
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 13),
         )
-        await service.handle_immediate_query("r1", "U-a")
+        await service.handle_immediate_query(ReplyTarget("r1"), "U-a")
         self.assertEqual(
             line.reply_requests[0][1][0].text, SOURCE_UNCONFIGURED_MESSAGE
         )
@@ -2144,7 +2148,7 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         service._clock = lambda: datetime(
             2027, 3, 1, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")
         )
-        await service.handle_immediate_query("r2", "U-a")
+        await service.handle_immediate_query(ReplyTarget("r2"), "U-a")
         self.assertEqual(
             line.reply_requests[0][1][0].text, NO_PUSH_CONTENT_MESSAGE
         )
@@ -2168,10 +2172,10 @@ class ImmediateQueryAckTests(ServiceTestsBase):
             date_end=date(2027, 2, 13),
         )
         first = asyncio.create_task(
-            service.handle_immediate_query("r1", "U-a")
+            service.handle_immediate_query(ReplyTarget("r1"), "U-a")
         )
         second = asyncio.create_task(
-            service.handle_immediate_query("r2", "U-a")
+            service.handle_immediate_query(ReplyTarget("r2"), "U-a")
         )
         await asyncio.wait_for(provider.first_started.wait(), timeout=1)
         for _ in range(20):
@@ -2191,7 +2195,7 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         self.assertEqual(self.store.search_count(NOW.date()), 1)
         self.assertEqual(len(line.push_requests), 2)
         self.assertTrue(
-            all(messages[0].flex is not None for _, messages in line.push_requests)
+            all(isinstance(messages[0], CarouselMessage) for _, messages in line.push_requests)
         )
 
     async def test_AC7b_first_failure_allows_waiting_request_to_retry(
@@ -2211,10 +2215,10 @@ class ImmediateQueryAckTests(ServiceTestsBase):
             date_end=date(2027, 2, 13),
         )
         first = asyncio.create_task(
-            service.handle_immediate_query("r1", "U-a")
+            service.handle_immediate_query(ReplyTarget("r1"), "U-a")
         )
         second = asyncio.create_task(
-            service.handle_immediate_query("r2", "U-a")
+            service.handle_immediate_query(ReplyTarget("r2"), "U-a")
         )
         await asyncio.wait_for(provider.first_started.wait(), timeout=1)
         for _ in range(20):
@@ -2227,8 +2231,8 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         self.assertEqual(self.store.search_count(NOW.date()), 2)
         self.assertEqual(len(line.push_requests), 2)
         pushed_messages = [messages[0] for _, messages in line.push_requests]
-        self.assertIn(GLOBAL_ERROR_MESSAGE, [m.text for m in pushed_messages])
-        self.assertTrue(any(m.flex is not None for m in pushed_messages))
+        self.assertIn(GLOBAL_ERROR_MESSAGE, [m.text for m in pushed_messages if isinstance(m, StatusMessage)])
+        self.assertTrue(any(isinstance(m, CarouselMessage) for m in pushed_messages))
 
     async def test_AC7b_quota_stolen_after_both_prechecks_pushes_quota_message(
         self,
@@ -2252,11 +2256,11 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         # The first request passes its precheck and blocks on its ACK reply,
         # before it can claim the single search quota.
         first = asyncio.create_task(
-            service.handle_immediate_query("r1", "U-a")
+            service.handle_immediate_query(ReplyTarget("r1"), "U-a")
         )
         await asyncio.wait_for(line.first_reply_started.wait(), timeout=1)
         second = asyncio.create_task(
-            service.handle_immediate_query("r2", "U-a")
+            service.handle_immediate_query(ReplyTarget("r2"), "U-a")
         )
         await asyncio.wait_for(provider.first_started.wait(), timeout=1)
         # The second request's ACK was sent; release the first ACK so both
@@ -2293,11 +2297,11 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         )
         await self.send_slash(service, "r0", "U-a", "/天數 8")
         first = asyncio.create_task(
-            service.handle_immediate_query("r1", "U-a")
+            service.handle_immediate_query(ReplyTarget("r1"), "U-a")
         )
         await asyncio.wait_for(provider.first_started.wait(), timeout=1)
         second = asyncio.create_task(
-            service.handle_immediate_query("r2", "U-b")
+            service.handle_immediate_query(ReplyTarget("r2"), "U-b")
         )
         for _ in range(20):
             if len(line.reply_requests) >= 2:
@@ -2311,7 +2315,7 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         self.assertEqual(self.store.search_count(NOW.date()), 2)
         self.assertEqual(len(line.push_requests), 2)
         self.assertTrue(
-            all(messages[0].flex is not None for _, messages in line.push_requests)
+            all(isinstance(messages[0], CarouselMessage) for _, messages in line.push_requests)
         )
 
     async def test_AC7c_cross_midnight_waiting_request_rechecks_date(
@@ -2335,11 +2339,11 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         ]
         service._clock = lambda: clock[0]
         first = asyncio.create_task(
-            service.handle_immediate_query("r1", "U-a")
+            service.handle_immediate_query(ReplyTarget("r1"), "U-a")
         )
         await asyncio.wait_for(provider.started.wait(), timeout=1)
         second = asyncio.create_task(
-            service.handle_immediate_query("r2", "U-a")
+            service.handle_immediate_query(ReplyTarget("r2"), "U-a")
         )
         for _ in range(20):
             if len(line.reply_requests) >= 2 and service._search_lock._waiters:
@@ -2361,7 +2365,7 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         )
         self.assertEqual(len(line.push_requests), 2)
         self.assertTrue(
-            all(messages[0].flex is not None for _, messages in line.push_requests)
+            all(isinstance(messages[0], CarouselMessage) for _, messages in line.push_requests)
         )
 
 

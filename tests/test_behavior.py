@@ -21,7 +21,8 @@ from tests.helpers import (
     make_settings,
 )
 from travelbot.api import create_app
-from travelbot.line import _message_objects
+from travelbot.bot.line import _message_objects
+from travelbot.bot.message import CarouselMessage
 from travelbot.models import UserSearchSettings
 from travelbot.store import NotificationStore
 
@@ -81,7 +82,7 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.app = create_app(
             self.settings,
             provider=self.provider,
-            line_client=self.line,
+            transport=self.line,
             store=self.store,
             start_scheduler=False,
             clock=lambda: NOW,
@@ -166,7 +167,7 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
 
         first = self.line.push_requests[0][1][0]
         second = self.line.reply_requests[1][1][0]
-        self.assertEqual((first.text, first.flex), (second.text, second.flex))
+        self.assertEqual(first, second)
         for request in self.line.reply_requests:
             payload = _message_objects(request[1])[0]
             self.assertEqual(
@@ -190,8 +191,8 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
         await self._wait_until(lambda: len(self.line.reply_requests) == 1)
         self.assertEqual(len(self.provider.plans), 1)
         self.assertEqual(
-            self.line.push_requests[0][1][0].text,
-            self.line.reply_requests[0][1][0].text,
+            self.line.push_requests[0][1][0],
+            self.line.reply_requests[0][1][0],
         )
 
     async def test_AC8_quota_exhausted_with_cache_still_replies(self) -> None:
@@ -215,7 +216,7 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
         app = create_app(
             settings,
             provider=provider,
-            line_client=line,
+            transport=line,
             store=store,
             start_scheduler=False,
             clock=lambda: NOW,
@@ -247,7 +248,7 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(response.status_code, 200)
             await self._wait_until(lambda: len(line.reply_requests) == 1)
-            self.assertIsNotNone(line.reply_requests[0][1][0].flex)
+            self.assertIsInstance(line.reply_requests[0][1][0], CarouselMessage)
             self.assertEqual(store.search_count(NOW.date()), 1)
         finally:
             await client.aclose()

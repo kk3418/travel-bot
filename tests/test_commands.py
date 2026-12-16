@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 from datetime import date
 
-from travelbot.commands import (
+from travelbot.bot.commands import (
     DATE_USAGE_MESSAGE,
     DESTINATION_USAGE_MESSAGE,
     INVALID_DATE_MESSAGE,

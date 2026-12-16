@@ -22,6 +22,7 @@ from tests.helpers import (
     message_text_content,
 )
 from travelbot.api import create_app
+from travelbot.bot.message import CarouselMessage
 from travelbot.models import UserSearchSettings
 from travelbot.service import (
     QUERY_IN_PROGRESS_MESSAGE,
@@ -137,7 +138,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         app = create_app(
             settings,
             provider=provider,
-            line_client=line,
+            transport=line,
             store=notification_store,
             start_scheduler=False,
             clock=lambda: NOW,
@@ -275,7 +276,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         while len(line.reply_requests) == replies_before:
             await asyncio.sleep(0)
         cached = line.reply_requests[-1][1][0]
-        self.assertEqual((cached.text, cached.flex), (a_result.text, a_result.flex))
+        self.assertEqual(cached, a_result)
         self.assertEqual(len(line.push_requests), pushes_before)
         self.assertEqual(len(provider.plans), 2)
 
@@ -327,8 +328,8 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
             recipient: messages[0] for recipient, messages in line.push_requests
         }
         self.assertEqual(
-            (by_recipient["U-a"].text, by_recipient["U-a"].flex),
-            (by_recipient["U-c"].text, by_recipient["U-c"].flex),
+            by_recipient["U-a"],
+            by_recipient["U-c"],
         )
         self.assertIn(
             "回程 2027-02-15", message_text_content(by_recipient["U-a"])
@@ -401,8 +402,8 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
             recipient: messages[0] for recipient, messages in line.push_requests
         }
         self.assertEqual(
-            (by_recipient["U-a"].text, by_recipient["U-a"].flex),
-            (by_recipient["U-c"].text, by_recipient["U-c"].flex),
+            by_recipient["U-a"],
+            by_recipient["U-c"],
         )
         self.assertIn(
             "TPE ⇄ KIX", message_text_content(by_recipient["U-a"])
@@ -458,7 +459,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(line.reply_event.wait(), timeout=2)
         while len(line.reply_requests) == replies_before:
             await asyncio.sleep(0)
-        self.assertIsNotNone(line.reply_requests[-1][1][0].flex)
+        self.assertIsInstance(line.reply_requests[-1][1][0], CarouselMessage)
         self.assertEqual(len(line.push_requests), pushes_before)
 
         # A different trip_days has no cache and the daily quota of 1 is spent:
