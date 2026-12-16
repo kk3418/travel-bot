@@ -757,6 +757,7 @@ class TravelBotService:
                         channel,
                     )
                     failure_kinds.append("message_too_long")
+                    failed_users += len(channel_members)
                     continue
                 any_messages = True
                 group_offers += sum(len(message.offers) for message in messages)

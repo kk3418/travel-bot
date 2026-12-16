@@ -128,6 +128,20 @@ class TelegramRenderTests(unittest.TestCase):
         payload = message_payloads((StatusMessage(long_text),))[0]
         self.assertEqual(len(payload["text"]), TELEGRAM_MAX_TEXT_CHARS)
 
+    def test_all_offers_oversized_returns_warning_status(self) -> None:
+        offers = (
+            make_offer(booking_url="https://example.com/" + "x" * 10000),
+            make_offer(
+                departure_date=date(2027, 2, 9),
+                return_date=date(2027, 2, 14),
+                booking_url="https://example.com/" + "y" * 10000,
+            ),
+        )
+        messages = compose_telegram(make_outcome(offers))
+        self.assertEqual(len(messages), 1)
+        self.assertIsInstance(messages[0], StatusMessage)
+        self.assertIn("已略過", messages[0].text)
+
 
 class InboundNormalizationParityTests(unittest.TestCase):
     def test_line_and_telegram_produce_same_inbound_shape(self) -> None:
@@ -214,6 +228,13 @@ class TelegramNormalizeTests(unittest.TestCase):
         self.assertIsNone(
             normalize_update({"update_id": 1, "edited_message": {}}, self.settings)
         )
+
+    def test_empty_or_whitespace_text_is_ignored(self) -> None:
+        for text in ("", "   ", "\n\t"):
+            with self.subTest(text=text):
+                self.assertIsNone(
+                    normalize_update(self._update(text=text), self.settings)
+                )
 
     def test_chat_id_is_normalized_to_string(self) -> None:
         event = normalize_update(self._update(text="/查詢", chat_id=123), self.settings)

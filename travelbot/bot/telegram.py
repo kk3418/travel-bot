@@ -28,6 +28,9 @@ logger = logging.getLogger(__name__)
 TELEGRAM_MAX_TEXT_CHARS = 4096
 # Mirror LINE's carousel page cap so both channels show the same top offers.
 TELEGRAM_MAX_OFFERS = 8
+TELEGRAM_OVERSIZED_WARNING = (
+    "{count} 筆機票因訊息超過 Telegram 字數限制，已略過。"
+)
 
 POLL_TIMEOUT = 50  # long-polling seconds
 POLL_RETRY_DELAY = 5.0  # seconds between failed getUpdates calls
@@ -133,22 +136,41 @@ def compose_telegram(outcome: SearchOutcome) -> tuple[Message, ...]:
     Caps offers at ``TELEGRAM_MAX_OFFERS`` and drops offers that would exceed
     Telegram's 4096-character text limit (either individually, or in
     aggregate), so the pipeline never produces content Telegram would reject.
+    When every offer is dropped, returns a warning ``StatusMessage`` (mirroring
+    LINE's oversized-offer warning) so the user is not left with silence.
     """
     if outcome.status != "results":
         return ()
-    offers = tuple(outcome.offers[:TELEGRAM_MAX_OFFERS])
-    # An offer whose own text block alone exceeds the limit can never fit.
-    offers = tuple(
+    top = tuple(outcome.offers[:TELEGRAM_MAX_OFFERS])
+    if not top:
+        return ()
+    deliverable = tuple(
         offer
-        for offer in offers
+        for offer in top
         if len(offer_text(offer)) <= TELEGRAM_MAX_TEXT_CHARS
     )
-    while offers:
-        message = CarouselMessage(offers=offers, failed_dates=outcome.failed_dates)
+    dropped = len(top) - len(deliverable)
+    fitted = deliverable
+    while fitted:
+        message = CarouselMessage(offers=fitted, failed_dates=outcome.failed_dates)
         if len(carousel_text(message)) <= TELEGRAM_MAX_TEXT_CHARS:
-            return (message,)
-        offers = offers[:-1]
-    return ()
+            break
+        fitted = fitted[:-1]
+        dropped += 1
+    if not fitted:
+        return (
+            StatusMessage(
+                TELEGRAM_OVERSIZED_WARNING.format(
+                    count=dropped or len(outcome.offers)
+                )
+            ),
+        )
+    if dropped:
+        logger.warning(
+            "Skipped %s offers that did not fit the Telegram text limit.",
+            dropped,
+        )
+    return (CarouselMessage(offers=fitted, failed_dates=outcome.failed_dates),)
 
 
 class HttpTelegramClient:
@@ -241,7 +263,11 @@ def normalize_update(
     recipient = Recipient(TELEGRAM_CHANNEL, user_id)
     target = ReplyTarget(user_id, channel=TELEGRAM_CHANNEL)
     stripped = text.strip()
-    if stripped.split()[0] == "/start":
+    parts = stripped.split()
+    if not parts:
+        # Empty / whitespace-only message: silently ignore.
+        return None
+    if parts[0] == "/start":
         return InboundEvent(recipient=recipient, target=target, kind="welcome")
     return InboundEvent(recipient=recipient, target=target, kind="message", text=stripped)
 
@@ -304,7 +330,12 @@ class TelegramPoller:
             # acknowledged command.
             self.store.save_telegram_offset(offset, datetime.now(self.settings.timezone))
             for update in updates:
-                event = normalize_update(update, self.settings)
+                try:
+                    event = normalize_update(update, self.settings)
+                except Exception:
+                    # A malformed update must not kill the poll loop.
+                    logger.exception("Could not normalize a Telegram update.")
+                    continue
                 if event is None:
                     continue
                 task = asyncio.create_task(self._dispatch(event))
