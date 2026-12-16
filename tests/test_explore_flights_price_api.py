@@ -12,6 +12,7 @@ import httpx
 from tests.helpers import (
     FakeFlightProvider,
     FakeLineClient,
+    line_recipient,
     make_date_result,
     make_offer,
     make_settings,
@@ -411,7 +412,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         self.store.save_user_search_settings(
-            "U-allowed",
+            "line:U-allowed",
             UserSearchSettings(destination="KIX", trip_days=8),
             NOW,
         )
@@ -422,7 +423,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.line.replies, [])
         self.assertEqual(self.line.pushes, [])
         self.assertEqual(
-            self.store.get_user_search_settings("U-allowed").destination, "KIX"
+            self.store.get_user_search_settings("line:U-allowed").destination, "KIX"
         )
 
     async def test_api_and_line_share_cache_and_quota_for_same_criteria(
@@ -443,7 +444,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.provider.plans), 1)
 
         self.store.save_user_search_settings(
-            "U-allowed",
+            "line:U-allowed",
             UserSearchSettings(
                 destination="KIX",
                 trip_days=6,
@@ -453,7 +454,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
             NOW,
         )
         outcome = await service.search(
-            manual=True, criteria=service.effective_criteria("U-allowed")
+            manual=True, criteria=service.effective_criteria(line_recipient("U-allowed"))
         )
         self.assertEqual(outcome.status, "results")
         self.assertEqual(len(self.provider.plans), 1)
