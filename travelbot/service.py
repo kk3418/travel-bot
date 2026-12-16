@@ -337,7 +337,7 @@ class TravelBotService:
             await self.transport.reply(target, messages)
         except TransportError:
             logger.exception(
-                "Immediate-query first reply batch failed; attempting push delivery."
+                "Immediate-query reply failed; attempting push delivery."
             )
             await self._push_message_batches(
                 recipient_id,
