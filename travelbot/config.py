@@ -49,6 +49,8 @@ class Settings:
     line_channel_secret: str
     line_channel_access_token: str
     line_allowed_user_ids: tuple[str, ...]
+    telegram_bot_token: str
+    telegram_allowed_chat_ids: tuple[str, ...]
     query_token: str = ""
 
 
@@ -133,6 +135,7 @@ def load_settings(
         maximum=1000,
     )
     line_allowed_user_ids = _line_allowed_user_ids(env)
+    telegram_allowed_chat_ids = _split_user_ids(env.get("TELEGRAM_ALLOWED_CHAT_IDS", ""))
 
     state_value = raw.get("state_file", "data/travelbot.sqlite3")
     if not isinstance(state_value, str) or not state_value.strip():
@@ -154,6 +157,8 @@ def load_settings(
         line_channel_secret=env.get("LINE_CHANNEL_SECRET", ""),
         line_channel_access_token=env.get("LINE_CHANNEL_ACCESS_TOKEN", ""),
         line_allowed_user_ids=line_allowed_user_ids,
+        telegram_bot_token=env.get("TELEGRAM_BOT_TOKEN", ""),
+        telegram_allowed_chat_ids=telegram_allowed_chat_ids,
         query_token=env.get("HTTP_QUERY_TOKEN", "").strip(),
     )
 

@@ -21,9 +21,17 @@ from .criteria import (
     validate_criteria,
 )
 from .fast_flights_provider import FastFlightsProvider
-from .bot.base import ChatTransport, ReplyTarget
-from .bot.line import HttpLineClient, LineApiError, verify_signature
-from .bot.message import StatusMessage
+from .bot.base import (
+    ChatTransport,
+    InboundEvent,
+    LINE_CHANNEL,
+    Recipient,
+    ReplyTarget,
+    TELEGRAM_CHANNEL,
+    TransportRouter,
+)
+from .bot.line import HttpLineClient, verify_signature
+from .bot.telegram import HttpTelegramClient, TelegramPoller
 from .models import FlightOffer, SearchCriteria, SearchOutcome
 from .provider import FlightProvider
 from .scheduler import DailyScheduler
@@ -53,7 +61,7 @@ QUERY_STATUS_MESSAGES = {
 def create_app(
     settings: Settings,
     provider: FlightProvider | None = None,
-    transport: ChatTransport | None = None,
+    transport: TransportRouter | ChatTransport | None = None,
     store: NotificationStore | None = None,
     start_scheduler: bool = True,
     clock: Callable[[], datetime] | None = None,
@@ -63,18 +71,41 @@ def create_app(
         flight_provider: FlightProvider = FastFlightsProvider()
     else:
         flight_provider = provider
-    transport = transport or HttpLineClient(settings.line_channel_access_token)
+
+    telegram_client: HttpTelegramClient | None = None
+    if transport is None:
+        line_client = HttpLineClient(settings.line_channel_access_token)
+        telegram_client = HttpTelegramClient(settings.telegram_bot_token)
+        router = TransportRouter(
+            {LINE_CHANNEL: line_client, TELEGRAM_CHANNEL: telegram_client}
+        )
+    elif isinstance(transport, TransportRouter):
+        router = transport
+    else:
+        # A single channel transport (tests): treat it as LINE-only.
+        router = TransportRouter({LINE_CHANNEL: transport})
+
     service = TravelBotService(
-        settings, flight_provider, transport, notification_store, clock=clock
+        settings, flight_provider, router, notification_store, clock=clock
     )
     scheduler = DailyScheduler(settings, service)
+
+    telegram_poller: TelegramPoller | None = None
+    if telegram_client is not None and telegram_client.configured:
+        telegram_poller = TelegramPoller(
+            settings, telegram_client, service, notification_store
+        )
     background_tasks: set[asyncio.Task[Any]] = set()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         if start_scheduler:
             await scheduler.start()
+        if telegram_poller is not None:
+            await telegram_poller.start()
         yield
+        if telegram_poller is not None:
+            await telegram_poller.stop()
         await scheduler.stop()
         for task in tuple(background_tasks):
             task.cancel()
@@ -83,9 +114,7 @@ def create_app(
         close_provider = getattr(flight_provider, "close", None)
         if close_provider is not None:
             await close_provider()
-        close_transport = getattr(transport, "close", None)
-        if close_transport is not None:
-            await close_transport()
+        await router.close()
         notification_store.close()
 
     app = FastAPI(
@@ -110,6 +139,9 @@ def create_app(
                 "configured"
                 if settings.line_channel_secret and settings.line_channel_access_token
                 else "unconfigured"
+            ),
+            "telegram_bot": (
+                "configured" if settings.telegram_bot_token else "unconfigured"
             ),
         }
 
@@ -141,7 +173,7 @@ def create_app(
         for event in payload["events"]:
             if not isinstance(event, dict):
                 continue
-            task = asyncio.create_task(_handle_event(event, settings, service, transport, notification_store))
+            task = asyncio.create_task(_handle_event(event, settings, service, notification_store))
             background_tasks.add(task)
             task.add_done_callback(background_tasks.discard)
         return JSONResponse({"status": "ok"})
@@ -309,64 +341,57 @@ def _serialize_outcome(outcome: SearchOutcome) -> dict[str, object]:
     return payload
 
 
-async def _handle_event(
+def _line_event_to_inbound(
     event: dict[str, Any],
     settings: Settings,
-    service: TravelBotService,
-    transport: ChatTransport,
     store: NotificationStore,
-) -> None:
+) -> InboundEvent | None:
+    """Normalize a LINE webhook event into an ``InboundEvent``, or None to ignore.
+
+    Silently ignores non-user events, non-allowlisted senders, non-text
+    messages, and duplicate webhook deliveries.
+    """
     event_type = event.get("type")
     if not isinstance(event_type, str) or event_type not in {"message", "follow"}:
-        return
+        return None
     source = event.get("source")
     if not isinstance(source, dict) or source.get("type") != "user":
-        return
+        return None
     sender_id = source.get("userId", "")
     if not isinstance(sender_id, str) or sender_id not in settings.line_allowed_user_ids:
-        return
+        return None
 
     event_id = event.get("webhookEventId")
     if event_type == "message":
         message = event.get("message")
         if not isinstance(message, dict) or message.get("type") != "text":
-            return
+            return None
         event_id = event_id or message.get("id")
     if isinstance(event_id, str) and event_id:
         if not store.claim_webhook_event(event_id, datetime.now(settings.timezone)):
-            return
+            return None
 
     reply_token = event.get("replyToken")
     if not isinstance(reply_token, str) or not reply_token:
         if event_type == "follow":
             logger.warning("Follow event has no reply token; skipping welcome.")
-        return
+        return None
 
-    target = ReplyTarget(reply_token)
+    recipient = Recipient(LINE_CHANNEL, sender_id)
+    target = ReplyTarget(reply_token, channel=LINE_CHANNEL)
     if event_type == "follow":
-        try:
-            await service.handle_follow(target)
-        except Exception:
-            logger.exception("Could not process LINE follow event.")
-        return
-
-    from .bot.commands import CommandError, parse_slash_command
-
+        return InboundEvent(recipient=recipient, target=target, kind="welcome")
     text = str(message.get("text", ""))
-    try:
-        command = parse_slash_command(text)
-        if command is None:
-            return
-        if command.action == "query":
-            await service.handle_immediate_query(target, sender_id)
-            return
-        await service.handle_search_command(
-            target, sender_id, command
-        )
-    except CommandError as error:
-        try:
-            await transport.reply(target, (StatusMessage(str(error)),))
-        except LineApiError:
-            logger.exception("Could not send LINE command error.")
-    except Exception:
-        logger.exception("Could not process LINE webhook event.")
+    return InboundEvent(recipient=recipient, target=target, kind="message", text=text)
+
+
+async def _handle_event(
+    event: dict[str, Any],
+    settings: Settings,
+    service: TravelBotService,
+    store: NotificationStore,
+) -> None:
+    inbound = _line_event_to_inbound(event, settings, store)
+    if inbound is None:
+        return
+    await service.handle_inbound(inbound)
