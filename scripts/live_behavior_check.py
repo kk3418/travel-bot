@@ -28,13 +28,14 @@ import httpx
 import uvicorn
 
 from travelbot.api import create_app
+from travelbot.bot.base import ReplyTarget
+from travelbot.bot.line import _message_objects, compose_carousel
+from travelbot.bot.message import CarouselMessage, Message
 from travelbot.config import ConfigurationError, load_settings
 from travelbot.criteria import default_date_range
 from travelbot.fast_flights_provider import FastFlightsProvider
-from travelbot.line import _message_objects
 from travelbot.models import (
     DateSearchResult,
-    OutboundMessage,
     SearchPlan,
     UserSearchSettings,
 )
@@ -59,26 +60,19 @@ class RecordingLine:
     configured = True
 
     def __init__(self) -> None:
-        self.replies: list[tuple[str, OutboundMessage]] = []
-        self.pushes: list[tuple[str, OutboundMessage]] = []
+        self.replies: list[tuple[str, Message]] = []
+        self.pushes: list[tuple[str, Message]] = []
 
-    async def reply(self, reply_token: str, text: str) -> None:
-        await self.reply_messages(reply_token, (OutboundMessage(text),))
+    def compose(self, outcome: object) -> tuple[Message, ...]:
+        return compose_carousel(outcome)  # type: ignore[arg-type]
 
-    async def reply_messages(
-        self, reply_token: str, messages: tuple[OutboundMessage, ...]
-    ) -> None:
+    async def reply(self, target: ReplyTarget, messages: tuple[Message, ...]) -> None:
         _message_objects(messages)
-        self.replies.extend((reply_token, message) for message in messages)
+        self.replies.extend((target.key, message) for message in messages)
 
-    async def push(self, recipient_id: str, text: str) -> None:
-        await self.push_messages(recipient_id, (OutboundMessage(text),))
-
-    async def push_messages(
-        self, recipient_id: str, messages: tuple[OutboundMessage, ...]
-    ) -> None:
+    async def push(self, user: str, messages: tuple[Message, ...]) -> None:
         _message_objects(messages)
-        self.pushes.extend((recipient_id, message) for message in messages)
+        self.pushes.extend((user, message) for message in messages)
 
 
 class RecordingProvider:
@@ -112,8 +106,8 @@ def write_config(root: Path, **overrides: object) -> Path:
     return path
 
 
-def message_text(message: OutboundMessage) -> str:
-    parts = [message.text]
+def message_text(message: Message) -> str:
+    parts: list[str] = []
 
     def collect(node: object) -> None:
         if isinstance(node, dict):
@@ -126,8 +120,12 @@ def message_text(message: OutboundMessage) -> str:
             for item in node:
                 collect(item)
 
-    if message.flex is not None:
-        collect(message.flex)
+    rendered = _message_objects((message,))[0]
+    if rendered.get("type") == "text":
+        parts.append(rendered["text"])
+    else:
+        parts.append(rendered["altText"])
+        collect(rendered["contents"])
     return " ".join(parts)
 
 
@@ -175,7 +173,7 @@ async def run_daily_live() -> bool:
         return False
     assert len(line.pushes) == 2
     assert [recipient for recipient, _ in line.pushes] == ["U-a", "U-b"]
-    assert line.pushes[0][1].text == line.pushes[1][1].text
+    assert line.pushes[0][1] == line.pushes[1][1]
     message = line.pushes[0][1]
     assert message.offers
     assert len(message.offers) <= 8
@@ -213,7 +211,7 @@ async def run_immediate_live() -> bool:
             settings, provider, line, store, clock=lambda: NOW
         )
         try:
-            await service.handle_immediate_query("reply-1", "U-test")
+            await service.handle_immediate_query(ReplyTarget("reply-1"), "U-test")
             second = await service.search(manual=True)
             third = await service.search(manual=True)
             fourth = await service.search(manual=True)
@@ -230,7 +228,7 @@ async def run_immediate_live() -> bool:
     assert len(line.replies) == 1, "immediate query should send one ACK reply"
     assert line.replies[0][1].text == "查詢中，完成後會再傳送結果。"
     delivered = [
-        message for _, message in line.pushes if message.flex is not None
+        message for _, message in line.pushes if isinstance(message, CarouselMessage)
     ]
     assert delivered, "immediate query did not push a result"
     assert any("TPE ⇄ FUK" in message_text(message) for message in delivered)
@@ -324,7 +322,7 @@ async def run_query_live() -> bool:
         app = create_app(
             settings,
             provider=provider,
-            line_client=line,
+            transport=line,
             store=store,
             start_scheduler=False,
             clock=lambda: NOW,

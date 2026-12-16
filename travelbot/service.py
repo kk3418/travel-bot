@@ -6,13 +6,10 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Callable
 
-from .commands import SlashCommand
+from .bot.base import ChatTransport, ReplyTarget, TransportError
+from .bot.commands import SlashCommand
+from .bot.message import CarouselMessage, Message, StatusMessage
 from .config import Settings
-from .constants import (
-    CAROUSEL_MAX_PAGES,
-    LINE_MAX_MESSAGE_OBJECTS,
-    LINE_MAX_URI_CHARS,
-)
 from .criteria import (
     SearchValidationError,
     default_criteria,
@@ -24,23 +21,13 @@ from .criteria import (
 )
 from .models import (
     DateSearchResult,
-    OutboundMessage,
     SearchCriteria,
     SearchOutcome,
     UserSearchSettings,
 )
-from .pricing import (
-    OVERSIZED_OFFER_WARNING,
-    build_offer_bubble,
-    build_offer_carousel,
-    build_search_plan,
-    build_status_bubble,
-    carousel_alt_text,
-    select_outcome,
-)
+from .pricing import build_search_plan, select_outcome
 from .provider import FlightProvider, FlightProviderError, FlightSourceNotConfigured
 from .store import NotificationStore
-from .line import LineClient, LineApiError, flex_payload_fits
 
 logger = logging.getLogger(__name__)
 SOURCE_UNCONFIGURED_MESSAGE = "目前尚未設定可用查價來源，無法查詢機票"
@@ -48,7 +35,6 @@ QUERY_IN_PROGRESS_MESSAGE = "查詢中，完成後會再傳送結果。"
 NO_PUSH_CONTENT_MESSAGE = "今日無符合條件的推播內容。"
 QUOTA_EXHAUSTED_MESSAGE = "查價額度已用盡，請明天再試。"
 GLOBAL_ERROR_MESSAGE = "查詢暫時無法完成，請稍後再試。"
-FAILURE_ANNOTATION_PREFIX = "⚠️ 部分日期查價失敗"
 WELCOME_MESSAGE_TEMPLATE = (
     "歡迎使用機票提醒 bot！\n"
     "目前航線：{origin} ⇄ {destination}\n"
@@ -72,13 +58,13 @@ class TravelBotService:
         self,
         settings: Settings,
         provider: FlightProvider,
-        line: LineClient,
+        transport: ChatTransport,
         store: NotificationStore,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.settings = settings
         self.provider = provider
-        self.line = line
+        self.transport = transport
         self.store = store
         self._clock = clock or (lambda: datetime.now(self.settings.timezone))
         self._search_lock = asyncio.Lock()
@@ -246,95 +232,35 @@ class TravelBotService:
 
     def format_push_messages(
         self, outcome: SearchOutcome
-    ) -> tuple[OutboundMessage, ...]:
+    ) -> tuple[Message, ...]:
         """One carousel of the cheapest dates, with a trailing failure page."""
         if outcome.status != "results":
             return ()
-        messages, dropped = self._compose_messages(outcome)
-        if dropped:
-            logger.warning(
-                "Skipped %s offers that did not fit the LINE message limits.",
-                dropped,
-            )
-        return messages
+        # Daily pushes only send carousels; a warning-only result means the
+        # channel dropped every offer, which counts as "nothing to push".
+        return tuple(
+            message
+            for message in self.transport.compose(outcome)
+            if isinstance(message, CarouselMessage)
+        )
 
     def format_outcome_messages(
         self, outcome: SearchOutcome
-    ) -> tuple[OutboundMessage, ...]:
+    ) -> tuple[Message, ...]:
         """Immediate-query reply: same content as the daily push, or a status text."""
         if outcome.status == "results":
-            messages, dropped = self._compose_messages(outcome)
-            if dropped:
-                logger.warning(
-                    "Skipped %s immediate-query offers that did not fit LINE limits.",
-                    dropped,
-                )
-            if messages:
-                return messages
-            return (
-                OutboundMessage(
-                    OVERSIZED_OFFER_WARNING.format(
-                        count=dropped or len(outcome.offers)
-                    )
-                ),
-            )
+            return self.transport.compose(outcome)
         if outcome.status == "unconfigured":
-            return (OutboundMessage(SOURCE_UNCONFIGURED_MESSAGE),)
+            return (StatusMessage(SOURCE_UNCONFIGURED_MESSAGE),)
         if outcome.status == "quota_exhausted":
-            return (OutboundMessage(QUOTA_EXHAUSTED_MESSAGE),)
+            return (StatusMessage(QUOTA_EXHAUSTED_MESSAGE),)
         if outcome.status == "error":
-            return (OutboundMessage(GLOBAL_ERROR_MESSAGE),)
-        return (OutboundMessage(NO_PUSH_CONTENT_MESSAGE),)
-
-    def _compose_messages(
-        self, outcome: SearchOutcome
-    ) -> tuple[tuple[OutboundMessage, ...], int]:
-        deliverable = [
-            offer
-            for offer in outcome.offers
-            if len(offer.booking_url) <= LINE_MAX_URI_CHARS
-        ]
-        dropped = len(outcome.offers) - len(deliverable)
-        top = tuple(deliverable[:CAROUSEL_MAX_PAGES])
-        if not top:
-            return (), dropped
-
-        status_bubble: tuple[dict[str, object], ...] = ()
-        if outcome.failed_dates:
-            status_bubble = (
-                build_status_bubble(
-                    f"{FAILURE_ANNOTATION_PREFIX}（{len(outcome.failed_dates)} 天）"
-                ),
-            )
-        bubbles = [build_offer_bubble(offer) for offer in top]
-        while bubbles and not flex_payload_fits(
-            build_offer_carousel(tuple(bubbles) + status_bubble)
-        ):
-            bubbles.pop()
-        if not bubbles:
-            return (), dropped + len(top)
-        if len(bubbles) < len(top):
-            dropped += len(top) - len(bubbles)
-            logger.warning(
-                "Dropped %s offer(s) to fit the LINE flex limit.",
-                len(top) - len(bubbles),
-            )
-        pages = top[: len(bubbles)]
-        return (
-            (
-                OutboundMessage(
-                    text=carousel_alt_text(pages),
-                    offer=pages[0],
-                    offers=pages,
-                    flex=build_offer_carousel(tuple(bubbles) + status_bubble),
-                ),
-            ),
-            dropped,
-        )
+            return (StatusMessage(GLOBAL_ERROR_MESSAGE),)
+        return (StatusMessage(NO_PUSH_CONTENT_MESSAGE),)
 
     async def handle_immediate_query(
         self,
-        reply_token: str,
+        target: ReplyTarget,
         recipient_id: str,
     ) -> None:
         criteria_factory = lambda today: self.effective_criteria(
@@ -346,13 +272,13 @@ class TravelBotService:
         cached = self._cached_outcome(local_date, criteria)
         if cached is not None:
             await self._reply_outcome(
-                reply_token, recipient_id, cached
+                target, recipient_id, cached
             )
             return
 
         if not self.provider.configured:
             await self._reply_outcome(
-                reply_token,
+                target,
                 recipient_id,
                 SearchOutcome(status="unconfigured"),
             )
@@ -361,7 +287,7 @@ class TravelBotService:
         plan = build_search_plan(self.settings, criteria, today=local_date)
         if not plan.departure_dates:
             await self._reply_outcome(
-                reply_token,
+                target,
                 recipient_id,
                 SearchOutcome(status="no_results"),
             )
@@ -372,18 +298,20 @@ class TravelBotService:
             >= self.settings.daily_search_limit
         ):
             await self._reply_outcome(
-                reply_token,
+                target,
                 recipient_id,
                 SearchOutcome(status="quota_exhausted"),
             )
             return
 
         # This request needs to scrape Google Flights. Acknowledge with the
-        # reply token before starting; the result is delivered by push once
+        # reply target before starting; the result is delivered by push once
         # the search finishes.
         try:
-            await self.line.reply(reply_token, QUERY_IN_PROGRESS_MESSAGE)
-        except LineApiError:
+            await self.transport.reply(
+                target, (StatusMessage(QUERY_IN_PROGRESS_MESSAGE),)
+            )
+        except TransportError:
             logger.warning(
                 "Immediate-query in-progress ACK failed; continuing search "
                 "and attempting result delivery."
@@ -400,15 +328,14 @@ class TravelBotService:
 
     async def _reply_outcome(
         self,
-        reply_token: str,
+        target: ReplyTarget,
         recipient_id: str,
         outcome: SearchOutcome,
     ) -> None:
         messages = self.format_outcome_messages(outcome)
-        first_batch = messages[:LINE_MAX_MESSAGE_OBJECTS]
         try:
-            await self.line.reply_messages(reply_token, first_batch)
-        except LineApiError:
+            await self.transport.reply(target, messages)
+        except TransportError:
             logger.exception(
                 "Immediate-query first reply batch failed; attempting push delivery."
             )
@@ -418,15 +345,12 @@ class TravelBotService:
                 context="immediate query fallback",
             )
             return
-        await self._push_message_batches(
-            recipient_id,
-            messages[LINE_MAX_MESSAGE_OBJECTS:],
-            context="immediate query",
-        )
+        # A composed outcome is always a single message, so one reply carries
+        # the whole result and nothing remains to be pushed.
 
     async def handle_search_command(
         self,
-        reply_token: str,
+        target: ReplyTarget,
         user_id: str,
         command: SlashCommand,
     ) -> None:
@@ -547,18 +471,18 @@ class TravelBotService:
         except SearchValidationError as error:
             message = str(error)
         try:
-            await self.line.reply(reply_token, message)
-        except LineApiError:
+            await self.transport.reply(target, (StatusMessage(message),))
+        except TransportError:
             logger.warning("Search command reply failed.", exc_info=True)
 
-    async def handle_follow(self, reply_token: str) -> None:
+    async def handle_follow(self, target: ReplyTarget) -> None:
         message = WELCOME_MESSAGE_TEMPLATE.format(
             origin=self.settings.origin,
             destination=self.settings.destination,
         )
         try:
-            await self.line.reply(reply_token, message)
-        except LineApiError:
+            await self.transport.reply(target, (StatusMessage(message),))
+        except TransportError:
             logger.warning("Follow welcome reply failed.", exc_info=True)
 
     async def run_daily_search(
@@ -583,7 +507,7 @@ class TravelBotService:
                 label,
             )
             return RunResult(status="no_recipients")
-        if not self.line.configured:
+        if not self.transport.configured:
             self._log_skip_once(
                 "line_unconfigured",
                 local_date,
@@ -706,7 +630,7 @@ class TravelBotService:
             except Exception:
                 logger.exception("Could not record interrupted schedule run.")
             raise
-        except (LineApiError, FlightProviderError):
+        except (TransportError, FlightProviderError):
             logger.exception("%s could not complete.", label)
             finish("delivery_error", self.now())
             return RunResult(status="delivery_error")
@@ -835,27 +759,20 @@ class TravelBotService:
     async def _push_message_batches(
         self,
         recipient_id: str,
-        messages: tuple[OutboundMessage, ...],
+        messages: tuple[Message, ...],
         context: str,
     ) -> bool:
-        batch_count = (
-            (len(messages) + LINE_MAX_MESSAGE_OBJECTS - 1) // LINE_MAX_MESSAGE_OBJECTS
-        )
-        for batch_index, start in enumerate(
-            range(0, len(messages), LINE_MAX_MESSAGE_OBJECTS), start=1
-        ):
-            batch = messages[start : start + LINE_MAX_MESSAGE_OBJECTS]
-            try:
-                await self.line.push_messages(recipient_id, batch)
-            except LineApiError:
-                logger.warning(
-                    "%s push batch %s/%s failed; stopping remaining batches.",
-                    context,
-                    batch_index,
-                    batch_count,
-                    exc_info=True,
-                )
-                return False
+        if not messages:
+            return True
+        try:
+            await self.transport.push(recipient_id, messages)
+        except TransportError:
+            logger.warning(
+                "%s push failed.",
+                context,
+                exc_info=True,
+            )
+            return False
         return True
 
     async def maybe_run_missed_schedule(self, now: datetime | None = None) -> RunResult:
