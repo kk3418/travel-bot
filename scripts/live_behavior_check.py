@@ -6,10 +6,12 @@ Flights endpoint. Run it from the repo root after installing dependencies:
 
     .venv/bin/python scripts/live_behavior_check.py
 
-It creates a temp config and SQLite database, runs one 15-date daily search,
+It creates a temp config and SQLite database, runs one full-travel-window
+daily search (default 14-day window, 9 departure dates for trip_days=6),
 checks the recorded LINE payloads for two allowlisted users, and verifies the
 same-day cache without sending a real LINE message. The query-endpoint check
-serves the same pipeline over a real HTTP socket with the real provider.
+serves GET /explore-flights-price over a real HTTP socket with the real
+provider.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ import asyncio
 import json
 import tempfile
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -27,9 +29,15 @@ import uvicorn
 
 from travelbot.api import create_app
 from travelbot.config import ConfigurationError, load_settings
+from travelbot.criteria import default_date_range
 from travelbot.fast_flights_provider import FastFlightsProvider
 from travelbot.line import _message_objects
-from travelbot.models import DateSearchResult, OutboundMessage, SearchPlan
+from travelbot.models import (
+    DateSearchResult,
+    OutboundMessage,
+    SearchPlan,
+    UserSearchSettings,
+)
 from travelbot.service import TravelBotService
 from travelbot.store import NotificationStore
 
@@ -41,8 +49,6 @@ BASE_CONFIG = {
     "schedule": {"daily_at": "09:00"},
     "origin": "TPE",
     "destination": "FUK",
-    "date_start": "2027-02-08",
-    "date_end": "2027-02-22",
     "trip_days": 6,
     "airlines": ["CI", "BR", "JL", "CX", "JX", "IT"],
     "state_file": "data/behavior-check.sqlite3",
@@ -158,10 +164,13 @@ async def run_daily_live() -> bool:
     if not provider.results:
         return result.status == "no_matches"
     plan = provider.plans[0]
-    assert plan.departure_dates[0] == date(2027, 2, 8)
-    assert plan.departure_dates[-1] == date(2027, 2, 22)
-    assert plan.return_date(plan.departure_dates[0]) == date(2027, 2, 13)
-    assert plan.return_date(plan.departure_dates[-1]) == date(2027, 2, 27)
+    default_start, default_end = default_date_range(NOW.date())
+    assert default_start == date(2027, 1, 14)
+    assert default_end == date(2027, 1, 27)
+    assert plan.departure_dates[0] == default_start
+    assert plan.departure_dates[-1] == default_end - timedelta(days=5)
+    assert plan.return_date(plan.departure_dates[0]) == default_start + timedelta(days=5)
+    assert plan.return_date(plan.departure_dates[-1]) == default_end
     if result.status not in {"notified", "notified_partial"}:
         return False
     assert len(line.pushes) == 2
@@ -188,11 +197,7 @@ async def run_immediate_live() -> bool:
     with tempfile.TemporaryDirectory() as temp_dir:
         root = Path(temp_dir)
         settings = load_settings(
-            write_config(
-                root,
-                date_start="2027-02-08",
-                date_end="2027-02-09",
-            ),
+            write_config(root),
             environ={"LINE_ALLOWED_USER_IDS": "U-test"},
         )
         store = NotificationStore(settings.state_path)
@@ -240,14 +245,18 @@ async def run_past_dates_live() -> bool:
     with tempfile.TemporaryDirectory() as temp_dir:
         root = Path(temp_dir)
         settings = load_settings(
-            write_config(
-                root,
-                date_start="2020-01-01",
-                date_end="2020-01-02",
-            ),
+            write_config(root),
             environ={"LINE_ALLOWED_USER_IDS": "U-test"},
         )
         store = NotificationStore(settings.state_path)
+        store.save_user_search_settings(
+            "U-test",
+            UserSearchSettings(
+                date_start=date(2020, 1, 1),
+                date_end=date(2020, 1, 14),
+            ),
+            NOW,
+        )
         provider = RecordingProvider(
             FastFlightsProvider(request_interval_seconds=0, retry_delay_seconds=0)
         )
@@ -271,7 +280,9 @@ def run_invalid_config() -> bool:
         root = Path(temp_dir)
         for overrides in (
             {"trip_days": 1, "airlines": ["CI", "CAL"]},
+            {"trip_days": 15},
             {"daily_search_limit": 0},
+            {"date_start": "2027-02-08", "date_end": "2027-02-22"},
         ):
             path = write_config(root, **overrides)
             try:
@@ -284,13 +295,14 @@ def run_invalid_config() -> bool:
 
 
 async def run_query_live() -> bool:
-    """Serve GET /query on a real socket with the real Google provider.
+    """Serve GET /explore-flights-price on a real socket with the real provider.
 
     The LINE client stays a recorder, the store is a temp SQLite file, and
     the query token is set only for this check, so nothing reaches the
     production service or a real LINE user.
     """
     token = "live-query-token-check"
+    query_path = "/explore-flights-price"
     with tempfile.TemporaryDirectory() as temp_dir:
         root = Path(temp_dir)
         settings = load_settings(
@@ -315,6 +327,7 @@ async def run_query_live() -> bool:
             line_client=line,
             store=store,
             start_scheduler=False,
+            clock=lambda: NOW,
         )
         config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
         server = uvicorn.Server(config)
@@ -331,17 +344,27 @@ async def run_query_live() -> bool:
             async with httpx.AsyncClient(
                 base_url=f"http://127.0.0.1:{port}", timeout=180.0
             ) as client:
-                rejected = await client.get("/query")
+                rejected = await client.get(query_path)
+                invalid = await client.get(
+                    query_path,
+                    params={"trip_days": "abc"},
+                    headers=auth_headers,
+                )
+                old_endpoint = await client.get("/query", headers=auth_headers)
                 started = time.perf_counter()
-                first = await client.get("/query", headers=auth_headers)
+                first = await client.get(query_path, headers=auth_headers)
                 cold_seconds = time.perf_counter() - started
-                second = await client.get("/query", headers=auth_headers)
+                second = await client.get(query_path, headers=auth_headers)
         finally:
             server.should_exit = True
             await server_task
             store.close()
 
     assert rejected.status_code == 401, rejected.status_code
+    assert invalid.status_code == 400, invalid.status_code
+    assert invalid.json()["error"] == "invalid_query_parameters"
+    assert invalid.json()["field"] == "trip_days"
+    assert old_endpoint.status_code == 404, old_endpoint.status_code
     assert first.status_code == 200, first.status_code
     assert second.status_code == 200, second.status_code
     payload = first.json()

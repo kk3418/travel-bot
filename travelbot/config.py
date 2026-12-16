@@ -5,7 +5,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from datetime import date, time
+from datetime import time
 from pathlib import Path
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -16,9 +16,9 @@ logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent.parent
 AIRLINE_CODE_PATTERN = re.compile(r"^[A-Z0-9]{2}$")
 AIRPORT_CODE_PATTERN = re.compile(r"^[A-Z]{3}$")
-MAX_DATE_RANGE_DAYS = 31
+MAX_DATE_RANGE_DAYS = 14
 MIN_TRIP_DAYS = 2
-MAX_TRIP_DAYS = 60
+MAX_TRIP_DAYS = 14
 REMOVED_CONFIG_KEYS = (
     "destinations_file",
     "origin_airports",
@@ -26,6 +26,8 @@ REMOVED_CONFIG_KEYS = (
     "exchange_rates_to_twd",
     "search_window_days",
     "monitors",
+    "date_start",
+    "date_end",
 )
 
 
@@ -40,8 +42,6 @@ class Settings:
     daily_at: time
     origin: str
     destination: str
-    date_start: date
-    date_end: date
     trip_days: int
     airlines: tuple[str, ...]
     daily_search_limit: int
@@ -97,8 +97,8 @@ def load_settings(
             "Config keys no longer supported: "
             + ", ".join(f"'{key}'" for key in removed_keys)
             + ". Remove them from config.json; the bot now searches a single route "
-            "configured by origin, destination, date_start, date_end, trip_days "
-            "and airlines."
+            "configured by origin, destination, trip_days and airlines, and "
+            "computes the default 14-day search window from today."
         )
 
     root = path.parent
@@ -117,15 +117,6 @@ def load_settings(
     if origin == destination:
         raise ConfigurationError(
             "'origin' and 'destination' must be different airports."
-        )
-
-    date_start = _date(raw.get("date_start"), "date_start")
-    date_end = _date(raw.get("date_end"), "date_end")
-    if date_start > date_end:
-        raise ConfigurationError("'date_start' must not be after 'date_end'.")
-    if (date_end - date_start).days + 1 > MAX_DATE_RANGE_DAYS:
-        raise ConfigurationError(
-            f"date range must be at most {MAX_DATE_RANGE_DAYS} days (inclusive)."
         )
 
     trip_days = _int_in_range(
@@ -156,8 +147,6 @@ def load_settings(
         daily_at=daily_at,
         origin=origin,
         destination=destination,
-        date_start=date_start,
-        date_end=date_end,
         trip_days=trip_days,
         airlines=airlines,
         daily_search_limit=daily_search_limit,
@@ -198,15 +187,6 @@ def _airline_codes(value: Any) -> tuple[str, ...]:
         if code not in codes:
             codes.append(code)
     return tuple(codes)
-
-
-def _date(value: Any, field: str) -> date:
-    if not isinstance(value, str):
-        raise ConfigurationError(f"'{field}' must use YYYY-MM-DD.")
-    try:
-        return date.fromisoformat(value)
-    except ValueError as error:
-        raise ConfigurationError(f"'{field}' must use YYYY-MM-DD.") from error
 
 
 def _int_in_range(value: Any, field: str, *, minimum: int, maximum: int) -> int:

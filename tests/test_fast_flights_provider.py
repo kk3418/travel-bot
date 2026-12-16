@@ -107,6 +107,27 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("curr=TWD", query.url())
         self.assertIn("tfs=", query.url())
 
+    def test_build_query_supports_dynamic_destination_and_trip_days(self) -> None:
+        plan = SearchPlan(
+            origin="TPE",
+            destination="KIX",
+            departure_dates=(date(2027, 2, 8),),
+            trip_days=8,
+            airlines=("CI", "BR"),
+        )
+        query = build_query(
+            plan, date(2027, 2, 8), plan.return_date(date(2027, 2, 8))
+        )
+        info = Info.FromString(query.to_bytes())
+        self.assertEqual(info.trip, 1)
+        outbound, inbound = info.data
+        self.assertEqual(outbound.from_airport.airport, "TPE")
+        self.assertEqual(outbound.to_airport.airport, "KIX")
+        self.assertEqual(inbound.date, "2027-02-15")
+        self.assertEqual(inbound.from_airport.airport, "KIX")
+        self.assertEqual(inbound.to_airport.airport, "TPE")
+        self.assertEqual(list(outbound.airlines), ["CI", "BR"])
+
     async def test_search_returns_filtered_offer_with_return_date(self) -> None:
         provider = FastFlightsProvider(
             fetch_html=lambda _: FAKE_HTML,

@@ -7,6 +7,7 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from travelbot.models import UserSearchSettings
 from travelbot.store import NotificationStore
 
 
@@ -146,6 +147,7 @@ class NotificationStoreTests(unittest.TestCase):
                     "webhook_events",
                     "source_budget_daily",
                     "user_trip_days",
+                    "user_search_settings",
                 },
             )
             columns = {
@@ -184,6 +186,7 @@ class NotificationStoreTests(unittest.TestCase):
                     "webhook_events",
                     "source_budget_daily",
                     "user_trip_days",
+                    "user_search_settings",
                 },
             )
             self.assertEqual(
@@ -195,61 +198,122 @@ class NotificationStoreTests(unittest.TestCase):
         finally:
             store.close()
 
-    def test_user_trip_days_persist_and_can_be_cleared(self) -> None:
-        store = self.store()
+
+
+class UserSearchSettingsStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp_dir.name) / "state.sqlite3"
+        self.now = datetime(2026, 12, 16, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def test_AC1_saves_reads_clears_and_persists_per_user(self) -> None:
+        store = NotificationStore(self.path)
         try:
-            self.assertIsNone(store.get_user_trip_days("U-a"))
-            store.set_user_trip_days("U-a", 8, self.now)
-            store.set_user_trip_days("U-b", 12, self.now)
-            self.assertEqual(store.get_user_trip_days("U-a"), 8)
-            self.assertEqual(store.get_user_trip_days("U-b"), 12)
-            store.set_user_trip_days("U-a", 5, self.now)
-            self.assertEqual(store.get_user_trip_days("U-a"), 5)
-            store.clear_user_trip_days("U-a")
-            self.assertIsNone(store.get_user_trip_days("U-a"))
-            self.assertEqual(store.get_user_trip_days("U-b"), 12)
+            self.assertEqual(
+                store.get_user_search_settings("U-a"), UserSearchSettings()
+            )
+            store.save_user_search_settings(
+                "U-a",
+                UserSearchSettings(
+                    destination="KIX",
+                    trip_days=8,
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 21),
+                ),
+                self.now,
+            )
+            store.save_user_search_settings(
+                "U-b", UserSearchSettings(destination="NRT"), self.now
+            )
+            self.assertEqual(
+                store.get_user_search_settings("U-a"),
+                UserSearchSettings(
+                    destination="KIX",
+                    trip_days=8,
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 21),
+                ),
+            )
+            self.assertEqual(
+                store.get_user_search_settings("U-b"),
+                UserSearchSettings(destination="NRT"),
+            )
         finally:
             store.close()
-        reopened = self.store()
+
+        reopened = NotificationStore(self.path)
         try:
-            self.assertIsNone(reopened.get_user_trip_days("U-a"))
-            self.assertEqual(reopened.get_user_trip_days("U-b"), 12)
+            self.assertEqual(
+                reopened.get_user_search_settings("U-a").destination, "KIX"
+            )
+            reopened.clear_user_search_settings("U-a")
+            self.assertEqual(
+                reopened.get_user_search_settings("U-a"), UserSearchSettings()
+            )
+            self.assertEqual(
+                reopened.get_user_search_settings("U-b").destination, "NRT"
+            )
         finally:
             reopened.close()
 
-    def test_user_trip_days_ignores_out_of_range_stored_value(self) -> None:
-        store = self.store()
+    def test_rejects_invalid_settings_at_save(self) -> None:
+        store = NotificationStore(self.path)
         try:
-            with store._lock:
-                store._connection.execute(
-                    "INSERT INTO user_trip_days(user_id, trip_days, updated_at) "
-                    "VALUES ('U-bad', 99, ?)",
-                    (self.now.isoformat(),),
-                )
-            with store._lock:
-                store._connection.execute(
-                    "INSERT INTO user_trip_days(user_id, trip_days, updated_at) "
-                    "VALUES ('U-text', 'not-a-number', ?)",
-                    (self.now.isoformat(),),
-                )
-            with self.assertLogs("travelbot.store", level="WARNING") as logs:
-                self.assertIsNone(store.get_user_trip_days("U-bad"))
-            self.assertTrue(
-                any("invalid stored trip_days" in record.getMessage() for record in logs.records)
+            invalid = (
+                UserSearchSettings(destination="fuk"),
+                UserSearchSettings(destination="TP1"),
+                UserSearchSettings(trip_days=1),
+                UserSearchSettings(trip_days=15),
+                UserSearchSettings(trip_days=True),
+                UserSearchSettings(date_start=date(2027, 2, 8)),
+                UserSearchSettings(
+                    date_start=date(2027, 2, 9), date_end=date(2027, 2, 8)
+                ),
+                UserSearchSettings(
+                    date_start=date(2027, 2, 8), date_end=date(2027, 2, 22)
+                ),
             )
-            with self.assertLogs("travelbot.store", level="WARNING") as logs:
-                self.assertIsNone(store.get_user_trip_days("U-text"))
-            self.assertTrue(
-                any("invalid stored trip_days" in record.getMessage() for record in logs.records)
+            for settings in invalid:
+                with self.subTest(settings=settings):
+                    with self.assertRaises(ValueError):
+                        store.save_user_search_settings("U-bad", settings, self.now)
+            self.assertEqual(
+                store.get_user_search_settings("U-bad"), UserSearchSettings()
             )
-            with self.assertRaises(ValueError):
-                store.set_user_trip_days("U-bad", 61, self.now)
-            with self.assertRaises(ValueError):
-                store.set_user_trip_days("U-bad", True, self.now)
         finally:
             store.close()
 
-    def test_existing_v2_database_gains_user_trip_days_without_reset(self) -> None:
+    def test_invalid_stored_fields_are_ignored_with_warnings(self) -> None:
+        store = NotificationStore(self.path)
+        try:
+            with store._lock:
+                store._connection.execute(
+                    "INSERT INTO user_search_settings "
+                    "(user_id, destination, trip_days, date_start, date_end, updated_at) "
+                    "VALUES ('U-bad', 'bad', 99, '2027-02-08', '2027-02-22', ?)",
+                    (self.now.isoformat(),),
+                )
+            with self.assertLogs("travelbot.store", level="WARNING") as logs:
+                settings = store.get_user_search_settings("U-bad")
+            self.assertEqual(settings, UserSearchSettings())
+            self.assertTrue(
+                any("invalid stored destination" in line for line in logs.output)
+            )
+            self.assertTrue(
+                any("invalid stored trip_days" in line for line in logs.output)
+            )
+            self.assertTrue(
+                any("invalid stored date range" in line for line in logs.output)
+            )
+        finally:
+            store.close()
+
+    def test_additive_schema_migrates_valid_legacy_trip_days_without_reset(
+        self,
+    ) -> None:
         connection = sqlite3.connect(self.path)
         with connection:
             connection.executescript(
@@ -268,25 +332,95 @@ class NotificationStoreTests(unittest.TestCase):
                     manual_queries INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE user_trip_days (
+                    user_id TEXT PRIMARY KEY,
+                    trip_days INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 INSERT INTO schedule_runs VALUES (
-                    '2026-12-14', 'notified', '2026-12-14T09:00:00+08:00'
+                    '2026-12-16', 'notified', '2026-12-16T09:00:00+08:00'
                 );
                 INSERT INTO source_budget_daily VALUES (
-                    '2026-12-14', 2, '2026-12-14T09:00:00+08:00'
+                    '2026-12-16', 2, '2026-12-16T09:00:00+08:00'
                 );
+                INSERT INTO user_trip_days VALUES
+                    ('U-valid', 8, '2026-12-16T09:00:00+08:00'),
+                    ('U-old', 60, '2026-12-16T09:00:00+08:00');
                 PRAGMA user_version = 2;
                 """
             )
         connection.close()
-        store = self.store()
+        # The fixture above is a real pre-PR v2 schema (no user_search_settings
+        # table); opening the store must create the additive table, migrate
+        # valid legacy trip_days, keep existing quota/schedule rows, and ignore
+        # legacy values outside the new 2..14 range.
+        with self.assertLogs("travelbot.store", level="WARNING") as logs:
+            store = NotificationStore(self.path)
         try:
-            self.assertEqual(store.schedule_status(date(2026, 12, 14)), "notified")
-            self.assertEqual(store.search_count(date(2026, 12, 14)), 2)
-            self.assertIsNone(store.get_user_trip_days("U-a"))
-            store.set_user_trip_days("U-a", 8, self.now)
-            self.assertEqual(store.get_user_trip_days("U-a"), 8)
+            self.assertTrue(
+                any("invalid legacy trip_days" in line for line in logs.output)
+            )
+            self.assertEqual(
+                store.schedule_status(date(2026, 12, 16)), "notified"
+            )
+            self.assertEqual(store.search_count(date(2026, 12, 16)), 2)
+            self.assertEqual(
+                store.get_user_search_settings("U-valid"),
+                UserSearchSettings(trip_days=8),
+            )
+            self.assertEqual(
+                store.get_user_search_settings("U-old"), UserSearchSettings()
+            )
+            store.clear_user_search_settings("U-valid")
+            with store._lock:
+                row = store._connection.execute(
+                    "SELECT trip_days FROM user_trip_days WHERE user_id = ?",
+                    ("U-valid",),
+                ).fetchone()
+            self.assertIsNone(row)
         finally:
             store.close()
+
+    def test_newer_legacy_trip_days_after_rollback_updates_new_settings(
+        self,
+    ) -> None:
+        store = NotificationStore(self.path)
+        try:
+            store.save_user_search_settings(
+                "U-a",
+                UserSearchSettings(
+                    destination="KIX",
+                    trip_days=6,
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 21),
+                ),
+                self.now,
+            )
+            with store._lock:
+                store._connection.execute(
+                    "INSERT INTO user_trip_days(user_id, trip_days, updated_at) "
+                    "VALUES (?, ?, ?)",
+                    (
+                        "U-a",
+                        12,
+                        "2026-12-17T09:00:00+08:00",
+                    ),
+                )
+        finally:
+            store.close()
+        reopened = NotificationStore(self.path)
+        try:
+            self.assertEqual(
+                reopened.get_user_search_settings("U-a"),
+                UserSearchSettings(
+                    destination="KIX",
+                    trip_days=12,
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 21),
+                ),
+            )
+        finally:
+            reopened.close()
 
 
 if __name__ == "__main__":

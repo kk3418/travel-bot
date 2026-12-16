@@ -11,6 +11,7 @@ from travelbot.models import (
     DateSearchResult,
     FlightOffer,
     OutboundMessage,
+    SearchCriteria,
     SearchPlan,
 )
 
@@ -20,8 +21,6 @@ def make_settings(
     *,
     origin: str = "TPE",
     destination: str = "FUK",
-    date_start: date = date(2027, 2, 8),
-    date_end: date = date(2027, 2, 22),
     trip_days: int = 6,
     airlines: tuple[str, ...] = ("CI", "BR", "JL", "CX", "JX", "IT"),
     daily_search_limit: int = 10,
@@ -34,8 +33,6 @@ def make_settings(
         daily_at=time(9, 0),
         origin=origin,
         destination=destination,
-        date_start=date_start,
-        date_end=date_end,
         trip_days=trip_days,
         airlines=airlines,
         daily_search_limit=daily_search_limit,
@@ -44,6 +41,23 @@ def make_settings(
         line_channel_access_token="test-token",
         line_allowed_user_ids=line_allowed_user_ids,
         query_token=query_token,
+    )
+
+
+def make_criteria(
+    *,
+    origin: str = "TPE",
+    destination: str = "FUK",
+    date_start: date = date(2027, 2, 8),
+    date_end: date = date(2027, 2, 21),
+    trip_days: int = 6,
+) -> SearchCriteria:
+    return SearchCriteria(
+        origin=origin,
+        destination=destination,
+        date_start=date_start,
+        date_end=date_end,
+        trip_days=trip_days,
     )
 
 

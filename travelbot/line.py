@@ -8,7 +8,7 @@ from typing import Protocol
 
 import httpx
 
-from .commands import IMMEDIATE_QUERY_COMMAND
+from .commands import QUERY_BUTTON_LABEL, QUERY_COMMAND
 from .constants import (
     LINE_MAX_ALT_TEXT_UNITS,
     LINE_MAX_FLEX_JSON_BYTES,
@@ -145,8 +145,8 @@ def _quick_reply() -> dict[str, object]:
                 "type": "action",
                 "action": {
                     "type": "message",
-                    "label": IMMEDIATE_QUERY_COMMAND,
-                    "text": IMMEDIATE_QUERY_COMMAND,
+                    "label": QUERY_BUTTON_LABEL,
+                    "text": QUERY_COMMAND,
                 },
             }
         ]

@@ -5,16 +5,24 @@ import hmac
 import json
 import logging
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Callable
 
 from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 
 from .config import Settings
+from .criteria import (
+    SearchValidationError,
+    default_date_range,
+    normalize_destination,
+    parse_date_value,
+    parse_trip_days_value,
+    validate_criteria,
+)
 from .fast_flights_provider import FastFlightsProvider
 from .line import HttpLineClient, LineApiError, LineClient, verify_signature
-from .models import FlightOffer, SearchOutcome
+from .models import FlightOffer, SearchCriteria, SearchOutcome
 from .provider import FlightProvider
 from .scheduler import DailyScheduler
 from .service import (
@@ -136,13 +144,21 @@ def create_app(
             task.add_done_callback(background_tasks.discard)
         return JSONResponse({"status": "ok"})
 
-    @app.get("/query")
-    async def query(authorization: str | None = Header(default=None)) -> JSONResponse:
+    @app.get("/explore-flights-price")
+    async def explore_flights_price(
+        authorization: str | None = Header(default=None),
+        destination: str | None = None,
+        trip_days: str | None = None,
+        date_start: str | None = None,
+        date_end: str | None = None,
+    ) -> JSONResponse:
         """JSON query endpoint for non-LINE clients (Apple Shortcuts et al.).
 
         The token is always required, even for loopback callers, because the
         public ngrok tunnel forwards remote traffic that this process cannot
         distinguish from local traffic. Empty HTTP_QUERY_TOKEN fails closed.
+        Query parameters are accepted as raw strings so invalid values return
+        the documented HTTP 400 JSON error instead of FastAPI's 422.
         """
         if not settings.query_token:
             return JSONResponse(
@@ -152,12 +168,94 @@ def create_app(
             # The endpoint is reachable from the public ngrok domain, so
             # rejected attempts are worth a log line for operational
             # visibility. The attacker-supplied value is never logged.
-            logger.warning("Rejected an unauthorized /query request.")
+            logger.warning(
+                "Rejected an unauthorized /explore-flights-price request."
+            )
             return JSONResponse({"error": "unauthorized"}, status_code=401)
-        outcome = await service.search(manual=True)
+        try:
+            _parse_api_criteria(
+                settings,
+                today=service.now().date(),
+                destination=destination,
+                trip_days=trip_days,
+                date_start=date_start,
+                date_end=date_end,
+            )
+        except SearchValidationError as error:
+            return _invalid_query_parameters_response(error)
+
+        def criteria_factory(day: date) -> SearchCriteria:
+            return _parse_api_criteria(
+                settings,
+                today=day,
+                destination=destination,
+                trip_days=trip_days,
+                date_start=date_start,
+                date_end=date_end,
+            )
+
+        try:
+            outcome = await service.search(
+                manual=True, criteria_factory=criteria_factory
+            )
+        except SearchValidationError as error:
+            return _invalid_query_parameters_response(error)
         return JSONResponse(_serialize_outcome(outcome))
 
     return app
+
+
+def _invalid_query_parameters_response(
+    error: SearchValidationError,
+) -> JSONResponse:
+    payload: dict[str, object] = {
+        "error": "invalid_query_parameters",
+        "message": str(error),
+    }
+    if error.field:
+        payload["field"] = error.field
+    return JSONResponse(payload, status_code=400)
+
+
+def _parse_api_criteria(
+    settings: Settings,
+    *,
+    today: date,
+    destination: str | None,
+    trip_days: str | None,
+    date_start: str | None,
+    date_end: str | None,
+) -> SearchCriteria:
+    merged_destination = (
+        settings.destination
+        if destination is None
+        else normalize_destination(destination, origin=settings.origin)
+    )
+    merged_trip_days = (
+        settings.trip_days
+        if trip_days is None
+        else parse_trip_days_value(trip_days)
+    )
+    default_start, default_end = default_date_range(today)
+    merged_start = (
+        default_start
+        if date_start is None
+        else parse_date_value(date_start, field="date_start")
+    )
+    merged_end = (
+        default_end
+        if date_end is None
+        else parse_date_value(date_end, field="date_end")
+    )
+    criteria = SearchCriteria(
+        origin=settings.origin,
+        destination=merged_destination,
+        date_start=merged_start,
+        date_end=merged_end,
+        trip_days=merged_trip_days,
+    )
+    validate_criteria(criteria)
+    return criteria
 
 
 def _authorized(authorization: str | None, token: str) -> bool:
@@ -249,23 +347,18 @@ async def _handle_event(
             logger.exception("Could not process LINE follow event.")
         return
 
-    from .commands import (
-        CommandError,
-        parse_immediate_command,
-        parse_trip_days_command,
-    )
+    from .commands import CommandError, parse_slash_command
 
     text = str(message.get("text", ""))
     try:
-        if parse_immediate_command(text):
+        command = parse_slash_command(text)
+        if command is None:
+            return
+        if command.action == "query":
             await service.handle_immediate_query(reply_token, sender_id)
             return
-        trip_days_command = parse_trip_days_command(text)
-        if trip_days_command is None:
-            return
-        action, value = trip_days_command
-        await service.handle_trip_days_command(
-            reply_token, sender_id, action, value
+        await service.handle_search_command(
+            reply_token, sender_id, command
         )
     except CommandError as error:
         try:

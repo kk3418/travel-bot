@@ -16,8 +16,6 @@ BASE_CONFIG = {
     "schedule": {"daily_at": "09:00"},
     "origin": "TPE",
     "destination": "FUK",
-    "date_start": "2027-02-08",
-    "date_end": "2027-02-22",
     "trip_days": 6,
     "airlines": ["CI", "BR", "JL", "CX", "JX", "IT"],
     "state_file": "data/travelbot.sqlite3",
@@ -32,11 +30,14 @@ def write_config(root: Path, config: dict) -> Path:
 
 class SettingsTests(unittest.TestCase):
     def test_loads_example_single_route_config(self) -> None:
+        raw = json.loads(
+            (ROOT / "config.example.json").read_text(encoding="utf-8")
+        )
+        self.assertNotIn("date_start", raw)
+        self.assertNotIn("date_end", raw)
         settings = load_settings(ROOT / "config.example.json", environ={})
         self.assertEqual(settings.origin, "TPE")
         self.assertEqual(settings.destination, "FUK")
-        self.assertEqual(settings.date_start, date(2027, 2, 8))
-        self.assertEqual(settings.date_end, date(2027, 2, 22))
         self.assertEqual(settings.trip_days, 6)
         self.assertEqual(
             settings.airlines, ("CI", "BR", "JL", "CX", "JX", "IT")
@@ -50,6 +51,8 @@ class SettingsTests(unittest.TestCase):
         )
         self.assertFalse(hasattr(settings, "destinations"))
         self.assertFalse(hasattr(settings, "search_days"))
+        self.assertFalse(hasattr(settings, "date_start"))
+        self.assertFalse(hasattr(settings, "date_end"))
 
     def test_normalizes_airport_and_airline_codes(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -81,10 +84,12 @@ class SettingsTests(unittest.TestCase):
                 "exchange_rates_to_twd",
                 "search_window_days",
                 "monitors",
+                "date_start",
+                "date_end",
             ):
                 with self.subTest(legacy=legacy):
                     config = dict(BASE_CONFIG)
-                    config[legacy] = [] if legacy == "monitors" else 1
+                    config[legacy] = [] if legacy == "monitors" else "2027-02-08"
                     with self.assertRaises(ConfigurationError) as raised:
                         load_settings(write_config(root, config), environ={})
                     self.assertIn(legacy, str(raised.exception))
@@ -115,30 +120,6 @@ class SettingsTests(unittest.TestCase):
             with self.assertRaises(ConfigurationError):
                 load_settings(write_config(Path(temp_dir), config), environ={})
 
-    def test_rejects_invalid_date_ranges(self) -> None:
-        cases = (
-            {"date_start": "2027-02-23", "date_end": "2027-02-22"},
-            {"date_start": "2027-02-08", "date_end": "2027-03-11"},
-            {"date_start": "not-a-date"},
-            {"date_end": "2027/02/22"},
-        )
-        for overrides in cases:
-            with self.subTest(overrides=overrides):
-                with tempfile.TemporaryDirectory() as temp_dir:
-                    config = dict(BASE_CONFIG)
-                    config.update(overrides)
-                    with self.assertRaises(ConfigurationError):
-                        load_settings(
-                            write_config(Path(temp_dir), config), environ={}
-                        )
-
-    def test_accepts_31_day_inclusive_range(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            config = dict(BASE_CONFIG)
-            config.update({"date_start": "2027-02-01", "date_end": "2027-03-03"})
-            settings = load_settings(write_config(Path(temp_dir), config), environ={})
-            self.assertEqual((settings.date_end - settings.date_start).days + 1, 31)
-
     def test_accepts_override_daily_search_limit_and_defaults_to_ten(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -155,7 +136,7 @@ class SettingsTests(unittest.TestCase):
             )
 
     def test_rejects_invalid_trip_days(self) -> None:
-        for value in (1, 61, 0, -1, "6", True, 6.0):
+        for value in (1, 15, 60, 0, -1, "6", True, 6.0):
             with self.subTest(value=value):
                 with tempfile.TemporaryDirectory() as temp_dir:
                     config = dict(BASE_CONFIG)
@@ -166,7 +147,7 @@ class SettingsTests(unittest.TestCase):
                         )
 
     def test_accepts_trip_days_boundaries(self) -> None:
-        for value in (2, 60):
+        for value in (2, 14):
             with self.subTest(value=value):
                 with tempfile.TemporaryDirectory() as temp_dir:
                     config = dict(BASE_CONFIG)

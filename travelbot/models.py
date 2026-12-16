@@ -6,6 +6,40 @@ from typing import Literal
 
 
 @dataclass(frozen=True)
+class SearchCriteria:
+    """Resolved search conditions shared by LINE and the HTTP API."""
+
+    origin: str
+    destination: str
+    date_start: date
+    date_end: date
+    trip_days: int
+
+    @property
+    def search_days(self) -> int:
+        return (self.date_end - self.date_start).days + 1
+
+    def as_key(self) -> tuple[str, str, date, date, int]:
+        return (
+            self.origin,
+            self.destination,
+            self.date_start,
+            self.date_end,
+            self.trip_days,
+        )
+
+
+@dataclass(frozen=True)
+class UserSearchSettings:
+    """Per-user nullable overrides; None falls back to config/defaults."""
+
+    destination: str | None = None
+    trip_days: int | None = None
+    date_start: date | None = None
+    date_end: date | None = None
+
+
+@dataclass(frozen=True)
 class SearchPlan:
     """The single route and departure dates to search."""
 

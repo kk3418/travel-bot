@@ -47,8 +47,8 @@ class DailyScheduler:
         )
         self._scheduler.start()
         self._started = True
-        # The catch-up may run a full 15-date Google search. Never block the
-        # uvicorn lifespan (and therefore /health and /webhook) on it.
+        # The catch-up may run a full travel-window Google search. Never block
+        # the uvicorn lifespan (and therefore /health and /webhook) on it.
         self._catchup_task = asyncio.create_task(
             self.service.maybe_run_missed_schedule()
         )

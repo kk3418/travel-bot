@@ -3,19 +3,21 @@ from __future__ import annotations
 import asyncio
 import tempfile
 import unittest
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from tests.helpers import (
     FakeFlightProvider,
     FakeLineClient,
+    make_criteria,
     make_date_result,
     make_offer,
     make_settings,
     message_text_content,
 )
-from travelbot.models import SearchOutcome
+from travelbot.commands import CommandError, parse_slash_command
+from travelbot.models import SearchCriteria, SearchOutcome, UserSearchSettings
 from travelbot.service import (
     GLOBAL_ERROR_MESSAGE,
     NO_PUSH_CONTENT_MESSAGE,
@@ -45,6 +47,8 @@ class ServiceTestsBase(unittest.IsolatedAsyncioTestCase):
         provider: FakeFlightProvider | None = None,
         *,
         line: FakeLineClient | None = None,
+        date_start: date | None = None,
+        date_end: date | None = None,
         **settings_overrides,
     ) -> tuple[TravelBotService, FakeFlightProvider, FakeLineClient]:
         settings = make_settings(self.root, **settings_overrides)
@@ -57,7 +61,44 @@ class ServiceTestsBase(unittest.IsolatedAsyncioTestCase):
             self.store,
             clock=lambda: NOW,
         )
+        self.search_criteria: SearchCriteria | None = None
+        if date_start is not None or date_end is not None:
+            start = date_start or date(2027, 2, 8)
+            end = date_end or start
+            self.search_criteria = SearchCriteria(
+                origin=settings.origin,
+                destination=settings.destination,
+                date_start=start,
+                date_end=end,
+                trip_days=settings.trip_days,
+            )
+            for user_id in (
+                "U-allowed",
+                "U-a",
+                "U-b",
+                "U-c",
+                "user-id",
+            ):
+                self.store.save_user_search_settings(
+                    user_id,
+                    UserSearchSettings(date_start=start, date_end=end),
+                    NOW,
+                )
         return service, provider, line
+
+    async def send_slash(
+        self,
+        service: TravelBotService,
+        reply_token: str,
+        user_id: str,
+        text: str,
+    ) -> None:
+        command = parse_slash_command(text)
+        assert command is not None
+        if command.action == "query":
+            await service.handle_immediate_query(reply_token, user_id)
+        else:
+            await service.handle_search_command(reply_token, user_id, command)
 
 
 class CountingProvider:
@@ -154,9 +195,9 @@ class SearchTests(ServiceTestsBase):
         service, provider, _ = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 9),
+            date_end=date(2027, 2, 14),
         )
-        outcome = await service.search()
+        outcome = await service.search(criteria=self.search_criteria)
         self.assertEqual(outcome.status, "results")
         self.assertEqual(
             [offer.total_price_twd for offer in outcome.offers], [16000, 17000]
@@ -182,9 +223,9 @@ class SearchTests(ServiceTestsBase):
         service, _, _ = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 9),
+            date_end=date(2027, 2, 14),
         )
-        outcome = await service.search()
+        outcome = await service.search(criteria=self.search_criteria)
         self.assertEqual(outcome.status, "results")
         self.assertEqual(len(outcome.offers), 1)
         self.assertEqual(outcome.failed_dates, (date(2027, 2, 9),))
@@ -201,15 +242,15 @@ class SearchTests(ServiceTestsBase):
         service, provider, _ = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
             daily_search_limit=3,
         )
         for _ in range(3):
             service._cache.clear()
-            outcome = await service.search(manual=True)
+            outcome = await service.search(manual=True, criteria=self.search_criteria)
             self.assertEqual(outcome.status, "results")
         service._cache.clear()
-        exhausted = await service.search(manual=True)
+        exhausted = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(exhausted.status, "quota_exhausted")
         self.assertEqual(len(provider.plans), 3)
         self.assertEqual(self.store.search_count(NOW.date()), 3)
@@ -226,18 +267,18 @@ class SearchTests(ServiceTestsBase):
         service, provider, _ = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
             daily_search_limit=1,
         )
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified")
         self.assertEqual(self.store.search_count(NOW.date()), 1)
         self.assertEqual(len(provider.plans), 1)
-        manual = await service.search(manual=True)
+        manual = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(manual.status, "results")
         self.assertEqual(len(provider.plans), 1)
         service._cache.clear()
-        exhausted = await service.search(manual=True)
+        exhausted = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(exhausted.status, "quota_exhausted")
         self.assertEqual(self.store.search_count(NOW.date()), 1)
 
@@ -253,9 +294,9 @@ class SearchTests(ServiceTestsBase):
         service, provider, line = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
-        manual = await service.search(manual=True)
+        manual = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(manual.status, "results")
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified")
@@ -281,13 +322,13 @@ class SearchTests(ServiceTestsBase):
         service, provider, _ = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 9),
+            date_end=date(2027, 2, 14),
         )
-        first = await service.search(manual=True)
+        first = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(first.status, "results")
         self.assertEqual(first.failed_dates, (date(2027, 2, 9),))
         first_messages = service.format_outcome_messages(first)
-        second = await service.search(manual=True)
+        second = await service.search(manual=True, criteria=self.search_criteria)
         self.assertIs(second, first)
         second_messages = service.format_outcome_messages(second)
         self.assertEqual(
@@ -304,9 +345,9 @@ class SearchTests(ServiceTestsBase):
         service, provider, _ = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
-        first = await service.search(manual=True)
+        first = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(first.status, "no_results")
         provider.results = (
             make_date_result(
@@ -314,9 +355,9 @@ class SearchTests(ServiceTestsBase):
                 offers=(make_offer(),),
             ),
         )
-        second = await service.search(manual=True)
+        second = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(second.status, "results")
-        third = await service.search(manual=True)
+        third = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(third.status, "results")
         self.assertEqual(len(provider.plans), 2)
         self.assertEqual(self.store.search_count(NOW.date()), 2)
@@ -326,9 +367,9 @@ class SearchTests(ServiceTestsBase):
         service, provider, _ = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
-        first = await service.search(manual=True)
+        first = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(first.status, "error")
         provider.error = None
         provider.results = (
@@ -337,9 +378,9 @@ class SearchTests(ServiceTestsBase):
                 offers=(make_offer(),),
             ),
         )
-        second = await service.search(manual=True)
+        second = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(second.status, "results")
-        third = await service.search(manual=True)
+        third = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(third.status, "results")
         self.assertEqual(len(provider.plans), 2)
 
@@ -355,14 +396,14 @@ class SearchTests(ServiceTestsBase):
         service, provider, _ = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
-        first = await service.search(manual=True)
+        first = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(first.status, "results")
         service._clock = lambda: datetime(
             2026, 12, 15, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")
         )
-        second = await service.search(manual=True)
+        second = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(second.status, "results")
         self.assertEqual(len(provider.plans), 2)
         self.assertEqual(self.store.search_count(date(2026, 12, 15)), 1)
@@ -379,15 +420,15 @@ class SearchTests(ServiceTestsBase):
         service, _, _ = self.make_service(
             provider,  # type: ignore[arg-type]
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
         clock = [
             datetime(2026, 12, 14, 23, 59, 50, tzinfo=ZoneInfo("Asia/Taipei"))
         ]
         service._clock = lambda: clock[0]
-        first = asyncio.create_task(service.search(manual=True))
+        first = asyncio.create_task(service.search(manual=True, criteria=self.search_criteria))
         await asyncio.wait_for(provider.started.wait(), timeout=1)
-        second = asyncio.create_task(service.search(manual=True))
+        second = asyncio.create_task(service.search(manual=True, criteria=self.search_criteria))
         for _ in range(10):
             # Wait until the second request is actually queued on the search
             # lock while the clock is still on day 1.
@@ -422,16 +463,16 @@ class SearchTests(ServiceTestsBase):
         first_service, provider, _ = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
-        first = await first_service.search(manual=True)
+        first = await first_service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(first.status, "results")
         second_service, _, _ = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
-        second = await second_service.search(manual=True)
+        second = await second_service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(second.status, "results")
         self.assertEqual(len(provider.plans), 2)
 
@@ -447,12 +488,12 @@ class SearchTests(ServiceTestsBase):
         service, provider, _ = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
             daily_search_limit=1,
         )
-        first = await service.search(manual=True)
+        first = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(first.status, "results")
-        second = await service.search(manual=True)
+        second = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(second.status, "results")
         self.assertEqual(len(provider.plans), 1)
         self.assertEqual(self.store.search_count(NOW.date()), 1)
@@ -471,7 +512,7 @@ class SearchTests(ServiceTestsBase):
         service, provider, line = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
             daily_search_limit=1,
         )
         self.assertTrue(
@@ -499,10 +540,10 @@ class SearchTests(ServiceTestsBase):
         service, provider, line = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
             daily_search_limit=1,
         )
-        first = await service.search(manual=True)
+        first = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(first.status, "results")
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified")
@@ -523,11 +564,11 @@ class SearchTests(ServiceTestsBase):
         service, _, _ = self.make_service(
             provider,  # type: ignore[arg-type]
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
-        first = asyncio.create_task(service.search())
+        first = asyncio.create_task(service.search(criteria=self.search_criteria))
         await asyncio.wait_for(provider.first_started.wait(), timeout=1)
-        second = asyncio.create_task(service.search())
+        second = asyncio.create_task(service.search(criteria=self.search_criteria))
         await asyncio.sleep(0)
         self.assertEqual(provider.active, 1)
         self.assertEqual(provider.max_active, 1)
@@ -551,11 +592,11 @@ class SearchTests(ServiceTestsBase):
         service, _, _ = self.make_service(
             provider,  # type: ignore[arg-type]
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
-        first = asyncio.create_task(service.search())
+        first = asyncio.create_task(service.search(criteria=self.search_criteria))
         await asyncio.wait_for(provider.first_started.wait(), timeout=1)
-        second = asyncio.create_task(service.search())
+        second = asyncio.create_task(service.search(criteria=self.search_criteria))
         await asyncio.sleep(0)
         self.assertEqual(provider.active, 1)
         provider.release_first.set()
@@ -571,12 +612,12 @@ class SearchTests(ServiceTestsBase):
         service, _, _ = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 9),
+            date_end=date(2027, 2, 14),
         )
         service._clock = lambda: datetime(
             2027, 3, 1, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")
         )
-        outcome = await service.search()
+        outcome = await service.search(criteria=self.search_criteria)
         self.assertEqual(outcome.status, "no_results")
         self.assertEqual(provider.plans, [])
 
@@ -594,9 +635,9 @@ class FormattingTests(ServiceTestsBase):
         service, _, _ = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
-        outcome = await service.search()
+        outcome = await service.search(criteria=self.search_criteria)
         messages = service.format_push_messages(outcome)
         self.assertEqual(len(messages), 1)
         self.assertEqual(len(messages[0].offers), 1)
@@ -627,9 +668,9 @@ class FormattingTests(ServiceTestsBase):
         service, _, _ = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 9),
+            date_end=date(2027, 2, 14),
         )
-        outcome = await service.search()
+        outcome = await service.search(criteria=self.search_criteria)
         messages = service.format_push_messages(outcome)
         self.assertEqual(len(messages), 1)
         content = message_text_content(messages[0])
@@ -675,9 +716,9 @@ class FormattingTests(ServiceTestsBase):
         service, _, _ = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 16),
+            date_end=date(2027, 2, 21),
         )
-        outcome = await service.search()
+        outcome = await service.search(criteria=self.search_criteria)
         messages = service.format_push_messages(outcome)
         self.assertEqual(len(messages), 1)
         self.assertEqual(len(messages[0].offers), 8)
@@ -729,7 +770,7 @@ class DailyRunTests(ServiceTestsBase):
         service, _, line = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified")
@@ -745,7 +786,7 @@ class DailyRunTests(ServiceTestsBase):
         service, _, line = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "provider_error")
@@ -768,7 +809,7 @@ class DailyRunTests(ServiceTestsBase):
         service, _, line = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
             line_allowed_user_ids=(),
         )
         result = await service.run_daily_search(NOW)
@@ -789,7 +830,7 @@ class DailyRunTests(ServiceTestsBase):
         service, _, line = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
             line=FakeLineClient(configured=False),
         )
         result = await service.run_daily_search(NOW)
@@ -810,7 +851,7 @@ class DailyRunTests(ServiceTestsBase):
         service, _, line = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
         await service.handle_immediate_query("reply-token", "user-id")
         self.assertEqual(len(line.reply_requests), 1)
@@ -838,7 +879,7 @@ class DailyRunTests(ServiceTestsBase):
         service, provider, line = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
         await service.handle_immediate_query("reply-1", "U-a")
         await service.handle_immediate_query("reply-2", "U-b")
@@ -868,12 +909,12 @@ class DailyRunTests(ServiceTestsBase):
         service, _, line = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
             daily_search_limit=3,
         )
         for _ in range(3):
             service._cache.clear()
-            await service.search(manual=True)
+            await service.search(manual=True, criteria=self.search_criteria)
         service._cache.clear()
         await service.handle_immediate_query("reply-token", "user-id")
         self.assertEqual(len(line.reply_requests), 1)
@@ -897,7 +938,7 @@ class DailyRunTests(ServiceTestsBase):
         service, _, line = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
             line_allowed_user_ids=("U-a", "U-b"),
         )
         result = await service.run_daily_search(NOW)
@@ -926,7 +967,7 @@ class DailyRunTests(ServiceTestsBase):
         service, _, line = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
             line_allowed_user_ids=("U-a", "U-b"),
         )
         line.fail_push_request_at = 1
@@ -957,7 +998,7 @@ class DailyRunTests(ServiceTestsBase):
         service, _, line = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
         line.fail_push_request_at = 1
         with self.assertLogs("travelbot.service", level="WARNING") as logs:
@@ -993,7 +1034,7 @@ class DailyRunTests(ServiceTestsBase):
         service, _, line = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 9),
+            date_end=date(2027, 2, 14),
         )
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified_partial")
@@ -1018,7 +1059,7 @@ class DailyRunTests(ServiceTestsBase):
         service, _, line = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
             line_allowed_user_ids=("U-a", "U-b"),
         )
         line.fail_all_push_requests = True
@@ -1033,7 +1074,7 @@ class DailyRunTests(ServiceTestsBase):
     async def test_follow_welcome_replies_with_current_route(self) -> None:
         service, provider, line = self.make_service(
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
         await service.handle_follow("follow-reply")
         self.assertEqual(len(line.reply_requests), 1)
@@ -1062,7 +1103,7 @@ class DailyRunTests(ServiceTestsBase):
         service, _, line = self.make_service(
             provider,  # type: ignore[arg-type]
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
         task = asyncio.create_task(service.run_daily_search(NOW))
         await asyncio.wait_for(provider.started.wait(), timeout=1)
@@ -1088,7 +1129,7 @@ class DailyRunTests(ServiceTestsBase):
         service, _, _ = self.make_service(
             provider,  # type: ignore[arg-type]
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
         task = asyncio.create_task(service.run_daily_search(NOW))
         await asyncio.wait_for(provider.started.wait(), timeout=1)
@@ -1112,7 +1153,7 @@ class DailyRunTests(ServiceTestsBase):
         service, _, line = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
         line.fail_reply_request_at = 1
         with self.assertLogs("travelbot.service", level="WARNING") as logs:
@@ -1140,7 +1181,7 @@ class DailyRunTests(ServiceTestsBase):
         service, _, line = self.make_service(
             provider,  # type: ignore[arg-type]
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
         task = asyncio.create_task(
             service.handle_immediate_query("reply-token", "user-id")
@@ -1234,6 +1275,8 @@ def results_for_plan(plan):
             return_date=plan.return_date(departure_date),
             offers=(
                 make_offer(
+                    origin=plan.origin,
+                    destination=plan.destination,
                     departure_date=departure_date,
                     return_date=plan.return_date(departure_date),
                 ),
@@ -1243,51 +1286,83 @@ def results_for_plan(plan):
     )
 
 
-class TripDaysPersonalizationTests(ServiceTestsBase):
-    async def test_AC2_set_get_and_reset_trip_days_without_searching(self) -> None:
-        service, provider, line = self.make_service(
-            date_start=date(2027, 2, 8), date_end=date(2027, 2, 8)
+class SearchSettingsPersonalizationTests(ServiceTestsBase):
+    async def test_AC1_AC2_set_get_and_reset_settings_without_searching(
+        self,
+    ) -> None:
+        service, provider, line = self.make_service()
+        await self.send_slash(service, "r1", "U-a", "/目的地 kix")
+        self.assertEqual(
+            self.store.get_user_search_settings("U-a").destination, "KIX"
         )
-        await service.handle_trip_days_command(
-            "r1", "U-a", "set_trip_days", 8
-        )
-        self.assertEqual(self.store.get_user_trip_days("U-a"), 8)
-        self.assertEqual(service.effective_trip_days("U-a"), 8)
-        self.assertIn("8 天", line.reply_requests[0][1][0].text)
+        self.assertIn("KIX", line.reply_requests[0][1][0].text)
 
-        await service.handle_trip_days_command("r2", "U-a", "get_trip_days")
-        self.assertIn("8 天", line.reply_requests[1][1][0].text)
+        await self.send_slash(service, "r2", "U-a", "/目的地")
+        self.assertIn("KIX", line.reply_requests[1][1][0].text)
 
-        await service.handle_trip_days_command(
-            "r3", "U-a", "reset_trip_days"
+        await self.send_slash(service, "r3", "U-a", "/天數 8")
+        self.assertEqual(
+            self.store.get_user_search_settings("U-a").trip_days, 8
         )
-        self.assertIsNone(self.store.get_user_trip_days("U-a"))
-        self.assertEqual(service.effective_trip_days("U-a"), 6)
-        self.assertIn("6 天", line.reply_requests[2][1][0].text)
+        self.assertEqual(service.effective_criteria("U-a").trip_days, 8)
+        self.assertIn("8 天", line.reply_requests[2][1][0].text)
+
+        await self.send_slash(service, "r4", "U-a", "/天數")
+        self.assertIn("8 天", line.reply_requests[3][1][0].text)
+
+        await self.send_slash(
+            service, "r5", "U-a", "/日期 2027-02-08 2027-02-21"
+        )
+        settings = self.store.get_user_search_settings("U-a")
+        self.assertEqual(
+            (settings.date_start, settings.date_end),
+            (date(2027, 2, 8), date(2027, 2, 21)),
+        )
+        self.assertIn("14 天", line.reply_requests[4][1][0].text)
+
+        await self.send_slash(service, "r6", "U-a", "/日期")
+        self.assertIn("2027-02-08", line.reply_requests[5][1][0].text)
+        self.assertIn("2027-02-21", line.reply_requests[5][1][0].text)
+
+        await self.send_slash(service, "r7", "U-a", "/重設")
+        self.assertEqual(
+            self.store.get_user_search_settings("U-a"),
+            UserSearchSettings(),
+        )
+        self.assertEqual(service.effective_criteria("U-a").trip_days, 6)
+        reset_text = line.reply_requests[6][1][0].text
+        self.assertIn("FUK", reset_text)
+        self.assertIn("6 天", reset_text)
+        self.assertIn("2027-01-14", reset_text)
+        self.assertIn("2027-01-27", reset_text)
         self.assertEqual(provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
 
-    async def test_AC2b_boundaries_and_persistence_across_restart(self) -> None:
-        provider = FakeFlightProvider()
-        settings = make_settings(
-            self.root,
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
-        )
+    async def test_AC2b_boundaries_and_persistence_across_restart(
+        self,
+    ) -> None:
+        provider = PlanAwareProvider(results_for_plan)
+        settings = make_settings(self.root)
         line = FakeLineClient()
         first_store = NotificationStore(settings.state_path)
         first_service = TravelBotService(
             settings, provider, line, first_store, clock=lambda: NOW
         )
         try:
-            for value in (2, 60):
-                await first_service.handle_trip_days_command(
-                    "r", "U-a", "set_trip_days", value
+            for text in ("/天數 2", "/天數 14"):
+                await self.send_slash(
+                    first_service, "r", "U-a", text
                 )
-                self.assertEqual(first_store.get_user_trip_days("U-a"), value)
-            await first_service.handle_trip_days_command(
-                "r", "U-a", "set_trip_days", 8
-            )
+                command = parse_slash_command(text)
+                assert command is not None and command.trip_days is not None
+                self.assertEqual(
+                    first_store.get_user_search_settings("U-a").trip_days,
+                    command.trip_days,
+                )
+            with self.assertRaises(CommandError) as raised:
+                parse_slash_command("/天數 15")
+            self.assertIn("2～14", str(raised.exception))
+            await self.send_slash(first_service, "r", "U-a", "/天數 8")
         finally:
             first_store.close()
 
@@ -1296,32 +1371,41 @@ class TripDaysPersonalizationTests(ServiceTestsBase):
             settings, provider, line, second_store, clock=lambda: NOW
         )
         try:
-            self.assertEqual(second_service.effective_trip_days("U-a"), 8)
-            await second_service.search(
-                manual=True, trip_days=second_service.effective_trip_days("U-a")
-            )
+            self.assertEqual(second_service.effective_criteria("U-a").trip_days, 8)
+            criteria = second_service.effective_criteria("U-a")
+            self.assertEqual(criteria.date_start, date(2027, 1, 14))
+            self.assertEqual(criteria.date_end, date(2027, 1, 27))
+            outcome = await second_service.search(manual=True, criteria=criteria)
+            self.assertEqual(outcome.status, "results")
             self.assertEqual(provider.plans[-1].trip_days, 8)
             self.assertEqual(
-                provider.plans[-1].return_date(date(2027, 2, 8)),
-                date(2027, 2, 15),
+                provider.plans[-1].return_date(date(2027, 1, 14)),
+                date(2027, 1, 21),
             )
         finally:
             second_store.close()
 
-    async def test_AC3_personalized_trip_days_change_return_dates(self) -> None:
+    async def test_AC3_personalized_settings_change_plan_and_cache(
+        self,
+    ) -> None:
         provider = PlanAwareProvider(results_for_plan)
         service, provider, line = self.make_service(
             provider,  # type: ignore[arg-type]
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            line_allowed_user_ids=("U-a", "U-b"),
         )
-        await service.handle_trip_days_command(
-            "r0", "U-a", "set_trip_days", 8
+        await self.send_slash(
+            service, "r0", "U-a", "/日期 2027-02-08 2027-02-21"
         )
-        await service.handle_immediate_query("r1", "U-a")
-        await service.handle_immediate_query("r2", "U-b")
+        await self.send_slash(service, "r1", "U-a", "/目的地 kix")
+        await self.send_slash(service, "r2", "U-a", "/天數 8")
+        await self.send_slash(
+            service, "r3", "U-b", "/日期 2027-02-08 2027-02-21"
+        )
+        await service.handle_immediate_query("q1", "U-a")
+        await service.handle_immediate_query("q2", "U-b")
         self.assertEqual(
-            [plan.trip_days for plan in provider.plans], [8, 6]
+            [(plan.destination, plan.trip_days) for plan in provider.plans],
+            [("KIX", 8), ("FUK", 6)],
         )
         self.assertEqual(
             provider.plans[0].return_date(date(2027, 2, 8)),
@@ -1331,72 +1415,220 @@ class TripDaysPersonalizationTests(ServiceTestsBase):
             provider.plans[1].return_date(date(2027, 2, 8)),
             date(2027, 2, 13),
         )
-        self.assertIn(
-            "回程 2027-02-15", message_text_content(line.push_requests[0][1][0])
-        )
-        self.assertIn(
-            "回程 2027-02-13", message_text_content(line.push_requests[1][1][0])
-        )
+        a_result = line.push_requests[0][1][0]
+        b_result = line.push_requests[1][1][0]
+        self.assertIn("TPE ⇄ KIX", message_text_content(a_result))
+        self.assertIn("回程 2027-02-15", message_text_content(a_result))
+        self.assertIn("回程 2027-02-13", message_text_content(b_result))
+        self.assertEqual(self.store.search_count(NOW.date()), 2)
 
-    async def test_AC4_cache_coexists_per_trip_days(self) -> None:
+        pushes_before = len(line.push_requests)
+        replies_before = len(line.reply_requests)
+        await service.handle_immediate_query("q3", "U-a")
+        cached = line.reply_requests[replies_before][1][0]
+        self.assertEqual((cached.text, cached.flex), (a_result.text, a_result.flex))
+        self.assertEqual(len(line.push_requests), pushes_before)
+        self.assertEqual(len(provider.plans), 2)
+
+    async def test_AC4_cache_key_includes_destination_and_dates(self) -> None:
         provider = PlanAwareProvider(results_for_plan)
         service, provider, line = self.make_service(
             provider,  # type: ignore[arg-type]
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
         )
-        await service.handle_trip_days_command(
-            "r0", "U-a", "set_trip_days", 8
+        await service.handle_immediate_query("q1", "U-a")
+        await self.send_slash(service, "r1", "U-a", "/目的地 KIX")
+        await service.handle_immediate_query("q2", "U-a")
+        await self.send_slash(
+            service, "r2", "U-a", "/日期 2027-02-08 2027-02-21"
         )
-        await service.handle_immediate_query("r1", "U-a")
-        await service.handle_immediate_query("r2", "U-b")
-        await service.handle_immediate_query("r3", "U-a")
+        await service.handle_immediate_query("q3", "U-a")
+        self.assertEqual(len(provider.plans), 3)
+        self.assertEqual(
+            [(plan.destination, plan.departure_dates[0]) for plan in provider.plans],
+            [
+                ("FUK", date(2027, 1, 14)),
+                ("KIX", date(2027, 1, 14)),
+                ("KIX", date(2027, 2, 8)),
+            ],
+        )
+        self.assertEqual(self.store.search_count(NOW.date()), 3)
 
-        self.assertEqual(
-            [plan.trip_days for plan in provider.plans], [8, 6]
-        )
-        self.assertEqual(self.store.search_count(NOW.date()), 2)
-        # reply_requests[0] is the 天數 8 command reply.
-        self.assertEqual(len(line.reply_requests), 4)
-        self.assertEqual(
-            line.reply_requests[1][1][0].text, QUERY_IN_PROGRESS_MESSAGE
-        )
-        self.assertEqual(
-            line.reply_requests[2][1][0].text, QUERY_IN_PROGRESS_MESSAGE
-        )
-        self.assertIsNotNone(line.reply_requests[3][1][0].flex)
-        self.assertEqual(len(line.push_requests), 2)
-        first_eight_day_result = line.push_requests[0][1][0]
-        cached_reply = line.reply_requests[3][1][0]
-        self.assertEqual(
-            (first_eight_day_result.text, first_eight_day_result.flex),
-            (cached_reply.text, cached_reply.flex),
-        )
-        self.assertIn("回程 2027-02-15", message_text_content(cached_reply))
+    async def test_AC5_setting_validation_uses_candidate_effective_combination(
+        self,
+    ) -> None:
+        service, provider, line = self.make_service()
+        await self.send_slash(service, "r1", "U-a", "/天數 10")
+        self.assertIn("10 天", line.reply_requests[-1][1][0].text)
 
+        await self.send_slash(
+            service, "r2", "U-a", "/日期 2027-02-08 2027-02-14"
+        )
+        self.assertIn("不得大於搜索天數", line.reply_requests[-1][1][0].text)
+        settings = self.store.get_user_search_settings("U-a")
+        self.assertEqual(settings.trip_days, 10)
+        self.assertIsNone(settings.date_start)
+        self.assertIsNone(settings.date_end)
 
-class GroupedDailyRunTests(ServiceTestsBase):
-    async def test_AC5_daily_push_groups_by_trip_days_and_shares_same_group(
+        await self.send_slash(
+            service, "r3", "U-a", "/日期 2027-02-08 2027-02-08"
+        )
+        self.assertIn("不得大於搜索天數", line.reply_requests[-1][1][0].text)
+
+        await self.send_slash(
+            service, "r4", "U-a", "/日期 2027-02-08 2027-02-17"
+        )
+        settings = self.store.get_user_search_settings("U-a")
+        self.assertEqual(
+            (settings.date_start, settings.date_end),
+            (date(2027, 2, 8), date(2027, 2, 17)),
+        )
+
+        await self.send_slash(service, "r5", "U-a", "/天數 11")
+        self.assertIn("不得大於搜索天數", line.reply_requests[-1][1][0].text)
+        self.assertEqual(
+            self.store.get_user_search_settings("U-a").trip_days, 10
+        )
+
+        await self.send_slash(service, "r6", "U-a", "/目的地 TPE")
+        self.assertIn("不得與出發地相同", line.reply_requests[-1][1][0].text)
+        self.assertEqual(
+            self.store.get_user_search_settings("U-a").destination, None
+        )
+
+        await self.send_slash(service, "r7", "U-a", "/目的地 fuk")
+        self.assertEqual(
+            self.store.get_user_search_settings("U-a").destination, "FUK"
+        )
+        self.assertEqual(provider.plans, [])
+        self.assertEqual(self.store.search_count(NOW.date()), 0)
+
+    async def test_AC2_AC3_commands_recover_after_config_change_and_reset_clears(
         self,
     ) -> None:
         provider = PlanAwareProvider(results_for_plan)
         service, provider, line = self.make_service(
             provider,  # type: ignore[arg-type]
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            origin="KIX",
+            destination="FUK",
+            trip_days=6,
+        )
+        self.store.save_user_search_settings(
+            "U-a", UserSearchSettings(destination="KIX"), NOW
+        )
+        await self.send_slash(service, "r1", "U-a", "/目的地")
+        self.assertIn("FUK", line.reply_requests[-1][1][0].text)
+        await self.send_slash(service, "r2", "U-a", "/天數 8")
+        self.assertIn("8 天", line.reply_requests[-1][1][0].text)
+        self.assertEqual(
+            self.store.get_user_search_settings("U-a"),
+            UserSearchSettings(trip_days=8),
+        )
+        await self.send_slash(service, "r3", "U-a", "/查詢")
+        self.assertEqual(provider.plans[-1].destination, "FUK")
+        self.assertEqual(provider.plans[-1].trip_days, 8)
+        await self.send_slash(service, "r4", "U-a", "/重設")
+        self.assertEqual(
+            self.store.get_user_search_settings("U-a"),
+            UserSearchSettings(),
+        )
+        self.assertIn("FUK", line.reply_requests[-1][1][0].text)
+
+        provider2 = PlanAwareProvider(results_for_plan)
+        service2, provider2, line2 = self.make_service(
+            provider2,  # type: ignore[arg-type]
+            trip_days=10,
+        )
+        self.store.save_user_search_settings(
+            "U-b",
+            UserSearchSettings(
+                destination="KIX",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 14),
+            ),
+            NOW,
+        )
+        await self.send_slash(service2, "r5", "U-b", "/天數")
+        self.assertIn("7 天", line2.reply_requests[-1][1][0].text)
+        await self.send_slash(service2, "r6", "U-b", "/日期")
+        date_text = line2.reply_requests[-1][1][0].text
+        self.assertIn("2027-02-08", date_text)
+        self.assertIn("2027-02-14", date_text)
+        await self.send_slash(service2, "r7", "U-b", "/目的地 kix")
+        self.assertIn("KIX", line2.reply_requests[-1][1][0].text)
+        self.assertEqual(
+            self.store.get_user_search_settings("U-b"),
+            UserSearchSettings(
+                destination="KIX",
+                trip_days=7,
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 14),
+            ),
+        )
+        await service2.handle_immediate_query("r8", "U-b")
+        plan = provider2.plans[-1]
+        self.assertEqual(plan.destination, "KIX")
+        self.assertEqual(plan.trip_days, 7)
+        self.assertEqual(plan.departure_dates, (date(2027, 2, 8),))
+        self.assertEqual(plan.return_date(date(2027, 2, 8)), date(2027, 2, 14))
+
+    async def test_AC6_default_dates_are_dynamic_and_reset_restores_them(
+        self,
+    ) -> None:
+        service, _, line = self.make_service()
+        service._clock = lambda: datetime(
+            2026, 12, 16, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")
+        )
+        criteria = service.effective_criteria("U-a")
+        self.assertEqual(criteria.date_start, date(2027, 1, 16))
+        self.assertEqual(criteria.date_end, date(2027, 1, 29))
+        await self.send_slash(service, "r1", "U-a", "/日期 2027-02-08 2027-02-21")
+        await self.send_slash(service, "r2", "U-a", "/重設")
+        self.assertIn("2027-01-16", line.reply_requests[-1][1][0].text)
+        self.assertIn("2027-01-29", line.reply_requests[-1][1][0].text)
+
+
+class GroupedDailyRunTests(ServiceTestsBase):
+    async def test_AC8_daily_push_groups_by_full_effective_criteria(self) -> None:
+        provider = PlanAwareProvider(results_for_plan)
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
             line_allowed_user_ids=("U-a", "U-b", "U-c"),
         )
-        await service.handle_trip_days_command(
-            "r0", "U-a", "set_trip_days", 8
+        self.store.save_user_search_settings(
+            "U-a",
+            UserSearchSettings(
+                destination="KIX",
+                trip_days=8,
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+            ),
+            NOW,
         )
-        await service.handle_trip_days_command(
-            "r1", "U-c", "set_trip_days", 8
+        self.store.save_user_search_settings(
+            "U-b",
+            UserSearchSettings(
+                destination="FUK",
+                trip_days=6,
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+            ),
+            NOW,
+        )
+        self.store.save_user_search_settings(
+            "U-c",
+            UserSearchSettings(
+                destination="KIX",
+                trip_days=8,
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+            ),
+            NOW,
         )
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified")
-        self.assertEqual(result.matches, 2)
         self.assertEqual(
-            [plan.trip_days for plan in provider.plans], [8, 6]
+            [(plan.destination, plan.trip_days) for plan in provider.plans],
+            [("KIX", 8), ("FUK", 6)],
         )
         self.assertEqual(self.store.search_count(NOW.date()), 2)
         self.assertEqual(
@@ -1406,12 +1638,18 @@ class GroupedDailyRunTests(ServiceTestsBase):
         by_recipient = {
             recipient: messages[0] for recipient, messages in line.push_requests
         }
-        self.assertIn(
-            "回程 2027-02-15", message_text_content(by_recipient["U-a"])
-        )
         self.assertEqual(
             (by_recipient["U-a"].text, by_recipient["U-a"].flex),
             (by_recipient["U-c"].text, by_recipient["U-c"].flex),
+        )
+        self.assertIn(
+            "TPE ⇄ KIX", message_text_content(by_recipient["U-a"])
+        )
+        self.assertIn(
+            "回程 2027-02-15", message_text_content(by_recipient["U-a"])
+        )
+        self.assertIn(
+            "TPE ⇄ FUK", message_text_content(by_recipient["U-b"])
         )
         self.assertIn(
             "回程 2027-02-13", message_text_content(by_recipient["U-b"])
@@ -1426,12 +1664,25 @@ class GroupedDailyRunTests(ServiceTestsBase):
         provider = PlanAwareProvider(behavior)
         service, provider, line = self.make_service(
             provider,  # type: ignore[arg-type]
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
             line_allowed_user_ids=("U-a", "U-b"),
         )
-        await service.handle_trip_days_command(
-            "r0", "U-a", "set_trip_days", 8
+        self.store.save_user_search_settings(
+            "U-a",
+            UserSearchSettings(
+                trip_days=8,
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+            ),
+            NOW,
+        )
+        self.store.save_user_search_settings(
+            "U-b",
+            UserSearchSettings(
+                trip_days=6,
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+            ),
+            NOW,
         )
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified_partial")
@@ -1450,20 +1701,30 @@ class GroupedDailyRunTests(ServiceTestsBase):
         provider = PlanAwareProvider(results_for_plan)
         service, provider, line = self.make_service(
             provider,  # type: ignore[arg-type]
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
             line_allowed_user_ids=("U-a", "U-b", "U-c"),
         )
-        await service.handle_trip_days_command(
-            "r0", "U-a", "set_trip_days", 8
-        )
-        await service.handle_trip_days_command(
-            "r1", "U-c", "set_trip_days", 8
+        for user_id in ("U-a", "U-c"):
+            self.store.save_user_search_settings(
+                user_id,
+                UserSearchSettings(
+                    trip_days=8,
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 21),
+                ),
+                NOW,
+            )
+        self.store.save_user_search_settings(
+            "U-b",
+            UserSearchSettings(
+                trip_days=6,
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+            ),
+            NOW,
         )
         line.fail_push_request_at = 1
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified_partial")
-        self.assertEqual(result.matches, 2)
         self.assertEqual(
             self.store.schedule_status(NOW.date()), "notified_partial"
         )
@@ -1481,17 +1742,29 @@ class GroupedDailyRunTests(ServiceTestsBase):
         provider = PlanAwareProvider(results_for_plan)
         service, provider, line = self.make_service(
             provider,  # type: ignore[arg-type]
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
             daily_search_limit=1,
             line_allowed_user_ids=("U-a", "U-b"),
         )
-        await service.handle_trip_days_command(
-            "r0", "U-a", "set_trip_days", 8
+        self.store.save_user_search_settings(
+            "U-a",
+            UserSearchSettings(
+                trip_days=8,
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+            ),
+            NOW,
+        )
+        self.store.save_user_search_settings(
+            "U-b",
+            UserSearchSettings(
+                trip_days=6,
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+            ),
+            NOW,
         )
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified_partial")
-        self.assertEqual(result.matches, 1)
         self.assertEqual(
             self.store.schedule_status(NOW.date()), "notified_partial"
         )
@@ -1504,13 +1777,26 @@ class GroupedDailyRunTests(ServiceTestsBase):
         provider = PlanAwareProvider(results_for_plan)
         service, provider, line = self.make_service(
             provider,  # type: ignore[arg-type]
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
             daily_search_limit=1,
             line_allowed_user_ids=("U-a", "U-b"),
         )
-        await service.handle_trip_days_command(
-            "r0", "U-a", "set_trip_days", 8
+        self.store.save_user_search_settings(
+            "U-a",
+            UserSearchSettings(
+                trip_days=8,
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+            ),
+            NOW,
+        )
+        self.store.save_user_search_settings(
+            "U-b",
+            UserSearchSettings(
+                trip_days=6,
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+            ),
+            NOW,
         )
         self.assertTrue(self.store.claim_search(NOW.date(), NOW, daily_limit=1))
         result = await service.run_daily_search(NOW)
@@ -1528,12 +1814,25 @@ class GroupedDailyRunTests(ServiceTestsBase):
             provider = PlanAwareProvider(behavior)
             service, provider, line = self.make_service(
                 provider,  # type: ignore[arg-type]
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 8),
                 line_allowed_user_ids=("U-a", "U-b"),
             )
-            await service.handle_trip_days_command(
-                "r0", "U-a", "set_trip_days", 8
+            self.store.save_user_search_settings(
+                "U-a",
+                UserSearchSettings(
+                    trip_days=8,
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 21),
+                ),
+                NOW,
+            )
+            self.store.save_user_search_settings(
+                "U-b",
+                UserSearchSettings(
+                    trip_days=6,
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 21),
+                ),
+                NOW,
             )
             result = await service.run_daily_search(NOW)
             self.assertEqual(result.status, expected)
@@ -1590,12 +1889,25 @@ class GroupedDailyRunTests(ServiceTestsBase):
         provider = PlanAwareProvider(behavior)
         service, provider, line = self.make_service(
             provider,  # type: ignore[arg-type]
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 9),
             line_allowed_user_ids=("U-a", "U-b"),
         )
-        await service.handle_trip_days_command(
-            "r0", "U-a", "set_trip_days", 8
+        self.store.save_user_search_settings(
+            "U-a",
+            UserSearchSettings(
+                trip_days=8,
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+            ),
+            NOW,
+        )
+        self.store.save_user_search_settings(
+            "U-b",
+            UserSearchSettings(
+                trip_days=6,
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+            ),
+            NOW,
         )
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified_partial")
@@ -1607,12 +1919,149 @@ class GroupedDailyRunTests(ServiceTestsBase):
             )
         )
 
+    async def test_AC8_daily_group_uses_settings_snapshot_while_waiting_for_lock(
+        self,
+    ) -> None:
+        class BlockingProvider:
+            configured = True
+
+            def __init__(self) -> None:
+                self.plans = []
+                self.started = asyncio.Event()
+                self.release = asyncio.Event()
+
+            async def search(self, plan, *, now):
+                self.plans.append(plan)
+                if len(self.plans) == 1:
+                    self.started.set()
+                    await self.release.wait()
+                return results_for_plan(plan)
+
+        provider = BlockingProvider()
+        service, provider, line = self.make_service(
+            provider,
+            line_allowed_user_ids=("U-a", "U-b"),
+        )
+        for user_id in ("U-a", "U-b"):
+            self.store.save_user_search_settings(
+                user_id,
+                UserSearchSettings(
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 21),
+                ),
+                NOW,
+            )
+        first = asyncio.create_task(
+            service.search(criteria=make_criteria(destination="KIX"))
+        )
+        await asyncio.wait_for(provider.started.wait(), timeout=1)
+        daily = asyncio.create_task(service.run_daily_search(NOW))
+        for _ in range(50):
+            if service._search_lock._waiters:
+                break
+            await asyncio.sleep(0)
+        self.assertTrue(service._search_lock._waiters)
+        self.store.save_user_search_settings(
+            "U-a",
+            UserSearchSettings(
+                destination="KIX",
+                trip_days=6,
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+            ),
+            NOW,
+        )
+        provider.release.set()
+        await asyncio.wait_for(asyncio.gather(first, daily), timeout=2)
+        self.assertEqual(len(provider.plans), 2)
+        self.assertEqual(provider.plans[1].destination, "FUK")
+        self.assertEqual(
+            [recipient for recipient, _ in line.push_requests],
+            ["U-a", "U-b"],
+        )
+        for _, messages in line.push_requests:
+            text = message_text_content(messages[0])
+            self.assertIn("TPE ⇄ FUK", text)
+            self.assertNotIn("KIX", text)
+
+    async def test_AC8_daily_search_rechecks_dynamic_dates_across_midnight(
+        self,
+    ) -> None:
+        class MidnightProvider:
+            configured = True
+
+            def __init__(self) -> None:
+                self.plans = []
+                self.started = asyncio.Event()
+                self.release = asyncio.Event()
+
+            async def search(self, plan, *, now):
+                self.plans.append(plan)
+                if len(self.plans) == 1:
+                    self.started.set()
+                    await self.release.wait()
+                return results_for_plan(plan)
+
+        provider = MidnightProvider()
+        service, provider, line = self.make_service(provider)
+        clock = [
+            datetime(
+                2026, 12, 14, 23, 59, 50, tzinfo=ZoneInfo("Asia/Taipei")
+            )
+        ]
+        service._clock = lambda: clock[0]
+        first = asyncio.create_task(service.search(criteria=self.search_criteria))
+        await asyncio.wait_for(provider.started.wait(), timeout=1)
+        daily = asyncio.create_task(service.run_daily_search(clock[0]))
+        for _ in range(50):
+            if service._search_lock._waiters:
+                break
+            await asyncio.sleep(0)
+        self.assertTrue(service._search_lock._waiters)
+        clock[0] = datetime(
+            2026, 12, 15, 0, 0, 10, tzinfo=ZoneInfo("Asia/Taipei")
+        )
+        provider.release.set()
+        first_outcome, daily_result = await asyncio.wait_for(
+            asyncio.gather(first, daily), timeout=2
+        )
+        self.assertEqual(first_outcome.status, "results")
+        self.assertEqual(daily_result.status, "notified")
+        self.assertEqual(len(provider.plans), 2)
+        self.assertEqual(
+            provider.plans[1].departure_dates[0], date(2027, 1, 15)
+        )
+        self.assertEqual(
+            provider.plans[1].departure_dates[-1], date(2027, 1, 23)
+        )
+        self.assertEqual(
+            self.store.search_count(date(2026, 12, 14)), 1
+        )
+        self.assertEqual(
+            self.store.search_count(date(2026, 12, 15)), 1
+        )
+        self.assertEqual(len(line.push_requests), 1)
+        self.assertEqual(
+            self.store.schedule_status(date(2026, 12, 14)), "interrupted"
+        )
+        self.assertEqual(
+            self.store.schedule_status(date(2026, 12, 15)), "notified"
+        )
+        again = await service.run_daily_search(
+            datetime(
+                2026, 12, 15, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")
+            )
+        )
+        self.assertEqual(again.status, "already_run")
+        self.assertEqual(len(provider.plans), 2)
+        self.assertEqual(len(line.push_requests), 1)
+
     async def test_AC6b_single_group_existing_statuses_unchanged(self) -> None:
         provider = PlanAwareProvider(results_for_plan)
         service, _, line = self.make_service(
             provider,  # type: ignore[arg-type]
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
         service.format_push_messages = lambda outcome: ()  # type: ignore[method-assign]
         result = await service.run_daily_search(NOW)
@@ -1625,7 +2074,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
         service, _, line = self.make_service(
             unconfigured,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "source_unconfigured")
@@ -1650,7 +2099,7 @@ class ImmediateQueryAckTests(ServiceTestsBase):
             provider,
             line=line,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
         task = asyncio.create_task(
             service.handle_immediate_query("reply", "U-a")
@@ -1678,7 +2127,7 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         service, _, line = self.make_service(
             unconfigured,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
         await service.handle_immediate_query("r1", "U-a")
         self.assertEqual(
@@ -1690,7 +2139,7 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         service, provider, line = self.make_service(
             provider,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
         service._clock = lambda: datetime(
             2027, 3, 1, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")
@@ -1716,7 +2165,7 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         service, _, line = self.make_service(
             provider,  # type: ignore[arg-type]
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
         first = asyncio.create_task(
             service.handle_immediate_query("r1", "U-a")
@@ -1759,7 +2208,7 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         service, _, line = self.make_service(
             provider,  # type: ignore[arg-type]
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
         first = asyncio.create_task(
             service.handle_immediate_query("r1", "U-a")
@@ -1797,7 +2246,7 @@ class ImmediateQueryAckTests(ServiceTestsBase):
             provider,  # type: ignore[arg-type]
             line=line,
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
             daily_search_limit=1,
         )
         # The first request passes its precheck and blocks on its ACK reply,
@@ -1839,12 +2288,10 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         service, provider, line = self.make_service(
             provider,  # type: ignore[arg-type]
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 21),
             line_allowed_user_ids=("U-a", "U-b"),
         )
-        await service.handle_trip_days_command(
-            "r0", "U-a", "set_trip_days", 8
-        )
+        await self.send_slash(service, "r0", "U-a", "/天數 8")
         first = asyncio.create_task(
             service.handle_immediate_query("r1", "U-a")
         )
@@ -1881,7 +2328,7 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         service, _, line = self.make_service(
             provider,  # type: ignore[arg-type]
             date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
         )
         clock = [
             datetime(2026, 12, 14, 23, 59, 50, tzinfo=ZoneInfo("Asia/Taipei"))
