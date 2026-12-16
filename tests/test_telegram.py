@@ -38,7 +38,7 @@ from travelbot.bot.telegram import (
     normalize_update,
 )
 from travelbot.models import SearchOutcome, UserSearchSettings
-from travelbot.service import TravelBotService
+from travelbot.service import QUERY_IN_PROGRESS_MESSAGE, TravelBotService
 from travelbot.store import NotificationStore
 
 
@@ -447,6 +447,46 @@ class MultiChannelDailyPushTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([r for r, _ in line.push_requests], ["U-a"])
             self.assertEqual(telegram.push_requests, [])
         finally:
+            store.close()
+            temp_dir.cleanup()
+
+
+class TelegramEndToEndTests(unittest.IsolatedAsyncioTestCase):
+    async def test_poller_dispatches_query_to_service_and_pushes_result(self) -> None:
+        temp_dir = tempfile.TemporaryDirectory()
+        settings = make_settings(
+            Path(temp_dir.name),
+            telegram_bot_token="tok",
+            telegram_allowed_chat_ids=("123",),
+        )
+        store = NotificationStore(":memory:")
+        store.save_user_search_settings(
+            "telegram:123",
+            UserSearchSettings(date_start=date(2027, 2, 8), date_end=date(2027, 2, 13)),
+            NOW,
+        )
+        provider = FakeFlightProvider(
+            (make_date_result(date(2027, 2, 8), offers=(make_offer(),)),)
+        )
+        telegram = FakeTelegramClient()
+        router = TransportRouter({TELEGRAM_CHANNEL: telegram})
+        service = TravelBotService(settings, provider, router, store, clock=lambda: NOW)
+        client = FakeUpdatesClient(
+            [[{"update_id": 5, "message": {"chat": {"id": 123}, "text": "/查詢"}}]]
+        )
+        poller = TelegramPoller(settings, client, service, store)  # type: ignore[arg-type]
+        try:
+            await poller.start()
+            await asyncio.wait_for(telegram.push_event.wait(), timeout=2)
+            self.assertEqual(len(telegram.reply_requests), 1)
+            self.assertEqual(
+                telegram.reply_requests[0][1][0].text, QUERY_IN_PROGRESS_MESSAGE
+            )
+            self.assertEqual(len(telegram.push_requests), 1)
+            self.assertIsInstance(telegram.push_requests[0][1][0], CarouselMessage)
+            self.assertEqual(store.get_telegram_offset(), 6)
+        finally:
+            await poller.stop()
             store.close()
             temp_dir.cleanup()
 
