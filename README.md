@@ -1,4 +1,4 @@
-# 低價機票提醒 LINE Bot
+# 低價機票提醒 Bot（LINE + Telegram）
 
 ## 這個 bot 在做什麼
 
@@ -43,7 +43,7 @@ LINE 沒有原生 slash 指令選單，因此本章指令是以文字訊息解�
 
 - 所有設定指令會先以「與目前其他設定合併後的候選有效條件」完整驗證，再寫入；驗證失敗回覆錯誤且**不改動既有設定、不呼叫 provider、不消耗每日額度**。例如已有天數 10，`/日期` 設 7 天區間會被拒絕；1 天區間因 `trip_days >= 2` 也無法通過。
 - `/目的地`、`/天數`、`/日期` 不帶參數只顯示，不寫入；`/重設` 清除全部個人 override。
-- 個人設定存在 SQLite（per LINE userId），服務重啟後保留。舊版 `user_trip_days` 表中 2～14 的有效天數會 additive 遷移；15～60 的舊值會被忽略（記錄 warning，視為未設定並 fallback config），不影響當日額度或排程資料。若曾回滾到舊版並用舊版更新過天數，再次升級時會以 `updated_at` 較新的舊版天數覆寫新表的 `trip_days`（保留新版的目的地／日期設定）；每次啟動仍會重掃舊表的無效值並記錄 warning。
+- 個人設定存在 SQLite（key 為 `channel:user_id`，例如 `line:Uxxx`、`telegram:<chat id>`），服務重啟後保留。schema 版本提升時會 drop 可重建的儲存資料重來，不寫 migration。
 - 舊的非 slash 文字指令（「立即查詢」「天數 N」「天數」「重設天數」）已移除；收到時靜默不回覆、不改設定、不查價、不扣次。未知 slash 指令或其他文字同樣靜默；已知指令參數格式錯誤則回覆錯誤訊息。
 
 ## 設定
@@ -87,6 +87,25 @@ LINE_ALLOWED_USER_IDS=Uxxxxxxxx,Uyyyyyyyy
 - 新名單要包含原本的推播使用者。若舊的 `LINE_USER_ID`（推播對象）與 `LINE_ALLOWED_USER_ID`（指令對象）不同，只放指令使用者會讓每日推播改送到另一個人；必要時把兩者都放進 `LINE_ALLOWED_USER_IDS`。
 - 名單為空或 LINE 未設定時，排程不會 claim 當日 schedule slot，也不會寫 `schedule_runs`；修正設定後，30 秒一次的 catch-up 會補跑。這種情況只看得到 log warning，DB 不會有 `no_recipients`／`line_unconfigured` 狀態列。
 - LINE 官方帳號的 push 訊息額度以收件人數計算；allowlist 目前預期 2～3 人，請確認你的 LINE 方案足夠每日推播。另外 `/查詢` 遇到需要爬蟲時會多送一則結果 push（ACK 是 reply），也會計入 push 額度。
+
+## Telegram
+
+bot 同時支援 Telegram（long polling，不需 HTTPS tunnel）。Telegram 與 LINE 共用同一套查價管線、當日快取與每日額度，每日推播同時送到兩個管道的名單。
+
+`.env`：
+
+```sh
+TELEGRAM_BOT_TOKEN=123456:ABC-DEF...
+TELEGRAM_ALLOWED_CHAT_IDS=123456789,987654321
+```
+
+- `TELEGRAM_BOT_TOKEN`：從 BotFather 取得；空白＝Telegram 停用（不 poll、不推播、不回覆，LINE 與 HTTP 照常運作）。
+- `TELEGRAM_ALLOWED_CHAT_IDS`：逗號分隔的 chat id 名單；空白會被忽略、重複去重。名單外 chat 完全靜默（與 LINE 一致）。
+- Telegram 收到 `/start` 回歡迎訊息與指令清單；`/查詢` 與設定指令與 LINE 走同一條解析與處理路徑，個人設定也各自獨立。
+- 呈現方式：查詢結果以文字清單呈現，前 8 筆每筆附一顆「查看 …航班」的 URL inline 按鈕；狀態訊息為純文字。Telegram 沒有 LINE 的 quick reply，指令請直接輸入。
+- 個人設定以 `(channel, user_id)` 為 key（LINE 用 `line:Uxxx`、Telegram 用 `telegram:<chat id>`），兩者是不同 namespace，不會互相覆蓋。
+- 每日額度為全域共用：Telegram 查詢會消耗與 LINE 相同的 `daily_search_limit`（快取命中不計）。
+- Telegram 去重用 `getUpdates` 的 `update_id` offset（啟動時從 SQLite 還原）；Telegram 回應遺失或極窄窗的 crash 仍可能重複一次，與 LINE 的 at-least-once 限制相同。
 
 ## HTTP 查詢
 
@@ -196,7 +215,7 @@ fast-flights 的真實網路呼叫不在 unit test 內；需要時另外做 live
 - 預設搜索日期會隨當日日期變動：同一天內固定，跨日後未設定個人日期的使用者會取得新的 14 天區間；個人用 `/日期` 設定的固定日期不隨日期重算，`/重設` 後才回到動態預設。時區以 config `timezone`（預設 Asia/Taipei）為準。
 - Google Flights 可能以驗證頁限流，這是外部來源風險，不是程式錯誤；jitter 只降低固定節奏特徵，不保證避免驗證頁或限流。
 - 多使用者每日推播會按收件人數消耗 LINE push 額度；額度用盡時該次推播會失敗。同日不同有效條件各自搜尋時會增加 Google Flights 請求數與整輪排程時間，並分別消耗每日共用額度；每日共用額度沒有 per-group 保留，分組依 allowlist 順序執行。
-- 個人設定（目的地／天數／日期）持久化在 SQLite；當日結果快取仍只在記憶體，重啟後消失。舊版 `user_trip_days` 的 15～60 舊值會被忽略。
+- 個人設定（目的地／天數／日期）持久化在 SQLite；當日結果快取仍只在記憶體，重啟後消失。schema 版本提升會 drop 可重建的儲存資料重來（不寫 migration）。
 - 舊 `/query` 與舊中文文字指令已移除，既有 iPhone 捷徑／client 需改用 `/explore-flights-price` 與新 slash 指令。
 - 中斷後的排程補送與 reply／push fallback 都是 at-least-once，可能重複一次。
 - Quick reply 按鈕主要支援 LINE iOS／Android；桌面版可能不顯示，仍可直接輸入 `/查詢`。
