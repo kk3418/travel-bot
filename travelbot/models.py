@@ -99,16 +99,4 @@ class SearchOutcome:
     error_message: str | None = None
 
 
-@dataclass(frozen=True)
-class OutboundMessage:
-    """One LINE message: plain text, or a Flex carousel via `flex`.
 
-    `text` doubles as the Flex altText (notification-list preview) when
-    `flex` is set. `offers` carries every ticket page in the carousel;
-    `offer` keeps the cheapest page for ordering and counting.
-    """
-
-    text: str
-    offer: FlightOffer | None = None
-    flex: dict[str, object] | None = None
-    offers: tuple[FlightOffer, ...] = ()

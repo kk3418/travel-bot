@@ -3,8 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 
-from .config import MAX_TRIP_DAYS, MIN_TRIP_DAYS
-from .criteria import (
+from ..config import MAX_TRIP_DAYS, MIN_TRIP_DAYS
+from ..criteria import (
     SearchValidationError,
     parse_date_value,
     parse_trip_days_value,

@@ -5,12 +5,13 @@ from datetime import date, datetime, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from travelbot.bot.base import ReplyTarget
+from travelbot.bot.line import LineApiError, _message_objects, compose_carousel
+from travelbot.bot.message import CarouselMessage, Message, StatusMessage
 from travelbot.config import Settings
-from travelbot.line import LineApiError, _message_objects
 from travelbot.models import (
     DateSearchResult,
     FlightOffer,
-    OutboundMessage,
     SearchCriteria,
     SearchPlan,
 )
@@ -144,57 +145,55 @@ class FakeFlightProvider:
 class FakeLineClient:
     def __init__(self, configured: bool = True) -> None:
         self.configured = configured
-        self.replies: list[tuple[str, OutboundMessage]] = []
-        self.pushes: list[tuple[str, OutboundMessage]] = []
-        self.reply_requests: list[tuple[str, tuple[OutboundMessage, ...]]] = []
-        self.push_requests: list[tuple[str, tuple[OutboundMessage, ...]]] = []
+        self.replies: list[tuple[str, Message]] = []
+        self.pushes: list[tuple[str, Message]] = []
+        self.reply_requests: list[tuple[str, tuple[Message, ...]]] = []
+        self.push_requests: list[tuple[str, tuple[Message, ...]]] = []
         self.fail_reply_request_at: int | None = None
         self.fail_push_request_at: int | None = None
         self.fail_all_push_requests = False
         self.reply_event = asyncio.Event()
         self.push_event = asyncio.Event()
 
-    async def reply(self, reply_token: str, text: str) -> None:
-        await self.reply_messages(reply_token, (OutboundMessage(text),))
+    def compose(self, outcome: object) -> tuple[Message, ...]:
+        return compose_carousel(outcome)  # type: ignore[arg-type]
 
-    async def reply_messages(
-        self, reply_token: str, messages: tuple[OutboundMessage, ...]
-    ) -> None:
+    def _target_key(self, target: ReplyTarget) -> str:
+        return target.key
+
+    async def reply(self, target: ReplyTarget, messages: tuple[Message, ...]) -> None:
         # Enforce the same limits as the real client (message count, text
         # length, altText, flex JSON size) so service-level tests cannot
         # "deliver" messages LINE would reject.
         _message_objects(messages)
-        self.reply_requests.append((reply_token, messages))
+        key = self._target_key(target)
+        self.reply_requests.append((key, messages))
         if self.fail_reply_request_at == len(self.reply_requests):
             self.reply_event.set()
             raise LineApiError("mock reply failure")
-        self.replies.extend((reply_token, message) for message in messages)
+        self.replies.extend((key, message) for message in messages)
         self.reply_event.set()
 
-    async def push(self, recipient_id: str, text: str) -> None:
-        await self.push_messages(recipient_id, (OutboundMessage(text),))
-
-    async def push_messages(
-        self, recipient_id: str, messages: tuple[OutboundMessage, ...]
-    ) -> None:
+    async def push(self, user: str, messages: tuple[Message, ...]) -> None:
         _message_objects(messages)
-        self.push_requests.append((recipient_id, messages))
+        self.push_requests.append((user, messages))
         if self.fail_all_push_requests or self.fail_push_request_at == len(
             self.push_requests
         ):
             self.push_event.set()
             raise LineApiError("mock push failure")
-        self.pushes.extend((recipient_id, message) for message in messages)
+        self.pushes.extend((user, message) for message in messages)
         self.push_event.set()
 
 
-def message_text_content(message: OutboundMessage) -> str:
-    """altText plus every text/label/uri string inside a flex payload.
+def message_text_content(message: Message) -> str:
+    """altText plus every text/label/uri string inside a rendered LINE payload.
 
-    Joins them into one string so tests can assert on visible content with
-    plain substring checks, regardless of layout details.
+    Renders the neutral message through the LINE adapter, then joins the
+    visible strings so tests can assert on content with plain substring
+    checks, regardless of layout details.
     """
-    parts: list[str] = [message.text]
+    parts: list[str] = []
 
     def collect(node: object) -> None:
         if isinstance(node, dict):
@@ -207,6 +206,10 @@ def message_text_content(message: OutboundMessage) -> str:
             for item in node:
                 collect(item)
 
-    if message.flex is not None:
-        collect(message.flex)
+    rendered = _message_objects((message,))[0]
+    if rendered.get("type") == "text":
+        parts.append(rendered["text"])
+    else:
+        parts.append(rendered["altText"])
+        collect(rendered["contents"])
     return " ".join(parts)

@@ -21,7 +21,9 @@ from .criteria import (
     validate_criteria,
 )
 from .fast_flights_provider import FastFlightsProvider
-from .line import HttpLineClient, LineApiError, LineClient, verify_signature
+from .bot.base import ChatTransport, ReplyTarget
+from .bot.line import HttpLineClient, LineApiError, verify_signature
+from .bot.message import StatusMessage
 from .models import FlightOffer, SearchCriteria, SearchOutcome
 from .provider import FlightProvider
 from .scheduler import DailyScheduler
@@ -51,7 +53,7 @@ QUERY_STATUS_MESSAGES = {
 def create_app(
     settings: Settings,
     provider: FlightProvider | None = None,
-    line_client: LineClient | None = None,
+    transport: ChatTransport | None = None,
     store: NotificationStore | None = None,
     start_scheduler: bool = True,
     clock: Callable[[], datetime] | None = None,
@@ -61,9 +63,9 @@ def create_app(
         flight_provider: FlightProvider = FastFlightsProvider()
     else:
         flight_provider = provider
-    line = line_client or HttpLineClient(settings.line_channel_access_token)
+    transport = transport or HttpLineClient(settings.line_channel_access_token)
     service = TravelBotService(
-        settings, flight_provider, line, notification_store, clock=clock
+        settings, flight_provider, transport, notification_store, clock=clock
     )
     scheduler = DailyScheduler(settings, service)
     background_tasks: set[asyncio.Task[Any]] = set()
@@ -81,9 +83,9 @@ def create_app(
         close_provider = getattr(flight_provider, "close", None)
         if close_provider is not None:
             await close_provider()
-        close_line = getattr(line, "close", None)
-        if close_line is not None:
-            await close_line()
+        close_transport = getattr(transport, "close", None)
+        if close_transport is not None:
+            await close_transport()
         notification_store.close()
 
     app = FastAPI(
@@ -139,7 +141,7 @@ def create_app(
         for event in payload["events"]:
             if not isinstance(event, dict):
                 continue
-            task = asyncio.create_task(_handle_event(event, settings, service, line, notification_store))
+            task = asyncio.create_task(_handle_event(event, settings, service, transport, notification_store))
             background_tasks.add(task)
             task.add_done_callback(background_tasks.discard)
         return JSONResponse({"status": "ok"})
@@ -311,7 +313,7 @@ async def _handle_event(
     event: dict[str, Any],
     settings: Settings,
     service: TravelBotService,
-    line: LineClient,
+    transport: ChatTransport,
     store: NotificationStore,
 ) -> None:
     event_type = event.get("type")
@@ -340,14 +342,15 @@ async def _handle_event(
             logger.warning("Follow event has no reply token; skipping welcome.")
         return
 
+    target = ReplyTarget(reply_token)
     if event_type == "follow":
         try:
-            await service.handle_follow(reply_token)
+            await service.handle_follow(target)
         except Exception:
             logger.exception("Could not process LINE follow event.")
         return
 
-    from .commands import CommandError, parse_slash_command
+    from .bot.commands import CommandError, parse_slash_command
 
     text = str(message.get("text", ""))
     try:
@@ -355,14 +358,14 @@ async def _handle_event(
         if command is None:
             return
         if command.action == "query":
-            await service.handle_immediate_query(reply_token, sender_id)
+            await service.handle_immediate_query(target, sender_id)
             return
         await service.handle_search_command(
-            reply_token, sender_id, command
+            target, sender_id, command
         )
     except CommandError as error:
         try:
-            await line.reply(reply_token, str(error))
+            await transport.reply(target, (StatusMessage(str(error)),))
         except LineApiError:
             logger.exception("Could not send LINE command error.")
     except Exception:

@@ -10,15 +10,17 @@ from tests.helpers import (
     make_offer,
     make_settings,
 )
-from travelbot.criteria import SearchValidationError
-from travelbot.models import DateSearchResult
-from travelbot.pricing import (
+from travelbot.bot.line import (
     build_offer_bubble,
     build_offer_carousel,
-    build_search_plan,
     build_status_bubble,
     carousel_alt_text,
     format_offer_text,
+)
+from travelbot.criteria import SearchValidationError
+from travelbot.models import DateSearchResult
+from travelbot.pricing import (
+    build_search_plan,
     select_outcome,
 )
 
@@ -249,7 +251,7 @@ class OfferFormattingTests(unittest.TestCase):
         )
 
     def test_eight_offers_plus_status_fit_line_carousel(self) -> None:
-        from travelbot.line import flex_payload_fits
+        from travelbot.bot.line import flex_payload_fits
 
         offers = tuple(
             make_offer(
