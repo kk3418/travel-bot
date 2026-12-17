@@ -6,8 +6,16 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Callable
 
-from .bot.base import ChatTransport, ReplyTarget, TransportError
-from .bot.commands import SlashCommand
+from .bot.base import (
+    InboundEvent,
+    LINE_CHANNEL,
+    Recipient,
+    ReplyTarget,
+    TELEGRAM_CHANNEL,
+    TransportError,
+    TransportRouter,
+)
+from .bot.commands import CommandError, SlashCommand, parse_slash_command
 from .bot.message import CarouselMessage, Message, StatusMessage
 from .config import Settings
 from .criteria import (
@@ -58,7 +66,7 @@ class TravelBotService:
         self,
         settings: Settings,
         provider: FlightProvider,
-        transport: ChatTransport,
+        transport: TransportRouter,
         store: NotificationStore,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
@@ -77,8 +85,8 @@ class TravelBotService:
             return current.replace(tzinfo=self.settings.timezone)
         return current.astimezone(self.settings.timezone)
 
-    def get_user_search_settings(self, user_id: str) -> UserSearchSettings:
-        return self.store.get_user_search_settings(user_id)
+    def get_user_search_settings(self, recipient: Recipient) -> UserSearchSettings:
+        return self.store.get_user_search_settings(recipient.key)
 
     def _criteria_from_overrides(
         self,
@@ -106,13 +114,13 @@ class TravelBotService:
             return recovered
 
     def effective_criteria(
-        self, user_id: str, *, today: date | None = None
+        self, recipient: Recipient, *, today: date | None = None
     ) -> SearchCriteria:
         local_today = today or self.now().date()
         return self._criteria_from_overrides(
-            self.store.get_user_search_settings(user_id),
+            self.store.get_user_search_settings(recipient.key),
             today=local_today,
-            user_id=user_id,
+            user_id=recipient.key,
         )
 
     def default_criteria_for_day(self, *, today: date | None = None) -> SearchCriteria:
@@ -231,7 +239,7 @@ class TravelBotService:
         self._skip_log_dates[key] = local_date
 
     def format_push_messages(
-        self, outcome: SearchOutcome
+        self, channel: str, outcome: SearchOutcome
     ) -> tuple[Message, ...]:
         """One carousel of the cheapest dates, with a trailing failure page."""
         if outcome.status != "results":
@@ -240,16 +248,16 @@ class TravelBotService:
         # channel dropped every offer, which counts as "nothing to push".
         return tuple(
             message
-            for message in self.transport.compose(outcome)
+            for message in self.transport.compose(channel, outcome)
             if isinstance(message, CarouselMessage)
         )
 
     def format_outcome_messages(
-        self, outcome: SearchOutcome
+        self, channel: str, outcome: SearchOutcome
     ) -> tuple[Message, ...]:
         """Immediate-query reply: same content as the daily push, or a status text."""
         if outcome.status == "results":
-            return self.transport.compose(outcome)
+            return self.transport.compose(channel, outcome)
         if outcome.status == "unconfigured":
             return (StatusMessage(SOURCE_UNCONFIGURED_MESSAGE),)
         if outcome.status == "quota_exhausted":
@@ -261,10 +269,10 @@ class TravelBotService:
     async def handle_immediate_query(
         self,
         target: ReplyTarget,
-        recipient_id: str,
+        recipient: Recipient,
     ) -> None:
         criteria_factory = lambda today: self.effective_criteria(
-            recipient_id, today=today
+            recipient, today=today
         )
         current = self.now()
         local_date = current.date()
@@ -272,14 +280,14 @@ class TravelBotService:
         cached = self._cached_outcome(local_date, criteria)
         if cached is not None:
             await self._reply_outcome(
-                target, recipient_id, cached
+                target, recipient, cached
             )
             return
 
         if not self.provider.configured:
             await self._reply_outcome(
                 target,
-                recipient_id,
+                recipient,
                 SearchOutcome(status="unconfigured"),
             )
             return
@@ -288,7 +296,7 @@ class TravelBotService:
         if not plan.departure_dates:
             await self._reply_outcome(
                 target,
-                recipient_id,
+                recipient,
                 SearchOutcome(status="no_results"),
             )
             return
@@ -299,7 +307,7 @@ class TravelBotService:
         ):
             await self._reply_outcome(
                 target,
-                recipient_id,
+                recipient,
                 SearchOutcome(status="quota_exhausted"),
             )
             return
@@ -319,9 +327,9 @@ class TravelBotService:
         outcome = await self.search(
             manual=True, criteria_factory=criteria_factory
         )
-        messages = self.format_outcome_messages(outcome)
+        messages = self.format_outcome_messages(recipient.channel, outcome)
         await self._push_message_batches(
-            recipient_id,
+            recipient,
             messages,
             context="immediate query",
         )
@@ -329,10 +337,10 @@ class TravelBotService:
     async def _reply_outcome(
         self,
         target: ReplyTarget,
-        recipient_id: str,
+        recipient: Recipient,
         outcome: SearchOutcome,
     ) -> None:
-        messages = self.format_outcome_messages(outcome)
+        messages = self.format_outcome_messages(recipient.channel, outcome)
         try:
             await self.transport.reply(target, messages)
         except TransportError:
@@ -340,7 +348,7 @@ class TravelBotService:
                 "Immediate-query reply failed; attempting push delivery."
             )
             await self._push_message_batches(
-                recipient_id,
+                recipient,
                 messages,
                 context="immediate query fallback",
             )
@@ -351,7 +359,7 @@ class TravelBotService:
     async def handle_search_command(
         self,
         target: ReplyTarget,
-        user_id: str,
+        recipient: Recipient,
         command: SlashCommand,
     ) -> None:
         """Handle setting/display slash commands without searching."""
@@ -361,7 +369,7 @@ class TravelBotService:
             if action == "reset":
                 # Clear first so /重設 also works when a config change made
                 # the stored overrides invalid.
-                self.store.clear_user_search_settings(user_id)
+                self.store.clear_user_search_settings(recipient.key)
                 criteria = resolve_criteria(
                     self.settings,
                     UserSearchSettings(),
@@ -377,10 +385,10 @@ class TravelBotService:
                     f"（共 {criteria.search_days} 天）"
                 )
             else:
-                current_settings = self.store.get_user_search_settings(user_id)
+                current_settings = self.store.get_user_search_settings(recipient.key)
                 if action == "get_destination":
                     criteria = self.effective_criteria(
-                        user_id, today=today
+                        recipient, today=today
                     )
                     message = (
                         f"目前旅遊目的地：{criteria.destination}"
@@ -400,7 +408,7 @@ class TravelBotService:
                         self.settings, candidate, today=today
                     )
                     self.store.save_user_search_settings(
-                        user_id, candidate, self.now()
+                        recipient.key, candidate, self.now()
                     )
                     message = (
                         f"已將旅遊目的地設為 {criteria.destination}"
@@ -408,7 +416,7 @@ class TravelBotService:
                     )
                 elif action == "get_trip_days":
                     criteria = self.effective_criteria(
-                        user_id, today=today
+                        recipient, today=today
                     )
                     message = (
                         f"目前旅遊天數：{criteria.trip_days} 天"
@@ -427,7 +435,7 @@ class TravelBotService:
                         self.settings, candidate, today=today
                     )
                     self.store.save_user_search_settings(
-                        user_id, candidate, self.now()
+                        recipient.key, candidate, self.now()
                     )
                     message = (
                         f"已將旅遊天數設為 {criteria.trip_days} 天"
@@ -435,7 +443,7 @@ class TravelBotService:
                     )
                 elif action == "get_dates":
                     criteria = self.effective_criteria(
-                        user_id, today=today
+                        recipient, today=today
                     )
                     message = (
                         f"目前搜索日期：{criteria.date_start.isoformat()}～"
@@ -457,7 +465,7 @@ class TravelBotService:
                         self.settings, candidate, today=today
                     )
                     self.store.save_user_search_settings(
-                        user_id, candidate, self.now()
+                        recipient.key, candidate, self.now()
                     )
                     message = (
                         f"已將搜索日期設為 {criteria.date_start.isoformat()}～"
@@ -485,6 +493,31 @@ class TravelBotService:
         except TransportError:
             logger.warning("Follow welcome reply failed.", exc_info=True)
 
+    async def handle_inbound(self, event: InboundEvent) -> None:
+        """Dispatch a normalized inbound event through the shared pipeline."""
+        if event.kind == "welcome":
+            await self.handle_follow(event.target)
+            return
+        try:
+            command = parse_slash_command(event.text)
+            if command is None:
+                return
+            if command.action == "query":
+                await self.handle_immediate_query(event.target, event.recipient)
+                return
+            await self.handle_search_command(
+                event.target, event.recipient, command
+            )
+        except CommandError as error:
+            try:
+                await self.transport.reply(
+                    event.target, (StatusMessage(str(error)),)
+                )
+            except TransportError:
+                logger.exception("Could not send command error reply.")
+        except Exception:
+            logger.exception("Could not process inbound event.")
+
     async def run_daily_search(
         self, now: datetime | None = None, *, scheduled: bool = True
     ) -> RunResult:
@@ -497,21 +530,26 @@ class TravelBotService:
         current = (now or self.now()).astimezone(self.settings.timezone)
         local_date = current.date()
         label = "scheduled search" if scheduled else "manual push"
-        recipients = self.settings.line_allowed_user_ids
+        recipients = self._recipient_registry()
+        active_recipients = [
+            recipient
+            for recipient in recipients
+            if self.transport.configured(recipient.channel)
+        ]
 
         if not recipients:
             self._log_skip_once(
                 "no_recipients",
                 local_date,
-                "%s skipped: no allowlisted LINE recipients.",
+                "%s skipped: no allowlisted recipients.",
                 label,
             )
             return RunResult(status="no_recipients")
-        if not self.transport.configured:
+        if not active_recipients:
             self._log_skip_once(
                 "line_unconfigured",
                 local_date,
-                "%s skipped: LINE client is not configured.",
+                "%s skipped: no configured channel transport.",
                 label,
             )
             return RunResult(status="line_unconfigured")
@@ -548,12 +586,12 @@ class TravelBotService:
         try:
             groups: dict[
                 tuple[str, str, date, date, int],
-                tuple[SearchCriteria, UserSearchSettings, list[str]],
+                tuple[SearchCriteria, UserSearchSettings, list[Recipient]],
             ] = {}
-            for recipient in recipients:
-                overrides = self.store.get_user_search_settings(recipient)
+            for recipient in active_recipients:
+                overrides = self.store.get_user_search_settings(recipient.key)
                 criteria = self._criteria_from_overrides(
-                    overrides, today=local_date, user_id=recipient
+                    overrides, today=local_date, user_id=recipient.key
                 )
                 key = criteria.as_key()
                 if key in groups:
@@ -573,7 +611,7 @@ class TravelBotService:
                 manual=not scheduled,
                 criteria_factory=lambda today, overrides=overrides: (
                     self._criteria_from_overrides(
-                        overrides, today=today, user_id=members[0]
+                        overrides, today=today, user_id=members[0].key
                     )
                 ),
             )
@@ -590,24 +628,34 @@ class TravelBotService:
                 finish("no_matches", self.now())
                 return RunResult(status="no_matches")
 
-            messages = self.format_push_messages(outcome)
-            if not messages:
-                logger.error("No matching fare message fits the LINE message limits.")
-                finish("message_too_long", self.now())
-                return RunResult(status="message_too_long")
-
             delivered = 0
             failed = 0
-            for recipient in members:
-                pushed = await self._push_message_batches(
-                    recipient,
-                    messages,
-                    context=f"{label} -> {_mask_user_id(recipient)}",
-                )
-                if pushed:
-                    delivered += 1
-                else:
-                    failed += 1
+            total_offers = 0
+            any_messages = False
+            for channel, channel_members in _group_by_channel(members).items():
+                messages = self.format_push_messages(channel, outcome)
+                if not messages:
+                    logger.error(
+                        "No matching fare message fits the %s message limits.",
+                        channel,
+                    )
+                    failed += len(channel_members)
+                    continue
+                any_messages = True
+                total_offers += sum(len(message.offers) for message in messages)
+                for recipient in channel_members:
+                    pushed = await self._push_message_batches(
+                        recipient,
+                        messages,
+                        context=f"{label} -> {_mask_user_id(recipient.key)}",
+                    )
+                    if pushed:
+                        delivered += 1
+                    else:
+                        failed += 1
+            if not any_messages:
+                finish("message_too_long", self.now())
+                return RunResult(status="message_too_long")
             if delivered == 0:
                 finish("delivery_error", self.now())
                 return RunResult(status="delivery_error")
@@ -618,8 +666,7 @@ class TravelBotService:
                 else "notified"
             )
             finish(status, self.now())
-            delivered_count = sum(len(message.offers) for message in messages)
-            return RunResult(status=status, matches=delivered_count)
+            return RunResult(status=status, matches=total_offers)
         except asyncio.CancelledError:
             # Graceful shutdown can cancel a scheduled/catch-up search. Record
             # it so the next start can reclaim the day instead of leaving a
@@ -643,7 +690,7 @@ class TravelBotService:
         self,
         groups: dict[
             tuple[str, str, date, date, int],
-            tuple[SearchCriteria, UserSearchSettings, list[str]],
+            tuple[SearchCriteria, UserSearchSettings, list[Recipient]],
         ],
         *,
         scheduled: bool,
@@ -667,7 +714,7 @@ class TravelBotService:
                     manual=not scheduled,
                     criteria_factory=lambda today, overrides=overrides, members=members: (
                         self._criteria_from_overrides(
-                            overrides, today=today, user_id=members[0]
+                            overrides, today=today, user_id=members[0].key
                         )
                     ),
                 )
@@ -691,44 +738,51 @@ class TravelBotService:
                 failure_kinds.append("no_matches")
                 continue
 
-            try:
-                messages = self.format_push_messages(outcome)
-            except Exception:
-                logger.exception("%s formatting failed.", group_label)
-                failure_kinds.append("failed")
-                continue
-            if not messages:
-                logger.error(
-                    "%s: no matching fare message fits the LINE message limits.",
-                    group_label,
-                )
-                failure_kinds.append("message_too_long")
-                continue
-
             group_delivered = 0
-            group_offers = sum(len(message.offers) for message in messages)
-            for recipient in members:
+            group_offers = 0
+            any_messages = False
+            for channel, channel_members in _group_by_channel(members).items():
                 try:
-                    pushed = await self._push_message_batches(
-                        recipient,
-                        messages,
-                        context=f"{group_label} -> {_mask_user_id(recipient)}",
-                    )
-                except asyncio.CancelledError:
-                    raise
+                    messages = self.format_push_messages(channel, outcome)
                 except Exception:
                     logger.exception(
-                        "%s push failed unexpectedly.", group_label
+                        "%s formatting failed for %s.", group_label, channel
                     )
-                    pushed = False
-                if pushed:
-                    group_delivered += 1
-                    delivered_users += 1
-                else:
-                    failed_users += 1
-            if group_delivered == 0:
+                    failure_kinds.append("failed")
+                    continue
+                if not messages:
+                    logger.error(
+                        "%s: no matching fare message fits the %s message limits.",
+                        group_label,
+                        channel,
+                    )
+                    failure_kinds.append("message_too_long")
+                    failed_users += len(channel_members)
+                    continue
+                any_messages = True
+                group_offers += sum(len(message.offers) for message in messages)
+                for recipient in channel_members:
+                    try:
+                        pushed = await self._push_message_batches(
+                            recipient,
+                            messages,
+                            context=f"{group_label} -> {_mask_user_id(recipient.key)}",
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception(
+                            "%s push failed unexpectedly.", group_label
+                        )
+                        pushed = False
+                    if pushed:
+                        group_delivered += 1
+                        delivered_users += 1
+                    else:
+                        failed_users += 1
+            if group_delivered == 0 and any_messages:
                 failure_kinds.append("delivery_error")
-            else:
+            elif group_delivered > 0:
                 delivered_offers += group_offers
                 if outcome.failed_dates:
                     failed_dates_seen = True
@@ -758,14 +812,14 @@ class TravelBotService:
 
     async def _push_message_batches(
         self,
-        recipient_id: str,
+        recipient: Recipient,
         messages: tuple[Message, ...],
         context: str,
     ) -> bool:
         if not messages:
             return True
         try:
-            await self.transport.push(recipient_id, messages)
+            await self.transport.push(recipient, messages)
         except TransportError:
             logger.warning(
                 "%s push failed.",
@@ -775,12 +829,34 @@ class TravelBotService:
             return False
         return True
 
+    def _recipient_registry(self) -> tuple[Recipient, ...]:
+        """All allowlisted recipients across channels, for the daily push."""
+        recipients = [
+            Recipient(LINE_CHANNEL, user_id)
+            for user_id in self.settings.line_allowed_user_ids
+        ]
+        recipients.extend(
+            Recipient(TELEGRAM_CHANNEL, chat_id)
+            for chat_id in self.settings.telegram_allowed_chat_ids
+        )
+        return tuple(recipients)
+
     async def maybe_run_missed_schedule(self, now: datetime | None = None) -> RunResult:
         current = (now or self.now()).astimezone(self.settings.timezone)
         scheduled_time = self.settings.daily_at
         if current.time().replace(tzinfo=None) < scheduled_time:
             return RunResult(status="not_due")
         return await self.run_daily_search(current)
+
+
+def _group_by_channel(
+    recipients: list[Recipient],
+) -> dict[str, list[Recipient]]:
+    """Group recipients by channel so each channel composes/pushes its own."""
+    by_channel: dict[str, list[Recipient]] = {}
+    for recipient in recipients:
+        by_channel.setdefault(recipient.channel, []).append(recipient)
+    return by_channel
 
 
 def _mask_user_id(user_id: str) -> str:

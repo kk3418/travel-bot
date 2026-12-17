@@ -5,9 +5,10 @@ from datetime import date, datetime, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from travelbot.bot.base import ReplyTarget
+from travelbot.bot.base import LINE_CHANNEL, Recipient, ReplyTarget, TransportRouter
 from travelbot.bot.line import LineApiError, _message_objects, compose_carousel
 from travelbot.bot.message import CarouselMessage, Message, StatusMessage
+from travelbot.bot.telegram import TelegramApiError, compose_telegram, message_payloads
 from travelbot.config import Settings
 from travelbot.models import (
     DateSearchResult,
@@ -26,6 +27,8 @@ def make_settings(
     airlines: tuple[str, ...] = ("CI", "BR", "JL", "CX", "JX", "IT"),
     daily_search_limit: int = 10,
     line_allowed_user_ids: tuple[str, ...] = ("U-allowed",),
+    telegram_bot_token: str = "",
+    telegram_allowed_chat_ids: tuple[str, ...] = (),
     query_token: str = "",
 ) -> Settings:
     return Settings(
@@ -41,8 +44,19 @@ def make_settings(
         line_channel_secret="test-channel-secret",
         line_channel_access_token="test-token",
         line_allowed_user_ids=line_allowed_user_ids,
+        telegram_bot_token=telegram_bot_token,
+        telegram_allowed_chat_ids=telegram_allowed_chat_ids,
         query_token=query_token,
     )
+
+
+def line_recipient(user_id: str) -> Recipient:
+    return Recipient(LINE_CHANNEL, user_id)
+
+
+def line_router(line: "FakeLineClient") -> TransportRouter:
+    """Wrap a single LINE transport in a router (the common test setup)."""
+    return TransportRouter({LINE_CHANNEL: line})
 
 
 def make_criteria(
@@ -182,6 +196,46 @@ class FakeLineClient:
         ):
             self.push_event.set()
             raise LineApiError("mock push failure")
+        self.pushes.extend((user, message) for message in messages)
+        self.push_event.set()
+
+
+class FakeTelegramClient:
+    def __init__(self, configured: bool = True) -> None:
+        self.configured = configured
+        self.replies: list[tuple[str, Message]] = []
+        self.pushes: list[tuple[str, Message]] = []
+        self.reply_requests: list[tuple[str, tuple[Message, ...]]] = []
+        self.push_requests: list[tuple[str, tuple[Message, ...]]] = []
+        self.fail_reply_request_at: int | None = None
+        self.fail_push_request_at: int | None = None
+        self.fail_all_push_requests = False
+        self.reply_event = asyncio.Event()
+        self.push_event = asyncio.Event()
+
+    def compose(self, outcome: object) -> tuple[Message, ...]:
+        return compose_telegram(outcome)  # type: ignore[arg-type]
+
+    async def reply(self, target: ReplyTarget, messages: tuple[Message, ...]) -> None:
+        # Enforce the same limits as the real client so service-level tests
+        # cannot "deliver" messages Telegram would reject.
+        message_payloads(messages)
+        key = target.key
+        self.reply_requests.append((key, messages))
+        if self.fail_reply_request_at == len(self.reply_requests):
+            self.reply_event.set()
+            raise TelegramApiError("mock reply failure")
+        self.replies.extend((key, message) for message in messages)
+        self.reply_event.set()
+
+    async def push(self, user: str, messages: tuple[Message, ...]) -> None:
+        message_payloads(messages)
+        self.push_requests.append((user, messages))
+        if self.fail_all_push_requests or self.fail_push_request_at == len(
+            self.push_requests
+        ):
+            self.push_event.set()
+            raise TelegramApiError("mock push failure")
         self.pushes.extend((user, message) for message in messages)
         self.push_event.set()
 

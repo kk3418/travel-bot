@@ -53,7 +53,7 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.store = TrackingStore(self.root / "state.sqlite3")
         for user_id in ("U-a", "U-b"):
             self.store.save_user_search_settings(
-                user_id,
+                f"line:{user_id}",
                 UserSearchSettings(
                     date_start=date(2027, 2, 8),
                     date_end=date(2027, 2, 14),
@@ -204,7 +204,7 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
         store = TrackingStore(self.root / "quota.sqlite3")
         for user_id in ("U-a", "U-b"):
             store.save_user_search_settings(
-                user_id,
+                f"line:{user_id}",
                 UserSearchSettings(
                     date_start=date(2027, 2, 8),
                     date_end=date(2027, 2, 14),

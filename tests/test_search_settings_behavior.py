@@ -465,7 +465,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         # A different trip_days has no cache and the daily quota of 1 is spent:
         # direct quota reply, no ACK, no push.
         app.state.service.store.save_user_search_settings(
-            "U-a", UserSearchSettings(trip_days=8), NOW
+            "line:U-a", UserSearchSettings(trip_days=8), NOW
         )
         line.reply_event.clear()
         replies_before = len(line.reply_requests)

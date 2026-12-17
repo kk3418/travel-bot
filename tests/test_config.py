@@ -261,6 +261,26 @@ class SettingsTests(unittest.TestCase):
             settings = load_settings(write_config(root, BASE_CONFIG), environ={})
             self.assertEqual(settings.state_path, root / "data/travelbot.sqlite3")
 
+    def test_telegram_settings_are_loaded_from_env(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings = load_settings(
+                write_config(Path(temp_dir), BASE_CONFIG),
+                environ={
+                    "TELEGRAM_BOT_TOKEN": "123:token",
+                    "TELEGRAM_ALLOWED_CHAT_IDS": " 111 , 222 , 111 , ",
+                },
+            )
+            self.assertEqual(settings.telegram_bot_token, "123:token")
+            self.assertEqual(settings.telegram_allowed_chat_ids, ("111", "222"))
+
+    def test_telegram_settings_default_to_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings = load_settings(
+                write_config(Path(temp_dir), BASE_CONFIG), environ={}
+            )
+            self.assertEqual(settings.telegram_bot_token, "")
+            self.assertEqual(settings.telegram_allowed_chat_ids, ())
+
 
 if __name__ == "__main__":
     unittest.main()

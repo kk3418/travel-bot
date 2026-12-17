@@ -12,10 +12,11 @@ from .models import UserSearchSettings
 
 logger = logging.getLogger(__name__)
 
-# Bumping the schema version drops the known tables and recreates them; the
-# schema version stays at 2 for additive tables (e.g. user_search_settings)
-# so existing quotas, schedule claims, and valid legacy trip_days survive.
-_SCHEMA_VERSION = 2
+# Bumping the schema version drops the known tables and recreates them. v3
+# changed per-user keys from bare LINE userIds to channel-qualified
+# "channel:user_id" strings; the stored settings are reconstructable, so the
+# tables are dropped rather than migrated.
+_SCHEMA_VERSION = 3
 _KNOWN_TABLES = (
     "schedule_runs",
     "notified_offers",
@@ -24,6 +25,7 @@ _KNOWN_TABLES = (
     "schedule_route_runs",
     "user_trip_days",
     "user_search_settings",
+    "telegram_poll_state",
 )
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schedule_runs (
@@ -40,11 +42,6 @@ CREATE TABLE IF NOT EXISTS source_budget_daily (
     manual_queries INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS user_trip_days (
-    user_id TEXT PRIMARY KEY,
-    trip_days INTEGER NOT NULL,
-    updated_at TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS user_search_settings (
     user_id TEXT PRIMARY KEY,
     destination TEXT,
@@ -53,9 +50,15 @@ CREATE TABLE IF NOT EXISTS user_search_settings (
     date_end TEXT,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS telegram_poll_state (
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 _AIRPORT_PATTERN = re.compile(r"^[A-Z]{3}$")
 _DATE_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_TELEGRAM_OFFSET_KEY = "offset"
 
 # `manual_queries` is a historical column name. It now stores the shared
 # number of searches that actually reached the provider today (scheduled and
@@ -79,62 +82,7 @@ class NotificationStore:
             self._connection.execute("PRAGMA foreign_keys=ON")
             self._reset_if_needed()
             self._connection.executescript(_SCHEMA)
-            self._migrate_legacy_trip_days()
             self._connection.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
-
-    def _migrate_legacy_trip_days(self) -> None:
-        """Copy valid legacy per-user trip_days into the new settings table.
-
-        The old table is kept for compatibility, but values outside the new
-        2..14 range are ignored (with a warning) rather than carried forward.
-        """
-        rows = self._connection.execute(
-            "SELECT user_id, trip_days, updated_at FROM user_trip_days"
-        ).fetchall()
-        for row in rows:
-            raw_value = row["trip_days"]
-            try:
-                value = int(raw_value)
-            except (TypeError, ValueError):
-                value = None
-            if (
-                value is None
-                or isinstance(raw_value, bool)
-                or value < MIN_TRIP_DAYS
-                or value > MAX_TRIP_DAYS
-                or raw_value != value
-            ):
-                logger.warning(
-                    "Ignoring invalid legacy trip_days for %s: %r",
-                    _mask_user_id(str(row["user_id"])),
-                    raw_value,
-                )
-                continue
-            existing = self._connection.execute(
-                "SELECT updated_at FROM user_search_settings WHERE user_id = ?",
-                (row["user_id"],),
-            ).fetchone()
-            if existing is None:
-                self._connection.execute(
-                    """
-                    INSERT INTO user_search_settings(
-                        user_id, trip_days, updated_at
-                    ) VALUES (?, ?, ?)
-                    """,
-                    (row["user_id"], value, row["updated_at"]),
-                )
-            elif str(row["updated_at"]) > str(existing["updated_at"]):
-                # A rollback to the old version may have updated the legacy
-                # table more recently; the newer legacy trip_days wins while
-                # preserving the new destination/date overrides.
-                self._connection.execute(
-                    """
-                    UPDATE user_search_settings
-                    SET trip_days = ?, updated_at = ?
-                    WHERE user_id = ?
-                    """,
-                    (value, row["updated_at"], row["user_id"]),
-                )
 
     def _reset_if_needed(self) -> None:
         version = int(self._connection.execute("PRAGMA user_version").fetchone()[0])
@@ -372,10 +320,6 @@ class NotificationStore:
                 "DELETE FROM user_search_settings WHERE user_id = ?",
                 (user_id,),
             )
-            self._connection.execute(
-                "DELETE FROM user_trip_days WHERE user_id = ?",
-                (user_id,),
-            )
 
     def claim_webhook_event(self, event_id: str, now: datetime) -> bool:
         with self._lock:
@@ -384,6 +328,29 @@ class NotificationStore:
                 (event_id, now.isoformat()),
             )
             return cursor.rowcount == 1
+
+    def get_telegram_offset(self) -> int:
+        """Last acknowledged Telegram update_id; 0 means none has been seen."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT value FROM telegram_poll_state WHERE key = ?",
+                (_TELEGRAM_OFFSET_KEY,),
+            ).fetchone()
+            return 0 if row is None else int(row["value"])
+
+    def save_telegram_offset(self, offset: int, now: datetime) -> None:
+        """Persist the Telegram getUpdates offset (at-most-once delivery)."""
+        with self._lock:
+            self._connection.execute(
+                """
+                INSERT INTO telegram_poll_state(key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (_TELEGRAM_OFFSET_KEY, offset, now.isoformat()),
+            )
 
     def close(self) -> None:
         with self._lock:

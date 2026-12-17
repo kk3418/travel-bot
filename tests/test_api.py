@@ -161,8 +161,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         settings = make_settings(Path(self.temp_dir.name))
         store = NotificationStore(":memory:")
-        store.save_user_search_settings(
-            "U-allowed",
+        store.save_user_search_settings("line:U-allowed",
             UserSearchSettings(
                 date_start=date(2027, 2, 8), date_end=date(2027, 2, 13)
             ),
@@ -305,7 +304,6 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             event,
             self.settings,
             self.app.state.service,
-            self.line,
             self.store,
         )
         self.assertEqual(len(self.line.reply_requests), 1)
@@ -333,7 +331,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             "follow": {"isUnblocked": True},
         }
         await _handle_event(
-            event, settings, self.app.state.service, self.line, self.store
+            event, settings, self.app.state.service, self.store
         )
         self.assertEqual(len(self.line.reply_requests), 1)
         self.assertEqual(self.line.reply_requests[0][0], "follow-b-reply")
@@ -351,7 +349,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             "message": {"id": "message-b", "type": "text", "text": "/查詢"},
         }
         await _handle_event(
-            event, settings, self.app.state.service, self.line, self.store
+            event, settings, self.app.state.service, self.store
         )
         self.assertEqual(len(self.line.reply_requests), 1)
         self.assertEqual(self.line.reply_requests[0][0], "reply-b")
@@ -365,7 +363,6 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             {"type": []},
             self.settings,
             self.app.state.service,
-            self.line,
             self.store,
         )
         self.assertEqual(self.line.reply_requests, [])
@@ -382,7 +379,6 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                 event,
                 self.settings,
                 self.app.state.service,
-                self.line,
                 self.store,
             )
         self.assertEqual(self.line.reply_requests, [])
@@ -402,7 +398,6 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             event,
             self.settings,
             self.app.state.service,
-            self.line,
             self.store,
         )
         self.assertEqual(self.line.reply_requests, [])
@@ -419,14 +414,12 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             event,
             self.settings,
             self.app.state.service,
-            self.line,
             self.store,
         )
         await _handle_event(
             event,
             self.settings,
             self.app.state.service,
-            self.line,
             self.store,
         )
         self.assertEqual(len(self.line.reply_requests), 1)
@@ -442,7 +435,6 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             },
             self.settings,
             self.app.state.service,
-            self.line,
             self.store,
         )
 
@@ -451,18 +443,18 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.app.state.service.provider = provider
         await self._send_command("dest-set", "U-allowed", "/目的地 kix")
         self.assertEqual(
-            self.store.get_user_search_settings("U-allowed").destination, "KIX"
+            self.store.get_user_search_settings("line:U-allowed").destination, "KIX"
         )
         self.assertIn("KIX", self.line.reply_requests[0][1][0].text)
         await self._send_command("days-set", "U-allowed", "/天數 8")
         self.assertEqual(
-            self.store.get_user_search_settings("U-allowed").trip_days, 8
+            self.store.get_user_search_settings("line:U-allowed").trip_days, 8
         )
         self.assertIn("8 天", self.line.reply_requests[1][1][0].text)
         await self._send_command(
             "dates-set", "U-allowed", "/日期 2027-02-08 2027-02-21"
         )
-        settings = self.store.get_user_search_settings("U-allowed")
+        settings = self.store.get_user_search_settings("line:U-allowed")
         self.assertEqual(
             (settings.date_start, settings.date_end),
             (date(2027, 2, 8), date(2027, 2, 21)),
@@ -478,7 +470,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
 
         await self._send_command("reset", "U-allowed", "/重設")
         self.assertEqual(
-            self.store.get_user_search_settings("U-allowed"),
+            self.store.get_user_search_settings("line:U-allowed"),
             UserSearchSettings(),
         )
         reset_text = self.line.reply_requests[6][1][0].text
@@ -500,8 +492,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         provider = FakeFlightProvider()
         self.app.state.service.provider = provider
-        self.store.save_user_search_settings(
-            "U-allowed",
+        self.store.save_user_search_settings("line:U-allowed",
             UserSearchSettings(
                 destination="KIX",
                 trip_days=10,
@@ -510,7 +501,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             ),
             NOW,
         )
-        baseline = self.store.get_user_search_settings("U-allowed")
+        baseline = self.store.get_user_search_settings("line:U-allowed")
         invalid_texts = (
             "/天數 1",
             "/天數 15",
@@ -528,7 +519,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text=text):
                 await self._send_command(f"invalid-{index}", "U-allowed", text)
                 self.assertEqual(
-                    self.store.get_user_search_settings("U-allowed"), baseline
+                    self.store.get_user_search_settings("line:U-allowed"), baseline
                 )
                 self.assertNotEqual(
                     self.line.reply_requests[index][1][0].text,
@@ -544,7 +535,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         await self._send_command("days-other", "U-other", "/天數 8")
         self.assertEqual(self.line.reply_requests, [])
         self.assertEqual(
-            self.store.get_user_search_settings("U-other"), UserSearchSettings()
+            self.store.get_user_search_settings("line:U-other"), UserSearchSettings()
         )
         self.assertEqual(provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
@@ -558,7 +549,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             await self._send_command(f"old-{index}", "U-allowed", text)
         self.assertEqual(self.line.reply_requests, [])
         self.assertEqual(
-            self.store.get_user_search_settings("U-allowed"),
+            self.store.get_user_search_settings("line:U-allowed"),
             UserSearchSettings(),
         )
         self.assertEqual(provider.plans, [])

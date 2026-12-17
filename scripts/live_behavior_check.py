@@ -28,7 +28,12 @@ import httpx
 import uvicorn
 
 from travelbot.api import create_app
-from travelbot.bot.base import ReplyTarget
+from travelbot.bot.base import (
+    LINE_CHANNEL,
+    Recipient,
+    ReplyTarget,
+    TransportRouter,
+)
 from travelbot.bot.line import _message_objects, compose_carousel
 from travelbot.bot.message import CarouselMessage, Message
 from travelbot.config import ConfigurationError, load_settings
@@ -146,7 +151,11 @@ async def run_daily_live() -> bool:
         )
         line = RecordingLine()
         service = TravelBotService(
-            settings, provider, line, store, clock=lambda: NOW
+            settings,
+            provider,
+            TransportRouter({LINE_CHANNEL: line}),
+            store,
+            clock=lambda: NOW,
         )
         try:
             result = await service.run_daily_search(NOW)
@@ -208,10 +217,16 @@ async def run_immediate_live() -> bool:
         )
         line = RecordingLine()
         service = TravelBotService(
-            settings, provider, line, store, clock=lambda: NOW
+            settings,
+            provider,
+            TransportRouter({LINE_CHANNEL: line}),
+            store,
+            clock=lambda: NOW,
         )
         try:
-            await service.handle_immediate_query(ReplyTarget("reply-1"), "U-test")
+            await service.handle_immediate_query(
+                ReplyTarget("reply-1"), Recipient(LINE_CHANNEL, "U-test")
+            )
             second = await service.search(manual=True)
             third = await service.search(manual=True)
             fourth = await service.search(manual=True)
@@ -248,7 +263,7 @@ async def run_past_dates_live() -> bool:
         )
         store = NotificationStore(settings.state_path)
         store.save_user_search_settings(
-            "U-test",
+            "line:U-test",
             UserSearchSettings(
                 date_start=date(2020, 1, 1),
                 date_end=date(2020, 1, 14),
@@ -260,7 +275,11 @@ async def run_past_dates_live() -> bool:
         )
         line = RecordingLine()
         service = TravelBotService(
-            settings, provider, line, store, clock=lambda: NOW
+            settings,
+            provider,
+            TransportRouter({LINE_CHANNEL: line}),
+            store,
+            clock=lambda: NOW,
         )
         try:
             result = await service.run_daily_search(NOW)

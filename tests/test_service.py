@@ -10,13 +10,15 @@ from zoneinfo import ZoneInfo
 from tests.helpers import (
     FakeFlightProvider,
     FakeLineClient,
+    line_recipient,
+    line_router,
     make_criteria,
     make_date_result,
     make_offer,
     make_settings,
     message_text_content,
 )
-from travelbot.bot.base import ReplyTarget
+from travelbot.bot.base import LINE_CHANNEL, ReplyTarget
 from travelbot.bot.commands import CommandError, parse_slash_command
 from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.models import SearchCriteria, SearchOutcome, UserSearchSettings
@@ -59,7 +61,7 @@ class ServiceTestsBase(unittest.IsolatedAsyncioTestCase):
         service = TravelBotService(
             settings,
             provider,
-            line,
+            line_router(line),
             self.store,
             clock=lambda: NOW,
         )
@@ -82,7 +84,7 @@ class ServiceTestsBase(unittest.IsolatedAsyncioTestCase):
                 "user-id",
             ):
                 self.store.save_user_search_settings(
-                    user_id,
+                    line_recipient(user_id).key,
                     UserSearchSettings(date_start=start, date_end=end),
                     NOW,
                 )
@@ -98,10 +100,11 @@ class ServiceTestsBase(unittest.IsolatedAsyncioTestCase):
         command = parse_slash_command(text)
         assert command is not None
         target = ReplyTarget(reply_token)
+        recipient = line_recipient(user_id)
         if command.action == "query":
-            await service.handle_immediate_query(target, user_id)
+            await service.handle_immediate_query(target, recipient)
         else:
-            await service.handle_search_command(target, user_id, command)
+            await service.handle_search_command(target, recipient, command)
 
 
 class CountingProvider:
@@ -330,10 +333,10 @@ class SearchTests(ServiceTestsBase):
         first = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(first.status, "results")
         self.assertEqual(first.failed_dates, (date(2027, 2, 9),))
-        first_messages = service.format_outcome_messages(first)
+        first_messages = service.format_outcome_messages(LINE_CHANNEL, first)
         second = await service.search(manual=True, criteria=self.search_criteria)
         self.assertIs(second, first)
-        second_messages = service.format_outcome_messages(second)
+        second_messages = service.format_outcome_messages(LINE_CHANNEL, second)
         self.assertEqual(
             first_messages,
             second_messages,
@@ -641,7 +644,7 @@ class FormattingTests(ServiceTestsBase):
             date_end=date(2027, 2, 13),
         )
         outcome = await service.search(criteria=self.search_criteria)
-        messages = service.format_push_messages(outcome)
+        messages = service.format_push_messages(LINE_CHANNEL, outcome)
         self.assertEqual(len(messages), 1)
         self.assertEqual(len(messages[0].offers), 1)
         self.assertIsInstance(messages[0], CarouselMessage)
@@ -674,7 +677,7 @@ class FormattingTests(ServiceTestsBase):
             date_end=date(2027, 2, 14),
         )
         outcome = await service.search(criteria=self.search_criteria)
-        messages = service.format_push_messages(outcome)
+        messages = service.format_push_messages(LINE_CHANNEL, outcome)
         self.assertEqual(len(messages), 1)
         content = message_text_content(messages[0])
         self.assertIn("部分日期查價失敗（1 天）", content)
@@ -691,7 +694,7 @@ class FormattingTests(ServiceTestsBase):
                 ),
             ),
         )
-        messages = service.format_outcome_messages(outcome)
+        messages = service.format_outcome_messages(LINE_CHANNEL, outcome)
         self.assertEqual(len(messages), 1)
         self.assertIn("2 筆機票", messages[0].text)
 
@@ -722,7 +725,7 @@ class FormattingTests(ServiceTestsBase):
             date_end=date(2027, 2, 21),
         )
         outcome = await service.search(criteria=self.search_criteria)
-        messages = service.format_push_messages(outcome)
+        messages = service.format_push_messages(LINE_CHANNEL, outcome)
         self.assertEqual(len(messages), 1)
         self.assertEqual(len(messages[0].offers), 8)
         self.assertEqual(
@@ -740,7 +743,7 @@ class FormattingTests(ServiceTestsBase):
         )
         for outcome, expected in cases:
             with self.subTest(status=outcome.status):
-                messages = service.format_outcome_messages(outcome)
+                messages = service.format_outcome_messages(LINE_CHANNEL, outcome)
                 self.assertEqual(messages[0].text, expected)
 
 
@@ -856,7 +859,7 @@ class DailyRunTests(ServiceTestsBase):
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 13),
         )
-        await service.handle_immediate_query(ReplyTarget("reply-token"), "user-id")
+        await service.handle_immediate_query(ReplyTarget("reply-token"), line_recipient("user-id"))
         self.assertEqual(len(line.reply_requests), 1)
         self.assertEqual(line.reply_requests[0][0], "reply-token")
         self.assertEqual(
@@ -884,8 +887,8 @@ class DailyRunTests(ServiceTestsBase):
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 13),
         )
-        await service.handle_immediate_query(ReplyTarget("reply-1"), "U-a")
-        await service.handle_immediate_query(ReplyTarget("reply-2"), "U-b")
+        await service.handle_immediate_query(ReplyTarget("reply-1"), line_recipient("U-a"))
+        await service.handle_immediate_query(ReplyTarget("reply-2"), line_recipient("U-b"))
         self.assertEqual(len(line.reply_requests), 2)
         self.assertEqual(
             line.reply_requests[0][1][0].text, QUERY_IN_PROGRESS_MESSAGE
@@ -919,7 +922,7 @@ class DailyRunTests(ServiceTestsBase):
             service._cache.clear()
             await service.search(manual=True, criteria=self.search_criteria)
         service._cache.clear()
-        await service.handle_immediate_query(ReplyTarget("reply-token"), "user-id")
+        await service.handle_immediate_query(ReplyTarget("reply-token"), line_recipient("user-id"))
         self.assertEqual(len(line.reply_requests), 1)
         self.assertEqual(
             line.reply_requests[0][1][0].text, QUOTA_EXHAUSTED_MESSAGE
@@ -1160,7 +1163,7 @@ class DailyRunTests(ServiceTestsBase):
         )
         line.fail_reply_request_at = 1
         with self.assertLogs("travelbot.service", level="WARNING") as logs:
-            await service.handle_immediate_query(ReplyTarget("reply-token"), "user-id")
+            await service.handle_immediate_query(ReplyTarget("reply-token"), line_recipient("user-id"))
         self.assertTrue(
             any("in-progress ACK failed" in record.getMessage() for record in logs.records)
         )
@@ -1187,7 +1190,7 @@ class DailyRunTests(ServiceTestsBase):
             date_end=date(2027, 2, 13),
         )
         task = asyncio.create_task(
-            service.handle_immediate_query(ReplyTarget("reply-token"), "user-id")
+            service.handle_immediate_query(ReplyTarget("reply-token"), line_recipient("user-id"))
         )
         await asyncio.wait_for(provider.started.wait(), timeout=1)
         # The ACK reply is already sent before the provider starts.
@@ -1297,7 +1300,7 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         service, provider, line = self.make_service()
         await self.send_slash(service, "r1", "U-a", "/目的地 kix")
         self.assertEqual(
-            self.store.get_user_search_settings("U-a").destination, "KIX"
+            self.store.get_user_search_settings("line:U-a").destination, "KIX"
         )
         self.assertIn("KIX", line.reply_requests[0][1][0].text)
 
@@ -1306,9 +1309,9 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
 
         await self.send_slash(service, "r3", "U-a", "/天數 8")
         self.assertEqual(
-            self.store.get_user_search_settings("U-a").trip_days, 8
+            self.store.get_user_search_settings("line:U-a").trip_days, 8
         )
-        self.assertEqual(service.effective_criteria("U-a").trip_days, 8)
+        self.assertEqual(service.effective_criteria(line_recipient("U-a")).trip_days, 8)
         self.assertIn("8 天", line.reply_requests[2][1][0].text)
 
         await self.send_slash(service, "r4", "U-a", "/天數")
@@ -1317,7 +1320,7 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         await self.send_slash(
             service, "r5", "U-a", "/日期 2027-02-08 2027-02-21"
         )
-        settings = self.store.get_user_search_settings("U-a")
+        settings = self.store.get_user_search_settings("line:U-a")
         self.assertEqual(
             (settings.date_start, settings.date_end),
             (date(2027, 2, 8), date(2027, 2, 21)),
@@ -1330,10 +1333,10 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
 
         await self.send_slash(service, "r7", "U-a", "/重設")
         self.assertEqual(
-            self.store.get_user_search_settings("U-a"),
+            self.store.get_user_search_settings("line:U-a"),
             UserSearchSettings(),
         )
-        self.assertEqual(service.effective_criteria("U-a").trip_days, 6)
+        self.assertEqual(service.effective_criteria(line_recipient("U-a")).trip_days, 6)
         reset_text = line.reply_requests[6][1][0].text
         self.assertIn("FUK", reset_text)
         self.assertIn("6 天", reset_text)
@@ -1350,7 +1353,7 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         line = FakeLineClient()
         first_store = NotificationStore(settings.state_path)
         first_service = TravelBotService(
-            settings, provider, line, first_store, clock=lambda: NOW
+            settings, provider, line_router(line), first_store, clock=lambda: NOW
         )
         try:
             for text in ("/天數 2", "/天數 14"):
@@ -1360,7 +1363,7 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
                 command = parse_slash_command(text)
                 assert command is not None and command.trip_days is not None
                 self.assertEqual(
-                    first_store.get_user_search_settings("U-a").trip_days,
+                    first_store.get_user_search_settings("line:U-a").trip_days,
                     command.trip_days,
                 )
             with self.assertRaises(CommandError) as raised:
@@ -1372,11 +1375,11 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
 
         second_store = NotificationStore(settings.state_path)
         second_service = TravelBotService(
-            settings, provider, line, second_store, clock=lambda: NOW
+            settings, provider, line_router(line), second_store, clock=lambda: NOW
         )
         try:
-            self.assertEqual(second_service.effective_criteria("U-a").trip_days, 8)
-            criteria = second_service.effective_criteria("U-a")
+            self.assertEqual(second_service.effective_criteria(line_recipient("U-a")).trip_days, 8)
+            criteria = second_service.effective_criteria(line_recipient("U-a"))
             self.assertEqual(criteria.date_start, date(2027, 1, 14))
             self.assertEqual(criteria.date_end, date(2027, 1, 27))
             outcome = await second_service.search(manual=True, criteria=criteria)
@@ -1405,8 +1408,8 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         await self.send_slash(
             service, "r3", "U-b", "/日期 2027-02-08 2027-02-21"
         )
-        await service.handle_immediate_query(ReplyTarget("q1"), "U-a")
-        await service.handle_immediate_query(ReplyTarget("q2"), "U-b")
+        await service.handle_immediate_query(ReplyTarget("q1"), line_recipient("U-a"))
+        await service.handle_immediate_query(ReplyTarget("q2"), line_recipient("U-b"))
         self.assertEqual(
             [(plan.destination, plan.trip_days) for plan in provider.plans],
             [("KIX", 8), ("FUK", 6)],
@@ -1428,7 +1431,7 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
 
         pushes_before = len(line.push_requests)
         replies_before = len(line.reply_requests)
-        await service.handle_immediate_query(ReplyTarget("q3"), "U-a")
+        await service.handle_immediate_query(ReplyTarget("q3"), line_recipient("U-a"))
         cached = line.reply_requests[replies_before][1][0]
         self.assertEqual(cached, a_result)
         self.assertEqual(len(line.push_requests), pushes_before)
@@ -1439,13 +1442,13 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         service, provider, line = self.make_service(
             provider,  # type: ignore[arg-type]
         )
-        await service.handle_immediate_query(ReplyTarget("q1"), "U-a")
+        await service.handle_immediate_query(ReplyTarget("q1"), line_recipient("U-a"))
         await self.send_slash(service, "r1", "U-a", "/目的地 KIX")
-        await service.handle_immediate_query(ReplyTarget("q2"), "U-a")
+        await service.handle_immediate_query(ReplyTarget("q2"), line_recipient("U-a"))
         await self.send_slash(
             service, "r2", "U-a", "/日期 2027-02-08 2027-02-21"
         )
-        await service.handle_immediate_query(ReplyTarget("q3"), "U-a")
+        await service.handle_immediate_query(ReplyTarget("q3"), line_recipient("U-a"))
         self.assertEqual(len(provider.plans), 3)
         self.assertEqual(
             [(plan.destination, plan.departure_dates[0]) for plan in provider.plans],
@@ -1468,7 +1471,7 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
             service, "r2", "U-a", "/日期 2027-02-08 2027-02-14"
         )
         self.assertIn("不得大於搜索天數", line.reply_requests[-1][1][0].text)
-        settings = self.store.get_user_search_settings("U-a")
+        settings = self.store.get_user_search_settings("line:U-a")
         self.assertEqual(settings.trip_days, 10)
         self.assertIsNone(settings.date_start)
         self.assertIsNone(settings.date_end)
@@ -1481,7 +1484,7 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         await self.send_slash(
             service, "r4", "U-a", "/日期 2027-02-08 2027-02-17"
         )
-        settings = self.store.get_user_search_settings("U-a")
+        settings = self.store.get_user_search_settings("line:U-a")
         self.assertEqual(
             (settings.date_start, settings.date_end),
             (date(2027, 2, 8), date(2027, 2, 17)),
@@ -1490,18 +1493,18 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         await self.send_slash(service, "r5", "U-a", "/天數 11")
         self.assertIn("不得大於搜索天數", line.reply_requests[-1][1][0].text)
         self.assertEqual(
-            self.store.get_user_search_settings("U-a").trip_days, 10
+            self.store.get_user_search_settings("line:U-a").trip_days, 10
         )
 
         await self.send_slash(service, "r6", "U-a", "/目的地 TPE")
         self.assertIn("不得與出發地相同", line.reply_requests[-1][1][0].text)
         self.assertEqual(
-            self.store.get_user_search_settings("U-a").destination, None
+            self.store.get_user_search_settings("line:U-a").destination, None
         )
 
         await self.send_slash(service, "r7", "U-a", "/目的地 fuk")
         self.assertEqual(
-            self.store.get_user_search_settings("U-a").destination, "FUK"
+            self.store.get_user_search_settings("line:U-a").destination, "FUK"
         )
         self.assertEqual(provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
@@ -1516,15 +1519,14 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
             destination="FUK",
             trip_days=6,
         )
-        self.store.save_user_search_settings(
-            "U-a", UserSearchSettings(destination="KIX"), NOW
+        self.store.save_user_search_settings("line:U-a", UserSearchSettings(destination="KIX"), NOW
         )
         await self.send_slash(service, "r1", "U-a", "/目的地")
         self.assertIn("FUK", line.reply_requests[-1][1][0].text)
         await self.send_slash(service, "r2", "U-a", "/天數 8")
         self.assertIn("8 天", line.reply_requests[-1][1][0].text)
         self.assertEqual(
-            self.store.get_user_search_settings("U-a"),
+            self.store.get_user_search_settings("line:U-a"),
             UserSearchSettings(trip_days=8),
         )
         await self.send_slash(service, "r3", "U-a", "/查詢")
@@ -1532,7 +1534,7 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         self.assertEqual(provider.plans[-1].trip_days, 8)
         await self.send_slash(service, "r4", "U-a", "/重設")
         self.assertEqual(
-            self.store.get_user_search_settings("U-a"),
+            self.store.get_user_search_settings("line:U-a"),
             UserSearchSettings(),
         )
         self.assertIn("FUK", line.reply_requests[-1][1][0].text)
@@ -1542,8 +1544,7 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
             provider2,  # type: ignore[arg-type]
             trip_days=10,
         )
-        self.store.save_user_search_settings(
-            "U-b",
+        self.store.save_user_search_settings("line:U-b",
             UserSearchSettings(
                 destination="KIX",
                 date_start=date(2027, 2, 8),
@@ -1560,7 +1561,7 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         await self.send_slash(service2, "r7", "U-b", "/目的地 kix")
         self.assertIn("KIX", line2.reply_requests[-1][1][0].text)
         self.assertEqual(
-            self.store.get_user_search_settings("U-b"),
+            self.store.get_user_search_settings("line:U-b"),
             UserSearchSettings(
                 destination="KIX",
                 trip_days=7,
@@ -1568,7 +1569,7 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
                 date_end=date(2027, 2, 14),
             ),
         )
-        await service2.handle_immediate_query(ReplyTarget("r8"), "U-b")
+        await service2.handle_immediate_query(ReplyTarget("r8"), line_recipient("U-b"))
         plan = provider2.plans[-1]
         self.assertEqual(plan.destination, "KIX")
         self.assertEqual(plan.trip_days, 7)
@@ -1582,7 +1583,7 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         service._clock = lambda: datetime(
             2026, 12, 16, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")
         )
-        criteria = service.effective_criteria("U-a")
+        criteria = service.effective_criteria(line_recipient("U-a"))
         self.assertEqual(criteria.date_start, date(2027, 1, 16))
         self.assertEqual(criteria.date_end, date(2027, 1, 29))
         await self.send_slash(service, "r1", "U-a", "/日期 2027-02-08 2027-02-21")
@@ -1598,8 +1599,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
             provider,  # type: ignore[arg-type]
             line_allowed_user_ids=("U-a", "U-b", "U-c"),
         )
-        self.store.save_user_search_settings(
-            "U-a",
+        self.store.save_user_search_settings("line:U-a",
             UserSearchSettings(
                 destination="KIX",
                 trip_days=8,
@@ -1608,8 +1608,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
             ),
             NOW,
         )
-        self.store.save_user_search_settings(
-            "U-b",
+        self.store.save_user_search_settings("line:U-b",
             UserSearchSettings(
                 destination="FUK",
                 trip_days=6,
@@ -1618,8 +1617,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
             ),
             NOW,
         )
-        self.store.save_user_search_settings(
-            "U-c",
+        self.store.save_user_search_settings("line:U-c",
             UserSearchSettings(
                 destination="KIX",
                 trip_days=8,
@@ -1670,8 +1668,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
             provider,  # type: ignore[arg-type]
             line_allowed_user_ids=("U-a", "U-b"),
         )
-        self.store.save_user_search_settings(
-            "U-a",
+        self.store.save_user_search_settings("line:U-a",
             UserSearchSettings(
                 trip_days=8,
                 date_start=date(2027, 2, 8),
@@ -1679,8 +1676,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
             ),
             NOW,
         )
-        self.store.save_user_search_settings(
-            "U-b",
+        self.store.save_user_search_settings("line:U-b",
             UserSearchSettings(
                 trip_days=6,
                 date_start=date(2027, 2, 8),
@@ -1717,8 +1713,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
                 ),
                 NOW,
             )
-        self.store.save_user_search_settings(
-            "U-b",
+        self.store.save_user_search_settings("line:U-b",
             UserSearchSettings(
                 trip_days=6,
                 date_start=date(2027, 2, 8),
@@ -1749,8 +1744,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
             daily_search_limit=1,
             line_allowed_user_ids=("U-a", "U-b"),
         )
-        self.store.save_user_search_settings(
-            "U-a",
+        self.store.save_user_search_settings("line:U-a",
             UserSearchSettings(
                 trip_days=8,
                 date_start=date(2027, 2, 8),
@@ -1758,8 +1752,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
             ),
             NOW,
         )
-        self.store.save_user_search_settings(
-            "U-b",
+        self.store.save_user_search_settings("line:U-b",
             UserSearchSettings(
                 trip_days=6,
                 date_start=date(2027, 2, 8),
@@ -1784,8 +1777,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
             daily_search_limit=1,
             line_allowed_user_ids=("U-a", "U-b"),
         )
-        self.store.save_user_search_settings(
-            "U-a",
+        self.store.save_user_search_settings("line:U-a",
             UserSearchSettings(
                 trip_days=8,
                 date_start=date(2027, 2, 8),
@@ -1793,8 +1785,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
             ),
             NOW,
         )
-        self.store.save_user_search_settings(
-            "U-b",
+        self.store.save_user_search_settings("line:U-b",
             UserSearchSettings(
                 trip_days=6,
                 date_start=date(2027, 2, 8),
@@ -1820,8 +1811,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
                 provider,  # type: ignore[arg-type]
                 line_allowed_user_ids=("U-a", "U-b"),
             )
-            self.store.save_user_search_settings(
-                "U-a",
+            self.store.save_user_search_settings("line:U-a",
                 UserSearchSettings(
                     trip_days=8,
                     date_start=date(2027, 2, 8),
@@ -1829,8 +1819,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
                 ),
                 NOW,
             )
-            self.store.save_user_search_settings(
-                "U-b",
+            self.store.save_user_search_settings("line:U-b",
                 UserSearchSettings(
                     trip_days=6,
                     date_start=date(2027, 2, 8),
@@ -1895,8 +1884,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
             provider,  # type: ignore[arg-type]
             line_allowed_user_ids=("U-a", "U-b"),
         )
-        self.store.save_user_search_settings(
-            "U-a",
+        self.store.save_user_search_settings("line:U-a",
             UserSearchSettings(
                 trip_days=8,
                 date_start=date(2027, 2, 8),
@@ -1904,8 +1892,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
             ),
             NOW,
         )
-        self.store.save_user_search_settings(
-            "U-b",
+        self.store.save_user_search_settings("line:U-b",
             UserSearchSettings(
                 trip_days=6,
                 date_start=date(2027, 2, 8),
@@ -1965,8 +1952,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
                 break
             await asyncio.sleep(0)
         self.assertTrue(service._search_lock._waiters)
-        self.store.save_user_search_settings(
-            "U-a",
+        self.store.save_user_search_settings("line:U-a",
             UserSearchSettings(
                 destination="KIX",
                 trip_days=6,
@@ -2067,7 +2053,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 13),
         )
-        service.format_push_messages = lambda outcome: ()  # type: ignore[method-assign]
+        service.format_push_messages = lambda channel, outcome: ()  # type: ignore[method-assign]
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "message_too_long")
         self.assertEqual(line.push_requests, [])
@@ -2106,7 +2092,7 @@ class ImmediateQueryAckTests(ServiceTestsBase):
             date_end=date(2027, 2, 13),
         )
         task = asyncio.create_task(
-            service.handle_immediate_query(ReplyTarget("reply"), "U-a")
+            service.handle_immediate_query(ReplyTarget("reply"), line_recipient("U-a"))
         )
         await asyncio.wait_for(line.reply_started.wait(), timeout=1)
         for _ in range(5):
@@ -2133,7 +2119,7 @@ class ImmediateQueryAckTests(ServiceTestsBase):
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 13),
         )
-        await service.handle_immediate_query(ReplyTarget("r1"), "U-a")
+        await service.handle_immediate_query(ReplyTarget("r1"), line_recipient("U-a"))
         self.assertEqual(
             line.reply_requests[0][1][0].text, SOURCE_UNCONFIGURED_MESSAGE
         )
@@ -2148,7 +2134,7 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         service._clock = lambda: datetime(
             2027, 3, 1, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")
         )
-        await service.handle_immediate_query(ReplyTarget("r2"), "U-a")
+        await service.handle_immediate_query(ReplyTarget("r2"), line_recipient("U-a"))
         self.assertEqual(
             line.reply_requests[0][1][0].text, NO_PUSH_CONTENT_MESSAGE
         )
@@ -2172,10 +2158,10 @@ class ImmediateQueryAckTests(ServiceTestsBase):
             date_end=date(2027, 2, 13),
         )
         first = asyncio.create_task(
-            service.handle_immediate_query(ReplyTarget("r1"), "U-a")
+            service.handle_immediate_query(ReplyTarget("r1"), line_recipient("U-a"))
         )
         second = asyncio.create_task(
-            service.handle_immediate_query(ReplyTarget("r2"), "U-a")
+            service.handle_immediate_query(ReplyTarget("r2"), line_recipient("U-a"))
         )
         await asyncio.wait_for(provider.first_started.wait(), timeout=1)
         for _ in range(20):
@@ -2215,10 +2201,10 @@ class ImmediateQueryAckTests(ServiceTestsBase):
             date_end=date(2027, 2, 13),
         )
         first = asyncio.create_task(
-            service.handle_immediate_query(ReplyTarget("r1"), "U-a")
+            service.handle_immediate_query(ReplyTarget("r1"), line_recipient("U-a"))
         )
         second = asyncio.create_task(
-            service.handle_immediate_query(ReplyTarget("r2"), "U-a")
+            service.handle_immediate_query(ReplyTarget("r2"), line_recipient("U-a"))
         )
         await asyncio.wait_for(provider.first_started.wait(), timeout=1)
         for _ in range(20):
@@ -2256,11 +2242,11 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         # The first request passes its precheck and blocks on its ACK reply,
         # before it can claim the single search quota.
         first = asyncio.create_task(
-            service.handle_immediate_query(ReplyTarget("r1"), "U-a")
+            service.handle_immediate_query(ReplyTarget("r1"), line_recipient("U-a"))
         )
         await asyncio.wait_for(line.first_reply_started.wait(), timeout=1)
         second = asyncio.create_task(
-            service.handle_immediate_query(ReplyTarget("r2"), "U-a")
+            service.handle_immediate_query(ReplyTarget("r2"), line_recipient("U-a"))
         )
         await asyncio.wait_for(provider.first_started.wait(), timeout=1)
         # The second request's ACK was sent; release the first ACK so both
@@ -2297,11 +2283,11 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         )
         await self.send_slash(service, "r0", "U-a", "/天數 8")
         first = asyncio.create_task(
-            service.handle_immediate_query(ReplyTarget("r1"), "U-a")
+            service.handle_immediate_query(ReplyTarget("r1"), line_recipient("U-a"))
         )
         await asyncio.wait_for(provider.first_started.wait(), timeout=1)
         second = asyncio.create_task(
-            service.handle_immediate_query(ReplyTarget("r2"), "U-b")
+            service.handle_immediate_query(ReplyTarget("r2"), line_recipient("U-b"))
         )
         for _ in range(20):
             if len(line.reply_requests) >= 2:
@@ -2339,11 +2325,11 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         ]
         service._clock = lambda: clock[0]
         first = asyncio.create_task(
-            service.handle_immediate_query(ReplyTarget("r1"), "U-a")
+            service.handle_immediate_query(ReplyTarget("r1"), line_recipient("U-a"))
         )
         await asyncio.wait_for(provider.started.wait(), timeout=1)
         second = asyncio.create_task(
-            service.handle_immediate_query(ReplyTarget("r2"), "U-a")
+            service.handle_immediate_query(ReplyTarget("r2"), line_recipient("U-a"))
         )
         for _ in range(20):
             if len(line.reply_requests) >= 2 and service._search_lock._waiters:

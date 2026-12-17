@@ -146,8 +146,8 @@ class NotificationStoreTests(unittest.TestCase):
                     "schedule_runs",
                     "webhook_events",
                     "source_budget_daily",
-                    "user_trip_days",
                     "user_search_settings",
+                    "telegram_poll_state",
                 },
             )
             columns = {
@@ -161,7 +161,7 @@ class NotificationStoreTests(unittest.TestCase):
                 int(
                     store._connection.execute("PRAGMA user_version").fetchone()[0]
                 ),
-                2,
+                3,
             )
             # The day's discarded quota resets with the data.
             self.assertTrue(store.claim_search(self.now.date(), self.now))
@@ -185,19 +185,18 @@ class NotificationStoreTests(unittest.TestCase):
                     "schedule_runs",
                     "webhook_events",
                     "source_budget_daily",
-                    "user_trip_days",
                     "user_search_settings",
+                    "telegram_poll_state",
                 },
             )
             self.assertEqual(
                 int(
                     store._connection.execute("PRAGMA user_version").fetchone()[0]
                 ),
-                2,
+                3,
             )
         finally:
             store.close()
-
 
 
 class UserSearchSettingsStoreTests(unittest.TestCase):
@@ -311,116 +310,46 @@ class UserSearchSettingsStoreTests(unittest.TestCase):
         finally:
             store.close()
 
-    def test_additive_schema_migrates_valid_legacy_trip_days_without_reset(
-        self,
-    ) -> None:
-        connection = sqlite3.connect(self.path)
-        with connection:
-            connection.executescript(
-                """
-                CREATE TABLE schedule_runs (
-                    local_date TEXT PRIMARY KEY,
-                    status TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE webhook_events (
-                    event_id TEXT PRIMARY KEY,
-                    seen_at TEXT NOT NULL
-                );
-                CREATE TABLE source_budget_daily (
-                    local_date TEXT PRIMARY KEY,
-                    manual_queries INTEGER NOT NULL DEFAULT 0,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE user_trip_days (
-                    user_id TEXT PRIMARY KEY,
-                    trip_days INTEGER NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                INSERT INTO schedule_runs VALUES (
-                    '2026-12-16', 'notified', '2026-12-16T09:00:00+08:00'
-                );
-                INSERT INTO source_budget_daily VALUES (
-                    '2026-12-16', 2, '2026-12-16T09:00:00+08:00'
-                );
-                INSERT INTO user_trip_days VALUES
-                    ('U-valid', 8, '2026-12-16T09:00:00+08:00'),
-                    ('U-old', 60, '2026-12-16T09:00:00+08:00');
-                PRAGMA user_version = 2;
-                """
-            )
-        connection.close()
-        # The fixture above is a real pre-PR v2 schema (no user_search_settings
-        # table); opening the store must create the additive table, migrate
-        # valid legacy trip_days, keep existing quota/schedule rows, and ignore
-        # legacy values outside the new 2..14 range.
-        with self.assertLogs("travelbot.store", level="WARNING") as logs:
-            store = NotificationStore(self.path)
-        try:
-            self.assertTrue(
-                any("invalid legacy trip_days" in line for line in logs.output)
-            )
-            self.assertEqual(
-                store.schedule_status(date(2026, 12, 16)), "notified"
-            )
-            self.assertEqual(store.search_count(date(2026, 12, 16)), 2)
-            self.assertEqual(
-                store.get_user_search_settings("U-valid"),
-                UserSearchSettings(trip_days=8),
-            )
-            self.assertEqual(
-                store.get_user_search_settings("U-old"), UserSearchSettings()
-            )
-            store.clear_user_search_settings("U-valid")
-            with store._lock:
-                row = store._connection.execute(
-                    "SELECT trip_days FROM user_trip_days WHERE user_id = ?",
-                    ("U-valid",),
-                ).fetchone()
-            self.assertIsNone(row)
-        finally:
-            store.close()
-
-    def test_newer_legacy_trip_days_after_rollback_updates_new_settings(
-        self,
-    ) -> None:
+    def test_telegram_offset_persists_across_reopen(self) -> None:
         store = NotificationStore(self.path)
         try:
-            store.save_user_search_settings(
-                "U-a",
-                UserSearchSettings(
-                    destination="KIX",
-                    trip_days=6,
-                    date_start=date(2027, 2, 8),
-                    date_end=date(2027, 2, 21),
-                ),
-                self.now,
-            )
-            with store._lock:
-                store._connection.execute(
-                    "INSERT INTO user_trip_days(user_id, trip_days, updated_at) "
-                    "VALUES (?, ?, ?)",
-                    (
-                        "U-a",
-                        12,
-                        "2026-12-17T09:00:00+08:00",
-                    ),
-                )
+            self.assertEqual(store.get_telegram_offset(), 0)
+            store.save_telegram_offset(42, self.now)
+            self.assertEqual(store.get_telegram_offset(), 42)
         finally:
             store.close()
         reopened = NotificationStore(self.path)
         try:
-            self.assertEqual(
-                reopened.get_user_search_settings("U-a"),
-                UserSearchSettings(
-                    destination="KIX",
-                    trip_days=12,
-                    date_start=date(2027, 2, 8),
-                    date_end=date(2027, 2, 21),
-                ),
-            )
+            self.assertEqual(reopened.get_telegram_offset(), 42)
         finally:
             reopened.close()
+
+    def test_channel_qualified_keys_are_independent(self) -> None:
+        # AC-7: a LINE user and a Telegram chat that share a raw id must not
+        # collide, because the storage key is channel-qualified.
+        store = NotificationStore(self.path)
+        try:
+            store.save_user_search_settings(
+                "line:123", UserSearchSettings(destination="KIX"), self.now
+            )
+            store.save_user_search_settings(
+                "telegram:123", UserSearchSettings(destination="NRT"), self.now
+            )
+            self.assertEqual(
+                store.get_user_search_settings("line:123").destination, "KIX"
+            )
+            self.assertEqual(
+                store.get_user_search_settings("telegram:123").destination, "NRT"
+            )
+            store.clear_user_search_settings("line:123")
+            self.assertEqual(
+                store.get_user_search_settings("line:123"), UserSearchSettings()
+            )
+            self.assertEqual(
+                store.get_user_search_settings("telegram:123").destination, "NRT"
+            )
+        finally:
+            store.close()
 
 
 if __name__ == "__main__":
