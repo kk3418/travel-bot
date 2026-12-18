@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import unittest
 from datetime import date, datetime
@@ -27,6 +28,15 @@ from travelbot.bot.base import (
     TransportRouter,
     channel_key,
 )
+from travelbot.bot.commands import (
+    TELEGRAM_COMMAND_MENU,
+    TELEGRAM_DATE_USAGE_MESSAGE,
+    TELEGRAM_DESTINATION_USAGE_MESSAGE,
+    TELEGRAM_INVALID_TRIP_DAYS_MESSAGE,
+    TELEGRAM_QUERY_USAGE_MESSAGE,
+    TELEGRAM_RESET_USAGE_MESSAGE,
+)
+from travelbot.bot.line import _message_objects
 from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.bot.telegram import (
     TELEGRAM_MAX_TEXT_CHARS,
@@ -84,8 +94,9 @@ class TelegramRenderTests(unittest.TestCase):
         self.assertEqual(payloads[0]["text"], "查詢中")
         self.assertNotIn("reply_markup", payloads[0])
         self.assertNotIn("flex", payloads[0])
+        self.assertNotIn("parse_mode", payloads[0])
 
-    def test_carousel_renders_text_and_url_buttons_not_flex(self) -> None:
+    def test_AC7_carousel_renders_html_summary_collapsed_details_and_url_buttons(self) -> None:
         offers = (
             make_offer(),
             make_offer(
@@ -96,15 +107,94 @@ class TelegramRenderTests(unittest.TestCase):
         )
         message = compose_telegram(make_outcome(offers))[0]
         payload = message_payloads((message,))[0]
-        self.assertIn("text", payload)
+        self.assertEqual(payload["parse_mode"], "HTML")
         self.assertNotIn("flex", payload)
-        self.assertIn("TPE ⇄ FUK", payload["text"])
-        self.assertIn("NT$16,780", payload["text"])
+        text = payload["text"]
+        self.assertIn("<blockquote expandable>", text)
+        self.assertEqual(text.count("<blockquote expandable>"), 2)
+        # Compact summary outside the collapsed block.
+        self.assertIn("2027-02-08｜台灣虎航｜來回總價 NT$16,780", text)
+        self.assertIn("2027-02-09｜台灣虎航｜來回總價 NT$15,000", text)
+        # Route and full details are inside the expandable blockquote.
+        for detail in ("TPE ⇄ FUK", "去程 08:30–12:00（3 小時 30 分）", "回程 2027-02-13"):
+            self.assertIn(detail, text)
+        # Raw booking URL is no longer in the message body.
+        for offer in offers:
+            self.assertNotIn(offer.booking_url, text)
         keyboard = payload["reply_markup"]["inline_keyboard"]
-        self.assertEqual(len(keyboard), 2)
-        for row, offer in zip(keyboard, offers):
-            self.assertEqual(row[0]["url"], offer.booking_url)
-            self.assertIn(offer.departure_date.isoformat(), row[0]["text"])
+        self.assertEqual(len(keyboard), 1)
+        self.assertEqual(len(keyboard[0]), 2)
+        for button, offer in zip(keyboard[0], offers):
+            self.assertEqual(button["url"], offer.booking_url)
+            self.assertEqual(
+                button["text"], f"查看 {offer.departure_date.isoformat()} 航班"
+            )
+
+    def test_AC7_failed_dates_annotation_stays_outside_blockquotes(self) -> None:
+        message = CarouselMessage(
+            offers=(make_offer(),),
+            failed_dates=(date(2027, 2, 10), date(2027, 2, 11)),
+        )
+        payload = message_payloads((message,))[0]
+        text = payload["text"]
+        self.assertTrue(text.endswith("⚠️ 部分日期查價失敗（2 天）"))
+        self.assertIn("</blockquote>\n\n⚠️ 部分日期查價失敗（2 天）", text)
+
+    def test_AC8_inline_keyboard_groups_buttons_two_per_row(self) -> None:
+        for count, expected_rows in (
+            (1, [1]),
+            (2, [2]),
+            (5, [2, 2, 1]),
+            (8, [2, 2, 2, 2]),
+        ):
+            with self.subTest(count=count):
+                offers = tuple(
+                    make_offer(
+                        departure_date=date(2027, 2, 8 + index),
+                        return_date=date(2027, 2, 13 + index),
+                    )
+                    for index in range(count)
+                )
+                message = compose_telegram(make_outcome(offers))[0]
+                payload = message_payloads((message,))[0]
+                rows = payload["reply_markup"]["inline_keyboard"]
+                self.assertEqual([len(row) for row in rows], expected_rows)
+                flat = [button for row in rows for button in row]
+                self.assertEqual(
+                    [button["url"] for button in flat],
+                    [offer.booking_url for offer in offers],
+                )
+                self.assertTrue(all(row for row in rows))
+
+    def test_AC9_dynamic_text_is_html_escaped(self) -> None:
+        offer = make_offer(airline='Air & <Fun> "Quoted"')
+        message = compose_telegram(make_outcome((offer,)))[0]
+        payload = message_payloads((message,))[0]
+        text = payload["text"]
+        self.assertIn('Air &amp; &lt;Fun&gt; &quot;Quoted&quot;', text)
+        self.assertNotIn("<Fun>", text)
+
+    def test_AC10_large_html_drops_tail_offers_to_stay_within_limit(self) -> None:
+        offers = tuple(
+            make_offer(
+                departure_date=date(2027, 2, 8 + index),
+                return_date=date(2027, 2, 13 + index),
+                airline="航" * 1400,
+            )
+            for index in range(4)
+        )
+        messages = compose_telegram(make_outcome(offers))
+        self.assertEqual(len(messages), 1)
+        self.assertIsInstance(messages[0], CarouselMessage)
+        payload = message_payloads(messages)[0]
+        self.assertLessEqual(len(payload["text"]), TELEGRAM_MAX_TEXT_CHARS)
+        self.assertLess(len(messages[0].offers), 4)
+        self.assertGreaterEqual(len(messages[0].offers), 1)
+
+    def test_AC10_direct_oversized_html_carousel_is_rejected_not_truncated(self) -> None:
+        oversized = CarouselMessage(offers=(make_offer(airline="航" * 5000),))
+        with self.assertRaises(TelegramApiError):
+            message_payloads((oversized,))
 
     def test_oversized_url_drops_offers_to_fit_4096_chars(self) -> None:
         offers = (
@@ -141,6 +231,204 @@ class TelegramRenderTests(unittest.TestCase):
         self.assertEqual(len(messages), 1)
         self.assertIsInstance(messages[0], StatusMessage)
         self.assertIn("已略過", messages[0].text)
+
+
+class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.settings = make_settings(
+            Path(self.temp_dir.name),
+            line_allowed_user_ids=("U-1",),
+            telegram_bot_token="test-token",
+            telegram_allowed_chat_ids=("123",),
+        )
+        self.store = NotificationStore(":memory:")
+        self.provider = FakeFlightProvider(
+            (make_date_result(date(2027, 2, 8), offers=(make_offer(),)),)
+        )
+        self.line = FakeLineClient()
+        self.telegram = FakeTelegramClient()
+        router = TransportRouter(
+            {LINE_CHANNEL: self.line, TELEGRAM_CHANNEL: self.telegram}
+        )
+        self.service = TravelBotService(
+            self.settings, self.provider, router, self.store, clock=lambda: NOW
+        )
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.temp_dir.cleanup()
+
+    def _telegram_event(self, text: str = "", *, kind: str = "message") -> InboundEvent:
+        return InboundEvent(
+            recipient=Recipient(TELEGRAM_CHANNEL, "123"),
+            target=ReplyTarget("123", channel=TELEGRAM_CHANNEL),
+            kind=kind,
+            text=text,
+        )
+
+    def _line_event(self, text: str = "", *, kind: str = "message") -> InboundEvent:
+        return InboundEvent(
+            recipient=Recipient(LINE_CHANNEL, "U-1"),
+            target=ReplyTarget("line-reply", channel=LINE_CHANNEL),
+            kind=kind,
+            text=text,
+        )
+
+    async def test_AC1_telegram_english_setting_commands_match_line_semantics(
+        self,
+    ) -> None:
+        await self.service.handle_inbound(self._telegram_event("/destination kix"))
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:123").destination, "KIX"
+        )
+        self.assertIn("KIX", self.telegram.replies[-1][1].text)
+
+        await self.service.handle_inbound(self._telegram_event("/destination"))
+        self.assertIn("KIX", self.telegram.replies[-1][1].text)
+
+        await self.service.handle_inbound(self._telegram_event("/days 8"))
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:123").trip_days, 8
+        )
+        self.assertIn("8 天", self.telegram.replies[-1][1].text)
+
+        await self.service.handle_inbound(self._telegram_event("/days"))
+        self.assertIn("8 天", self.telegram.replies[-1][1].text)
+
+        await self.service.handle_inbound(
+            self._telegram_event("/dates 2027-02-08 2027-02-21")
+        )
+        settings = self.store.get_user_search_settings("telegram:123")
+        self.assertEqual(
+            (settings.date_start, settings.date_end),
+            (date(2027, 2, 8), date(2027, 2, 21)),
+        )
+        self.assertIn("14 天", self.telegram.replies[-1][1].text)
+
+        await self.service.handle_inbound(self._telegram_event("/dates"))
+        self.assertIn("2027-02-08", self.telegram.replies[-1][1].text)
+        self.assertIn("2027-02-21", self.telegram.replies[-1][1].text)
+
+        await self.service.handle_inbound(self._telegram_event("/reset"))
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:123"),
+            UserSearchSettings(),
+        )
+        reset_text = self.telegram.replies[-1][1].text
+        self.assertIn("FUK", reset_text)
+        self.assertIn("6 天", reset_text)
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(NOW.date()), 0)
+
+    async def test_AC1_group_command_suffix_is_accepted_for_telegram(self) -> None:
+        await self.service.handle_inbound(
+            self._telegram_event("/destination@mybot kix")
+        )
+        await self.service.handle_inbound(self._telegram_event("/days@mybot 8"))
+        settings = self.store.get_user_search_settings("telegram:123")
+        self.assertEqual(settings.destination, "KIX")
+        self.assertEqual(settings.trip_days, 8)
+
+    async def test_AC4_telegram_start_welcome_lists_english_commands_only(
+        self,
+    ) -> None:
+        await self.service.handle_inbound(self._telegram_event(kind="welcome"))
+        text = self.telegram.replies[-1][1].text
+        self.assertIn("歡迎", text)
+        self.assertIn("TPE ⇄ FUK", text)
+        for command in ("/query", "/destination", "/days", "/dates", "/reset"):
+            self.assertIn(command, text)
+        for chinese in ("/查詢", "/目的地", "/天數", "/日期", "/重設"):
+            self.assertNotIn(chinese, text)
+
+        await self.service.handle_inbound(self._line_event(kind="welcome"))
+        line_text = self.line.replies[-1][1].text
+        self.assertIn("歡迎", line_text)
+        for command in ("/查詢", "/目的地", "/天數", "/日期", "/重設"):
+            self.assertIn(command, line_text)
+        self.assertNotIn("/query", line_text)
+
+    async def test_AC5_telegram_malformed_commands_reply_with_english_usage_only(
+        self,
+    ) -> None:
+        cases = (
+            ("/query 8", TELEGRAM_QUERY_USAGE_MESSAGE),
+            ("/reset 8", TELEGRAM_RESET_USAGE_MESSAGE),
+            ("/destination FUK extra", TELEGRAM_DESTINATION_USAGE_MESSAGE),
+            ("/days 1", TELEGRAM_INVALID_TRIP_DAYS_MESSAGE),
+            ("/days abc", TELEGRAM_INVALID_TRIP_DAYS_MESSAGE),
+            ("/days 8 9", TELEGRAM_INVALID_TRIP_DAYS_MESSAGE),
+            ("/dates 2027-02-08", TELEGRAM_DATE_USAGE_MESSAGE),
+            (
+                "/dates 2027-02-08 2027-02-21 extra",
+                TELEGRAM_DATE_USAGE_MESSAGE,
+            ),
+            ("/dates 2027-2-8 2027-02-21", "日期格式需為 YYYY-MM-DD。"),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                before = self.store.get_user_search_settings("telegram:123")
+                await self.service.handle_inbound(self._telegram_event(text))
+                self.assertEqual(self.telegram.replies[-1][1].text, expected)
+                self.assertEqual(
+                    self.store.get_user_search_settings("telegram:123"), before
+                )
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(NOW.date()), 0)
+
+    async def test_AC2_AC3_cross_channel_command_vocabulary_is_silent(self) -> None:
+        await self.service.handle_inbound(self._telegram_event("/查詢"))
+        await self.service.handle_inbound(self._telegram_event("/目的地 FUK"))
+        await self.service.handle_inbound(self._telegram_event("/foo"))
+        await self.service.handle_inbound(self._telegram_event("hello"))
+        self.assertEqual(self.telegram.replies, [])
+
+        await self.service.handle_inbound(self._line_event("/query"))
+        await self.service.handle_inbound(self._line_event("/destination FUK"))
+        await self.service.handle_inbound(self._line_event("/foo"))
+        self.assertEqual(self.line.replies, [])
+
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:123"),
+            UserSearchSettings(),
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"),
+            UserSearchSettings(),
+        )
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(NOW.date()), 0)
+
+    async def test_AC2_line_chinese_commands_still_work_unchanged(self) -> None:
+        await self.service.handle_inbound(self._line_event("/目的地 kix"))
+        await self.service.handle_inbound(self._line_event("/目的地"))
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1").destination, "KIX"
+        )
+        self.assertIn("KIX", self.line.replies[-1][1].text)
+        self.assertIn("目前旅遊目的地", self.line.replies[-1][1].text)
+
+    async def test_AC1_telegram_query_command_acknowledges_and_pushes_result(
+        self,
+    ) -> None:
+        self.store.save_user_search_settings(
+            "telegram:123",
+            UserSearchSettings(
+                date_start=date(2027, 2, 8), date_end=date(2027, 2, 13)
+            ),
+            NOW,
+        )
+        await self.service.handle_inbound(self._telegram_event("/query"))
+        self.assertEqual(
+            self.telegram.replies[-1][1].text, QUERY_IN_PROGRESS_MESSAGE
+        )
+        self.assertEqual(len(self.telegram.pushes), 1)
+        pushed = self.telegram.pushes[-1][1]
+        self.assertIsInstance(pushed, CarouselMessage)
+        payload = message_payloads((pushed,))[0]
+        self.assertEqual(payload["parse_mode"], "HTML")
+        self.assertIn("<blockquote expandable>", payload["text"])
 
 
 class InboundNormalizationParityTests(unittest.TestCase):
@@ -208,7 +496,21 @@ class TelegramNormalizeTests(unittest.TestCase):
         self.assertEqual(event.target.channel, TELEGRAM_CHANNEL)
         self.assertEqual(event.target.key, "123")
 
-    def test_slash_command_normalizes_to_message(self) -> None:
+    def test_AC1_slash_command_normalizes_to_message(self) -> None:
+        event = normalize_update(self._update(text="/query"), self.settings)
+        self.assertIsNotNone(event)
+        assert event is not None
+        self.assertEqual(event.kind, "message")
+        self.assertEqual(event.text, "/query")
+
+    def test_AC4_start_with_bot_suffix_normalizes_to_welcome(self) -> None:
+        event = normalize_update(self._update(text="/start@mybot"), self.settings)
+        self.assertIsNotNone(event)
+        assert event is not None
+        self.assertEqual(event.kind, "welcome")
+
+    def test_old_chinese_slash_still_normalizes_as_message_text(self) -> None:
+        # Normalization is vocabulary-agnostic; service parsing decides it is unknown.
         event = normalize_update(self._update(text="/查詢"), self.settings)
         self.assertIsNotNone(event)
         assert event is not None
@@ -248,6 +550,60 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(client.configured)
         await client.close()
 
+    async def test_AC6_set_my_commands_registers_english_names_with_zh_hant_descriptions(
+        self,
+    ) -> None:
+        requests: list[tuple[str, dict]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append((request.url.path, json.loads(request.content)))
+            return httpx.Response(200, json={"ok": True, "result": True})
+
+        client = HttpTelegramClient("test-token", transport=httpx.MockTransport(handler))
+        try:
+            await client.set_my_commands()
+        finally:
+            await client.close()
+        self.assertEqual(len(requests), 1)
+        path, payload = requests[0]
+        self.assertEqual(path, "/bottest-token/setMyCommands")
+        self.assertEqual(
+            [(item["command"], item["description"]) for item in payload["commands"]],
+            list(TELEGRAM_COMMAND_MENU),
+        )
+        self.assertEqual(
+            [item["command"] for item in payload["commands"]],
+            ["start", "query", "destination", "days", "dates", "reset"],
+        )
+        for item in payload["commands"]:
+            self.assertTrue(item["description"].strip())
+
+    async def test_AC6_set_my_commands_error_raises_transport_error(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(400, json={"ok": False})
+
+        client = HttpTelegramClient("test-token", transport=httpx.MockTransport(handler))
+        try:
+            with self.assertRaises(TelegramApiError):
+                await client.set_my_commands()
+        finally:
+            await client.close()
+
+    async def test_AC6_empty_token_set_my_commands_sends_no_http_request(self) -> None:
+        requests: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request.url.path)
+            return httpx.Response(200, json={"ok": True})
+
+        client = HttpTelegramClient("", transport=httpx.MockTransport(handler))
+        try:
+            with self.assertRaises(TelegramApiError):
+                await client.set_my_commands()
+        finally:
+            await client.close()
+        self.assertEqual(requests, [])
+
     async def test_push_sends_send_message_payload(self) -> None:
         sent: list[str] = []
 
@@ -264,9 +620,21 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
 
 
 class FakeUpdatesClient:
-    def __init__(self, batches: list[list[dict]]) -> None:
+    def __init__(
+        self,
+        batches: list[list[dict]],
+        *,
+        fail_set_my_commands: Exception | None = None,
+    ) -> None:
         self.batches = list(batches)
         self.calls: list[int] = []
+        self.set_my_commands_calls = 0
+        self.fail_set_my_commands = fail_set_my_commands
+
+    async def set_my_commands(self) -> None:
+        self.set_my_commands_calls += 1
+        if self.fail_set_my_commands is not None:
+            raise self.fail_set_my_commands
 
     async def get_updates(self, offset: int, timeout: int = 50) -> list[dict]:
         self.calls.append(offset)
@@ -300,7 +668,7 @@ class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
                 [
                     {
                         "update_id": 10,
-                        "message": {"chat": {"id": 123}, "text": "/查詢"},
+                        "message": {"chat": {"id": 123}, "text": "/query"},
                     }
                 ]
             ]
@@ -310,14 +678,15 @@ class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
             await poller.start()
             await asyncio.wait_for(service.dispatched.wait(), timeout=1)
             self.assertEqual(store.get_telegram_offset(), 11)
-            self.assertEqual([event.text for event in service.events], ["/查詢"])
+            self.assertEqual([event.text for event in service.events], ["/query"])
             self.assertEqual(client.calls[0], 0)
+            self.assertEqual(client.set_my_commands_calls, 1)
         finally:
             await poller.stop()
             store.close()
             temp_dir.cleanup()
 
-    async def test_restores_offset_on_start(self) -> None:
+    async def test_AC6_restores_offset_on_start(self) -> None:
         temp_dir = tempfile.TemporaryDirectory()
         settings = make_settings(
             Path(temp_dir.name), telegram_allowed_chat_ids=("123",)
@@ -334,6 +703,39 @@ class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
                     break
                 await asyncio.sleep(0)
             self.assertEqual(client.calls[0], 10)
+        finally:
+            await poller.stop()
+            store.close()
+            temp_dir.cleanup()
+
+    async def test_AC6_set_my_commands_failure_logs_warning_and_keeps_polling(self) -> None:
+        temp_dir = tempfile.TemporaryDirectory()
+        settings = make_settings(
+            Path(temp_dir.name), telegram_allowed_chat_ids=("123",)
+        )
+        store = NotificationStore(":memory:")
+        service = FakeService()
+        client = FakeUpdatesClient(
+            [
+                [
+                    {
+                        "update_id": 20,
+                        "message": {"chat": {"id": 123}, "text": "hello"},
+                    }
+                ]
+            ],
+            fail_set_my_commands=RuntimeError("telegram down"),
+        )
+        poller = TelegramPoller(settings, client, service, store)  # type: ignore[arg-type]
+        try:
+            with self.assertLogs("travelbot.bot.telegram", level="WARNING") as logs:
+                await poller.start()
+                await asyncio.wait_for(service.dispatched.wait(), timeout=1)
+            self.assertTrue(
+                any("Could not register Telegram commands." in line for line in logs.output)
+            )
+            self.assertEqual(client.set_my_commands_calls, 1)
+            self.assertEqual([event.text for event in service.events], ["hello"])
         finally:
             await poller.stop()
             store.close()
@@ -426,6 +828,32 @@ class MultiChannelDailyPushTests(unittest.IsolatedAsyncioTestCase):
             store.close()
             temp_dir.cleanup()
 
+    async def test_AC11_daily_push_renders_channel_specific_payloads(self) -> None:
+        service, provider, line, telegram, store, temp_dir = await self._make_service(
+            line_ids=("U-a",), chat_ids=("123",)
+        )
+        try:
+            result = await service.run_daily_search(NOW)
+            self.assertEqual(result.status, "notified")
+            telegram_payload = message_payloads(telegram.push_requests[0][1])[0]
+            self.assertEqual(telegram_payload["parse_mode"], "HTML")
+            self.assertIn("<blockquote expandable>", telegram_payload["text"])
+            self.assertNotIn("https://www.google.com", telegram_payload["text"])
+            self.assertEqual(
+                len(telegram_payload["reply_markup"]["inline_keyboard"]), 1
+            )
+
+            line_payload = _message_objects(line.push_requests[0][1])[0]
+            self.assertEqual(line_payload["type"], "flex")
+            self.assertEqual(line_payload["contents"]["type"], "carousel")
+            self.assertEqual(
+                line_payload["quickReply"]["items"][0]["action"],
+                {"type": "message", "label": "立即查詢", "text": "/查詢"},
+            )
+        finally:
+            store.close()
+            temp_dir.cleanup()
+
     async def test_AC10_shared_cache_across_channels_single_provider_call(self) -> None:
         service, provider, line, telegram, store, temp_dir = await self._make_service(
             line_ids=("U-a",), chat_ids=("123",)
@@ -493,7 +921,7 @@ class TelegramEndToEndTests(unittest.IsolatedAsyncioTestCase):
         router = TransportRouter({TELEGRAM_CHANNEL: telegram})
         service = TravelBotService(settings, provider, router, store, clock=lambda: NOW)
         client = FakeUpdatesClient(
-            [[{"update_id": 5, "message": {"chat": {"id": 123}, "text": "/查詢"}}]]
+            [[{"update_id": 5, "message": {"chat": {"id": 123}, "text": "/query"}}]]
         )
         poller = TelegramPoller(settings, client, service, store)  # type: ignore[arg-type]
         try:
