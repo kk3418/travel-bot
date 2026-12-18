@@ -7,7 +7,7 @@
 - **搜索日期區間不再寫在 config**：預設區間依執行當日動態計算，`start = 今天 + 1 個日曆月`（月末溢位夾到該月最後一天，例如 1/31 → 2/28 或 2/29），`end = start + 13 天`（含頭尾共 **14 天**）。此區間是**完整旅遊區間**：只查去程與回程都落在區間內的來回票，且 `trip_days`（含出發日總天數，`trip_days=6` 表示 6 天 5 夜）必須 `2 <= trip_days <= 搜索天數`。
   - 例：區間 `2027-02-08`～`2027-02-21`（14 天）、`trip_days=6` → 出發日只取 `2027-02-08`～`2027-02-16`（9 天），回程為 `2027-02-13`～`2027-02-21`；`date_end` 不再本身作為出發日。
 - 只找直飛（`max_stops=0`）；早於今天的出發日會自動跳過；搜索日期區間含頭尾最多 14 天，`trip_days` 上限實質為 14，`config.json` 的 `trip_days` 也必須是 2～14，否則啟動失敗。
-- 每位 allowlist 使用者可各自用聊天室中文 slash 指令調整**目的地、旅遊天數、搜索日期區間**，未設定的欄位 fallback 到 `config.json` 的 `destination`／`trip_days` 或當日動態預設日期。個人設定存在 SQLite，服務重啟後保留；每日推播與個人 `/查詢` 都套用自己的有效設定。
+- 每位 allowlist 使用者可各自用聊天室 slash 指令調整**目的地、旅遊天數、搜索日期區間**（LINE 使用中文指令、Telegram 使用英文指令），未設定的欄位 fallback 到 `config.json` 的 `destination`／`trip_days` 或當日動態預設日期。個人設定存在 SQLite，服務重啟後保留；每日推播與個人 `/查詢`（Telegram `/query`）都套用自己的有效設定。
 - 每日推播依每位使用者的**完整有效條件**（`origin`、`destination`、`date_start`、`date_end`、`trip_days`）分組：相同組合共用一次 Google Flights 搜尋、同一份 carousel 與當日快取；不同組合各自搜尋、各自計入每日額度。每個相異組合實際呼叫 provider 的搜尋計 1 次 `daily_search_limit`，快取命中不計。
 - 同一天、相同有效條件第一次有結果後，結果會快取在記憶體；後續同條件查詢回傳完全相同的 carousel，不再呼叫 Google Flights，也不消耗查詢次數。不同條件各自快取、互不命中。服務重啟後快取消失，同一天可能重新查詢。
 - 多使用者：`.env` 的 `LINE_ALLOWED_USER_IDS` 設定允許的 LINE userId；名單外使用者完全靜默。未設定新變數時會 fallback 到舊的 `LINE_ALLOWED_USER_ID`，再 fallback 到 `LINE_USER_ID`。
@@ -101,8 +101,15 @@ TELEGRAM_ALLOWED_CHAT_IDS=123456789,987654321
 
 - `TELEGRAM_BOT_TOKEN`：從 BotFather 取得；空白＝Telegram 停用（不 poll、不推播、不回覆，LINE 與 HTTP 照常運作）。
 - `TELEGRAM_ALLOWED_CHAT_IDS`：逗號分隔的 chat id 名單；空白會被忽略、重複去重。名單外 chat 完全靜默（與 LINE 一致）。
-- Telegram 收到 `/start` 回歡迎訊息與指令清單；`/查詢` 與設定指令與 LINE 走同一條解析與處理路徑，個人設定也各自獨立。
-- 呈現方式：查詢結果以文字清單呈現，前 8 筆每筆附一顆「查看 …航班」的 URL inline 按鈕；狀態訊息為純文字。Telegram 沒有 LINE 的 quick reply，指令請直接輸入。
+- Telegram 使用英文 slash 指令（LINE 維持中文指令），個人設定與 LINE 各自獨立（`telegram:<chat id>`）；指令語意與 LINE 對應指令相同：
+  - `/query`：立即查詢目前設定
+  - `/destination [3碼IATA]`：查看或設定目的地
+  - `/days [N]`：查看或設定旅遊天數
+  - `/dates <開始> <結束>`：查看或設定搜索日期區間
+  - `/reset`：清除個人設定，回復預設
+  - `/start`：歡迎訊息與指令清單
+- Telegram 啟動 polling 時會自動呼叫 `setMyCommands` 註冊英文指令加繁體中文描述的選單，使用者輸入 `/` 或按選單即可點選；註冊失敗只記 warning，不影響 polling。群組指令的 `@botname` 後綴會自動剝除。舊的 Telegram 中文 slash 指令（`/查詢` 等）與 LINE 上的英文指令都視為未知指令靜默。
+- 呈現方式：查詢結果以精簡摘要呈現（出發日、航空公司、來回總價），明細（航線、去程時間／時長、回程日）收在 `parse_mode="HTML"` 的 `<blockquote expandable>` 內預設收合；正文不顯示原始 booking URL，前 8 筆每筆附「查看 YYYY-MM-DD 航班」的 URL inline 按鈕，按鈕每列最多 2 顆。狀態訊息為純文字；Telegram 沒有 LINE 的 quick reply 或 inline callback 指令按鈕。
 - 個人設定以 `(channel, user_id)` 為 key（LINE 用 `line:Uxxx`、Telegram 用 `telegram:<chat id>`），兩者是不同 namespace，不會互相覆蓋。
 - 每日額度為全域共用：Telegram 查詢會消耗與 LINE 相同的 `daily_search_limit`（快取命中不計）。
 - Telegram 去重用 `getUpdates` 的 `update_id` offset（啟動時從 SQLite 還原）；Telegram 回應遺失或極窄窗的 crash 仍可能重複一次，與 LINE 的 at-least-once 限制相同。
@@ -216,7 +223,7 @@ fast-flights 的真實網路呼叫不在 unit test 內；需要時另外做 live
 - Google Flights 可能以驗證頁限流，這是外部來源風險，不是程式錯誤；jitter 只降低固定節奏特徵，不保證避免驗證頁或限流。
 - 多使用者每日推播會按收件人數消耗 LINE push 額度；額度用盡時該次推播會失敗。同日不同有效條件各自搜尋時會增加 Google Flights 請求數與整輪排程時間，並分別消耗每日共用額度；每日共用額度沒有 per-group 保留，分組依 allowlist 順序執行。
 - 個人設定（目的地／天數／日期）持久化在 SQLite；當日結果快取仍只在記憶體，重啟後消失。schema 版本提升會 drop 可重建的儲存資料重來（不寫 migration）。
-- 舊 `/query` 與舊中文文字指令已移除，既有 iPhone 捷徑／client 需改用 `/explore-flights-price` 與新 slash 指令。
+- 舊 `/query` 與舊中文文字指令已移除，既有 iPhone 捷徑／client 需改用 `/explore-flights-price` 與新 slash 指令；Telegram 的舊中文 slash 指令（`/查詢` 等）也不再有效，改使用英文指令。
 - 中斷後的排程補送與 reply／push fallback 都是 at-least-once，可能重複一次。
 - Quick reply 按鈕主要支援 LINE iOS／Android；桌面版可能不顯示，仍可直接輸入 `/查詢`。
 - `GET /explore-flights-price` 經 ngrok 對外公開，僅由單一靜態 token 保護；沒有 per-client 金鑰或嘗試次數鎖定，token 外洩時直接更換 `.env` 的 `HTTP_QUERY_TOKEN` 並重啟即可。
