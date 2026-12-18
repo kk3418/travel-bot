@@ -157,7 +157,7 @@ def load_settings(
         line_channel_secret=env.get("LINE_CHANNEL_SECRET", ""),
         line_channel_access_token=env.get("LINE_CHANNEL_ACCESS_TOKEN", ""),
         line_allowed_user_ids=line_allowed_user_ids,
-        telegram_bot_token=env.get("TELEGRAM_BOT_TOKEN", ""),
+        telegram_bot_token=env.get("TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_allowed_chat_ids=telegram_allowed_chat_ids,
         query_token=env.get("HTTP_QUERY_TOKEN", "").strip(),
     )

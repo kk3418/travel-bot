@@ -281,6 +281,14 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(settings.telegram_bot_token, "")
             self.assertEqual(settings.telegram_allowed_chat_ids, ())
 
+    def test_whitespace_telegram_token_is_treated_as_unconfigured(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings = load_settings(
+                write_config(Path(temp_dir), BASE_CONFIG),
+                environ={"TELEGRAM_BOT_TOKEN": "   "},
+            )
+            self.assertEqual(settings.telegram_bot_token, "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -196,6 +196,16 @@ class TelegramRenderTests(unittest.TestCase):
         with self.assertRaises(TelegramApiError):
             message_payloads((oversized,))
 
+    def test_AC10_all_html_oversized_offers_returns_warning_status(self) -> None:
+        offers = (make_offer(airline="航" * 5000),)
+        messages = compose_telegram(make_outcome(offers))
+        self.assertEqual(len(messages), 1)
+        self.assertIsInstance(messages[0], StatusMessage)
+        self.assertIn("已略過", messages[0].text)
+        payload = message_payloads(messages)[0]
+        self.assertNotIn("parse_mode", payload)
+        self.assertLessEqual(len(payload["text"]), TELEGRAM_MAX_TEXT_CHARS)
+
     def test_oversized_url_drops_offers_to_fit_4096_chars(self) -> None:
         offers = (
             make_offer(booking_url="https://example.com/" + "x" * 10000),
@@ -589,6 +599,32 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_telegram_errors_redact_bot_token(self) -> None:
+        secret = "123456:SECRET-TOKEN"
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(401, json={"ok": False})
+
+        client = HttpTelegramClient(secret, transport=httpx.MockTransport(handler))
+        try:
+            for call in (client.set_my_commands, lambda: client.get_updates(0)):
+                with self.subTest(call=call):
+                    try:
+                        await call()
+                    except TelegramApiError as error:
+                        self.assertNotIn(secret, str(error))
+                        self.assertIn("***", str(error))
+                    else:
+                        self.fail("expected TelegramApiError")
+        finally:
+            await client.close()
+
+    async def test_whitespace_token_is_unconfigured(self) -> None:
+        client = HttpTelegramClient("   ")
+        try:
+            self.assertFalse(client.configured)
+        finally:
+            await client.close()
+
     async def test_AC6_empty_token_set_my_commands_sends_no_http_request(self) -> None:
         requests: list[str] = []
 
@@ -625,16 +661,26 @@ class FakeUpdatesClient:
         batches: list[list[dict]],
         *,
         fail_set_my_commands: Exception | None = None,
+        commands_gate: asyncio.Event | None = None,
     ) -> None:
         self.batches = list(batches)
         self.calls: list[int] = []
         self.set_my_commands_calls = 0
         self.fail_set_my_commands = fail_set_my_commands
+        self.commands_gate = commands_gate
+        self.registration_started = asyncio.Event()
+        self.registration_done = asyncio.Event()
 
     async def set_my_commands(self) -> None:
         self.set_my_commands_calls += 1
-        if self.fail_set_my_commands is not None:
-            raise self.fail_set_my_commands
+        self.registration_started.set()
+        try:
+            if self.commands_gate is not None:
+                await self.commands_gate.wait()
+            if self.fail_set_my_commands is not None:
+                raise self.fail_set_my_commands
+        finally:
+            self.registration_done.set()
 
     async def get_updates(self, offset: int, timeout: int = 50) -> list[dict]:
         self.calls.append(offset)
@@ -677,6 +723,7 @@ class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
         try:
             await poller.start()
             await asyncio.wait_for(service.dispatched.wait(), timeout=1)
+            await asyncio.wait_for(client.registration_done.wait(), timeout=1)
             self.assertEqual(store.get_telegram_offset(), 11)
             self.assertEqual([event.text for event in service.events], ["/query"])
             self.assertEqual(client.calls[0], 0)
@@ -702,8 +749,30 @@ class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
                 if client.calls:
                     break
                 await asyncio.sleep(0)
+            await asyncio.wait_for(client.registration_done.wait(), timeout=1)
             self.assertEqual(client.calls[0], 10)
         finally:
+            await poller.stop()
+            store.close()
+            temp_dir.cleanup()
+
+    async def test_AC6_start_does_not_block_while_registering_commands(self) -> None:
+        temp_dir = tempfile.TemporaryDirectory()
+        settings = make_settings(
+            Path(temp_dir.name), telegram_allowed_chat_ids=("123",)
+        )
+        store = NotificationStore(":memory:")
+        service = FakeService()
+        gate = asyncio.Event()
+        client = FakeUpdatesClient([], commands_gate=gate)
+        poller = TelegramPoller(settings, client, service, store)  # type: ignore[arg-type]
+        try:
+            await asyncio.wait_for(poller.start(), timeout=0.5)
+            await asyncio.wait_for(client.registration_started.wait(), timeout=1)
+            self.assertEqual(client.set_my_commands_calls, 1)
+            self.assertFalse(client.registration_done.is_set())
+        finally:
+            gate.set()
             await poller.stop()
             store.close()
             temp_dir.cleanup()
@@ -730,6 +799,7 @@ class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
         try:
             with self.assertLogs("travelbot.bot.telegram", level="WARNING") as logs:
                 await poller.start()
+                await asyncio.wait_for(client.registration_done.wait(), timeout=1)
                 await asyncio.wait_for(service.dispatched.wait(), timeout=1)
             self.assertTrue(
                 any("Could not register Telegram commands." in line for line in logs.output)

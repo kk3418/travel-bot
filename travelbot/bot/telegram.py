@@ -214,9 +214,9 @@ class HttpTelegramClient:
         bot_token: str,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self.bot_token = bot_token
+        self.bot_token = bot_token.strip()
         self._client = httpx.AsyncClient(
-            base_url=f"https://api.telegram.org/bot{bot_token}/",
+            base_url=f"https://api.telegram.org/bot{self.bot_token}/",
             timeout=httpx.Timeout(10.0),
             transport=transport,
         )
@@ -256,7 +256,9 @@ class HttpTelegramClient:
             response = await self._client.post("getUpdates", json=params)
             response.raise_for_status()
         except httpx.HTTPError as error:
-            raise TelegramApiError(f"Telegram getUpdates failed: {error}") from error
+            raise TelegramApiError(
+                f"Telegram getUpdates failed: {self._safe_error(error)}"
+            ) from None
         data = response.json()
         result = data.get("result")
         return result if isinstance(result, list) else []
@@ -265,6 +267,12 @@ class HttpTelegramClient:
         for payload in message_payloads(messages):
             await self._post("sendMessage", {"chat_id": chat_id, **payload})
 
+    def _safe_error(self, error: httpx.HTTPError) -> str:
+        detail = str(error)
+        if self.bot_token:
+            detail = detail.replace(self.bot_token, "***")
+        return detail
+
     async def _post(self, method: str, payload: dict[str, object]) -> None:
         if not self.bot_token:
             raise TelegramApiError("TELEGRAM_BOT_TOKEN is not configured.")
@@ -272,7 +280,9 @@ class HttpTelegramClient:
             response = await self._client.post(method, json=payload)
             response.raise_for_status()
         except httpx.HTTPError as error:
-            raise TelegramApiError(f"Telegram API request failed: {error}") from error
+            raise TelegramApiError(
+                f"Telegram API request failed: {self._safe_error(error)}"
+            ) from None
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -347,6 +357,11 @@ class TelegramPoller:
         if self._task is not None:
             return
         self._task = asyncio.create_task(self._run())
+        registration = asyncio.create_task(self._register_commands())
+        self._background_tasks.add(registration)
+        registration.add_done_callback(self._background_tasks.discard)
+
+    async def _register_commands(self) -> None:
         try:
             await self.client.set_my_commands()
         except Exception:
