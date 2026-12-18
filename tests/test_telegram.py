@@ -768,14 +768,29 @@ class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
         store = NotificationStore(":memory:")
         service = FakeService()
         gate = asyncio.Event()
-        client = FakeUpdatesClient([], commands_gate=gate)
+        client = FakeUpdatesClient(
+            [
+                [
+                    {
+                        "update_id": 30,
+                        "message": {"chat": {"id": 123}, "text": "hello"},
+                    }
+                ]
+            ],
+            commands_gate=gate,
+        )
         poller = TelegramPoller(settings, client, service, store)  # type: ignore[arg-type]
         try:
             await asyncio.wait_for(poller.start(), timeout=0.5)
             await asyncio.wait_for(client.commands_started.wait(), timeout=1)
+            # Polling must already run and dispatch updates while the command
+            # clearing request is still blocked on the gate.
+            await asyncio.wait_for(service.dispatched.wait(), timeout=1)
             self.assertEqual(client.delete_my_commands_calls, 1)
             self.assertEqual(client.set_my_commands_calls, 0)
             self.assertFalse(client.commands_done.is_set())
+            self.assertTrue(client.calls)
+            self.assertEqual([event.text for event in service.events], ["hello"])
         finally:
             gate.set()
             await poller.stop()
