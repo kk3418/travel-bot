@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
-from datetime import datetime
+from datetime import date, datetime
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -15,6 +16,7 @@ from .base import (
     TELEGRAM_CHANNEL,
     TransportError,
 )
+from .commands import TELEGRAM_COMMAND_MENU
 from .message import CarouselMessage, Message, StatusMessage
 
 if TYPE_CHECKING:
@@ -56,27 +58,37 @@ def _format_duration(minutes: int) -> str:
     return f"{remainder} 分"
 
 
-def _offer_lines(offer: FlightOffer) -> tuple[str, ...]:
-    return (
-        f"{offer.origin} ⇄ {offer.destination}｜{offer.airline}",
-        (
-            f"去程 {offer.departure_date.isoformat()}｜"
-            f"{_format_time(offer.departure_time)}–{_format_time(offer.arrival_time)}"
-            f"（{_format_duration(offer.duration_minutes)}）"
-        ),
-        f"回程 {offer.return_date.isoformat()}",
-        f"來回總價 NT${offer.total_price_twd:,}",
-        f"查看 Google Flights：{offer.booking_url}",
-    )
+def _escape(value: object) -> str:
+    """Escape dynamic text for Telegram's HTML parse mode."""
+    return html.escape(str(value), quote=True)
 
 
 def offer_text(offer: FlightOffer) -> str:
-    """One offer rendered as a plain-text block."""
-    return "\n".join(("✈️ 低價機票提醒：", *_offer_lines(offer)))
+    """One offer rendered as compact summary plus a collapsed HTML detail block."""
+    summary = (
+        f"{_escape(offer.departure_date.isoformat())}｜"
+        f"{_escape(offer.airline)}｜來回總價 NT${offer.total_price_twd:,}"
+    )
+    details = "\n".join(
+        (
+            f"{_escape(offer.origin)} ⇄ {_escape(offer.destination)}",
+            (
+                f"去程 {_escape(_format_time(offer.departure_time))}–"
+                f"{_escape(_format_time(offer.arrival_time))}"
+                f"（{_escape(_format_duration(offer.duration_minutes))}）"
+            ),
+            f"回程 {_escape(offer.return_date.isoformat())}",
+        )
+    )
+    return (
+        "✈️ 低價機票提醒\n"
+        f"{summary}\n"
+        f"<blockquote expandable>{details}</blockquote>"
+    )
 
 
 def carousel_text(message: CarouselMessage) -> str:
-    """All offers plus an optional failure annotation as one text body."""
+    """All offer blocks plus an optional failure annotation as one HTML body."""
     blocks = [offer_text(offer) for offer in message.offers]
     if message.failed_dates:
         blocks.append(f"⚠️ 部分日期查價失敗（{len(message.failed_dates)} 天）")
@@ -84,17 +96,15 @@ def carousel_text(message: CarouselMessage) -> str:
 
 
 def _inline_keyboard(message: CarouselMessage) -> dict[str, object]:
-    """One booking-URL button per offer."""
-    rows: list[list[dict[str, str]]] = []
-    for offer in message.offers:
-        rows.append(
-            [
-                {
-                    "text": f"查看 {offer.departure_date.isoformat()} 航班",
-                    "url": offer.booking_url,
-                }
-            ]
-        )
+    """Booking-URL buttons, two per row, in offer order."""
+    buttons = [
+        {
+            "text": f"查看 {offer.departure_date.isoformat()} 航班",
+            "url": offer.booking_url,
+        }
+        for offer in message.offers
+    ]
+    rows = [buttons[index : index + 2] for index in range(0, len(buttons), 2)]
     return {"inline_keyboard": rows}
 
 
@@ -102,8 +112,14 @@ def _message_payload(message: Message) -> dict[str, object]:
     if isinstance(message, StatusMessage):
         return {"text": _fit_text(message.text)}
     if isinstance(message, CarouselMessage):
+        text = carousel_text(message)
+        if len(text) > TELEGRAM_MAX_TEXT_CHARS:
+            raise TelegramApiError(
+                "Telegram HTML message exceeds the 4096-character limit."
+            )
         return {
-            "text": _fit_text(carousel_text(message)),
+            "parse_mode": "HTML",
+            "text": text,
             "reply_markup": _inline_keyboard(message),
         }
     raise TypeError(f"Unsupported message type: {type(message).__name__}")
@@ -120,7 +136,8 @@ def message_payloads(messages: tuple[Message, ...]) -> list[dict[str, object]]:
     """Render neutral messages to Telegram sendMessage payloads.
 
     Telegram sends one message per call, so each neutral message maps to its
-    own payload (no 5-message batch like LINE).
+    own payload (no 5-message batch like LINE). Carousel HTML is composed to
+    fit and is never truncated mid-markup.
     """
     if not messages:
         raise TelegramApiError("At least one Telegram message is required.")
@@ -130,14 +147,31 @@ def message_payloads(messages: tuple[Message, ...]) -> list[dict[str, object]]:
 # --- Composition (applying Telegram limits to a search outcome) ---
 
 
+def _carousel_fit_length(
+    offers: tuple[FlightOffer, ...],
+    failed_dates: tuple[date, ...],
+) -> int:
+    """Equivalent Telegram budget: rendered HTML plus booking URLs.
+
+    URLs live in inline buttons rather than in the message body, but the
+    existing limit semantics still budget them so oversized URLs keep dropping
+    offers instead of being sent to Telegram unchecked.
+    """
+    message = CarouselMessage(offers=offers, failed_dates=failed_dates)
+    return len(carousel_text(message)) + sum(
+        len(offer.booking_url) for offer in offers
+    )
+
+
 def compose_telegram(outcome: SearchOutcome) -> tuple[Message, ...]:
     """Compose neutral messages from a results outcome for Telegram.
 
     Caps offers at ``TELEGRAM_MAX_OFFERS`` and drops offers that would exceed
-    Telegram's 4096-character text limit (either individually, or in
-    aggregate), so the pipeline never produces content Telegram would reject.
-    When every offer is dropped, returns a warning ``StatusMessage`` (mirroring
-    LINE's oversized-offer warning) so the user is not left with silence.
+    Telegram's 4096-character budget (rendered HTML plus booking URL, either
+    individually or in aggregate), so the pipeline never produces content
+    Telegram would reject. When every offer is dropped, returns a warning
+    ``StatusMessage`` (mirroring LINE's oversized-offer warning) so the user
+    is not left with silence.
     """
     if outcome.status != "results":
         return ()
@@ -147,14 +181,15 @@ def compose_telegram(outcome: SearchOutcome) -> tuple[Message, ...]:
     deliverable = tuple(
         offer
         for offer in top
-        if len(offer_text(offer)) <= TELEGRAM_MAX_TEXT_CHARS
+        if len(offer_text(offer)) + len(offer.booking_url)
+        <= TELEGRAM_MAX_TEXT_CHARS
     )
     dropped = len(top) - len(deliverable)
     fitted = deliverable
-    while fitted:
-        message = CarouselMessage(offers=fitted, failed_dates=outcome.failed_dates)
-        if len(carousel_text(message)) <= TELEGRAM_MAX_TEXT_CHARS:
-            break
+    while fitted and (
+        _carousel_fit_length(fitted, outcome.failed_dates)
+        > TELEGRAM_MAX_TEXT_CHARS
+    ):
         fitted = fitted[:-1]
         dropped += 1
     if not fitted:
@@ -179,9 +214,9 @@ class HttpTelegramClient:
         bot_token: str,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self.bot_token = bot_token
+        self.bot_token = bot_token.strip()
         self._client = httpx.AsyncClient(
-            base_url=f"https://api.telegram.org/bot{bot_token}/",
+            base_url=f"https://api.telegram.org/bot{self.bot_token}/",
             timeout=httpx.Timeout(10.0),
             transport=transport,
         )
@@ -201,6 +236,15 @@ class HttpTelegramClient:
     async def push(self, user: str, messages: tuple[Message, ...]) -> None:
         await self._send(user, messages)
 
+    async def set_my_commands(self) -> None:
+        payload = {
+            "commands": [
+                {"command": name, "description": description}
+                for name, description in TELEGRAM_COMMAND_MENU
+            ]
+        }
+        await self._post("setMyCommands", payload)
+
     async def get_updates(self, offset: int, timeout: int = POLL_TIMEOUT) -> list[dict[str, Any]]:
         params: dict[str, object] = {
             "timeout": timeout,
@@ -212,7 +256,9 @@ class HttpTelegramClient:
             response = await self._client.post("getUpdates", json=params)
             response.raise_for_status()
         except httpx.HTTPError as error:
-            raise TelegramApiError(f"Telegram getUpdates failed: {error}") from error
+            raise TelegramApiError(
+                f"Telegram getUpdates failed: {self._safe_error(error)}"
+            ) from None
         data = response.json()
         result = data.get("result")
         return result if isinstance(result, list) else []
@@ -221,6 +267,12 @@ class HttpTelegramClient:
         for payload in message_payloads(messages):
             await self._post("sendMessage", {"chat_id": chat_id, **payload})
 
+    def _safe_error(self, error: httpx.HTTPError) -> str:
+        detail = str(error)
+        if self.bot_token:
+            detail = detail.replace(self.bot_token, "***")
+        return detail
+
     async def _post(self, method: str, payload: dict[str, object]) -> None:
         if not self.bot_token:
             raise TelegramApiError("TELEGRAM_BOT_TOKEN is not configured.")
@@ -228,7 +280,9 @@ class HttpTelegramClient:
             response = await self._client.post(method, json=payload)
             response.raise_for_status()
         except httpx.HTTPError as error:
-            raise TelegramApiError(f"Telegram API request failed: {error}") from error
+            raise TelegramApiError(
+                f"Telegram API request failed: {self._safe_error(error)}"
+            ) from None
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -267,7 +321,10 @@ def normalize_update(
     if not parts:
         # Empty / whitespace-only message: silently ignore.
         return None
-    if parts[0] == "/start":
+    head = parts[0]
+    if head.startswith("/") and "@" in head:
+        head = head.split("@", 1)[0]
+    if head == "/start":
         return InboundEvent(recipient=recipient, target=target, kind="welcome")
     return InboundEvent(recipient=recipient, target=target, kind="message", text=stripped)
 
@@ -300,6 +357,15 @@ class TelegramPoller:
         if self._task is not None:
             return
         self._task = asyncio.create_task(self._run())
+        registration = asyncio.create_task(self._register_commands())
+        self._background_tasks.add(registration)
+        registration.add_done_callback(self._background_tasks.discard)
+
+    async def _register_commands(self) -> None:
+        try:
+            await self.client.set_my_commands()
+        except Exception:
+            logger.warning("Could not register Telegram commands.", exc_info=True)
 
     async def stop(self) -> None:
         if self._task is None:
