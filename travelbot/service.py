@@ -53,6 +53,16 @@ WELCOME_MESSAGE_TEMPLATE = (
     "/日期 [開始] [結束] — 查看或設定搜索日期區間\n"
     "/重設 — 清除個人設定，回復預設"
 )
+TELEGRAM_WELCOME_MESSAGE_TEMPLATE = (
+    "歡迎使用機票提醒 bot！\n"
+    "目前航線：{origin} ⇄ {destination}\n"
+    "可用指令：\n"
+    "/query — 立即查詢目前設定\n"
+    "/destination [3碼IATA] — 查看或設定目的地\n"
+    "/days [N] — 查看或設定旅遊天數\n"
+    "/dates [開始] [結束] — 查看或設定搜索日期區間\n"
+    "/reset — 清除個人設定，回復預設"
+)
 
 
 @dataclass(frozen=True)
@@ -484,7 +494,12 @@ class TravelBotService:
             logger.warning("Search command reply failed.", exc_info=True)
 
     async def handle_follow(self, target: ReplyTarget) -> None:
-        message = WELCOME_MESSAGE_TEMPLATE.format(
+        template = (
+            TELEGRAM_WELCOME_MESSAGE_TEMPLATE
+            if target.channel == TELEGRAM_CHANNEL
+            else WELCOME_MESSAGE_TEMPLATE
+        )
+        message = template.format(
             origin=self.settings.origin,
             destination=self.settings.destination,
         )
@@ -499,7 +514,9 @@ class TravelBotService:
             await self.handle_follow(event.target)
             return
         try:
-            command = parse_slash_command(event.text)
+            command = parse_slash_command(
+                event.text, channel=event.recipient.channel
+            )
             if command is None:
                 return
             if command.action == "query":
