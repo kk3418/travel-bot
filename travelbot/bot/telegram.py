@@ -16,7 +16,6 @@ from .base import (
     TELEGRAM_CHANNEL,
     TransportError,
 )
-from .commands import TELEGRAM_COMMAND_MENU
 from .message import CarouselMessage, Message, StatusMessage
 
 if TYPE_CHECKING:
@@ -236,14 +235,10 @@ class HttpTelegramClient:
     async def push(self, user: str, messages: tuple[Message, ...]) -> None:
         await self._send(user, messages)
 
-    async def set_my_commands(self) -> None:
-        payload = {
-            "commands": [
-                {"command": name, "description": description}
-                for name, description in TELEGRAM_COMMAND_MENU
-            ]
-        }
-        await self._post("setMyCommands", payload)
+    async def delete_my_commands(self) -> None:
+        """Clear the default-scope command menu so Telegram no longer offers
+        one-tap sending suggestions for this bot."""
+        await self._post("deleteMyCommands", {})
 
     async def get_updates(self, offset: int, timeout: int = POLL_TIMEOUT) -> list[dict[str, Any]]:
         params: dict[str, object] = {
@@ -357,15 +352,15 @@ class TelegramPoller:
         if self._task is not None:
             return
         self._task = asyncio.create_task(self._run())
-        registration = asyncio.create_task(self._register_commands())
-        self._background_tasks.add(registration)
-        registration.add_done_callback(self._background_tasks.discard)
+        clearing = asyncio.create_task(self._clear_commands())
+        self._background_tasks.add(clearing)
+        clearing.add_done_callback(self._background_tasks.discard)
 
-    async def _register_commands(self) -> None:
+    async def _clear_commands(self) -> None:
         try:
-            await self.client.set_my_commands()
+            await self.client.delete_my_commands()
         except Exception:
-            logger.warning("Could not register Telegram commands.", exc_info=True)
+            logger.warning("Could not clear Telegram commands.", exc_info=True)
 
     async def stop(self) -> None:
         if self._task is None:
