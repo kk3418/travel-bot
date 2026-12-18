@@ -108,7 +108,8 @@ TELEGRAM_ALLOWED_CHAT_IDS=123456789,987654321
   - `/dates <開始> <結束>`：查看或設定搜索日期區間
   - `/reset`：清除個人設定，回復預設
   - `/start`：歡迎訊息與指令清單
-- Telegram 啟動 polling 時會自動呼叫 `setMyCommands` 註冊英文指令加繁體中文描述的選單，使用者輸入 `/` 或按選單即可點選；註冊失敗只記 warning，不影響 polling。群組指令的 `@botname` 後綴會自動剝除。舊的 Telegram 中文 slash 指令（`/查詢` 等）與 LINE 上的英文指令都視為未知指令靜默。
+- Telegram 啟動 polling 時會在背景呼叫 `deleteMyCommands` 清除原生命令選單，且不再以 `setMyCommands` 註冊指令；清除失敗只記 warning，不影響 polling。Telegram 不再提供 `/` 指令建議或選單，使用者需手動輸入英文 slash 指令（`/start` 歡迎訊息仍以純文字列出指令名稱）。群組指令的 `@botname` 後綴會自動剝除。舊的 Telegram 中文 slash 指令（`/查詢` 等）與 LINE 上的英文指令都視為未知指令靜默。
+  - Telegram 用戶端不支援由 bot 把指令自動填入訊息輸入框；訊息內被標成指令的 `/query` 等文字點擊後仍會立即送出（平台行為），原生選單移除後請以手動輸入指令。
 - 呈現方式：查詢結果以精簡摘要呈現（出發日、航空公司、來回總價），明細（航線、去程時間／時長、回程日）收在 `parse_mode="HTML"` 的 `<blockquote expandable>` 內預設收合；正文不顯示原始 booking URL，前 8 筆每筆附「查看 YYYY-MM-DD 航班」的 URL inline 按鈕，按鈕每列最多 2 顆。狀態訊息為純文字；Telegram 沒有 LINE 的 quick reply 或 inline callback 指令按鈕。
 - 個人設定以 `(channel, user_id)` 為 key（LINE 用 `line:Uxxx`、Telegram 用 `telegram:<chat id>`），兩者是不同 namespace，不會互相覆蓋。
 - 每日額度為全域共用：Telegram 查詢會消耗與 LINE 相同的 `daily_search_limit`（快取命中不計）。
