@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -48,6 +49,7 @@ from travelbot.bot.telegram import (
     compose_telegram,
     message_payloads,
     normalize_update,
+    offer_text,
 )
 from travelbot.models import SearchOutcome, UserSearchSettings
 from travelbot.service import QUERY_IN_PROGRESS_MESSAGE, TravelBotService
@@ -59,6 +61,33 @@ NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 
 def make_outcome(offers) -> SearchOutcome:
     return SearchOutcome(status="results", offers=tuple(offers))
+
+
+class _HtmlStructureParser(HTMLParser):
+    """Collect tags and decoded anchor (href, text) pairs from Telegram HTML."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.tags: list[str] = []
+        self.anchors: list[tuple[str | None, str]] = []
+        self._href: str | None = None
+        self._anchor_text: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.tags.append(tag)
+        if tag == "a":
+            self._href = dict(attrs).get("href")
+            self._anchor_text = []
+
+    def handle_data(self, data: str) -> None:
+        if self._href is not None:
+            self._anchor_text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._href is not None:
+            self.anchors.append((self._href, "".join(self._anchor_text)))
+            self._href = None
+            self._anchor_text = []
 
 
 class RecipientAndKeyTests(unittest.TestCase):
@@ -114,41 +143,61 @@ class TelegramRenderTests(unittest.TestCase):
         self.assertNotIn("reply_markup", line_object)
         self.assertNotIn("keyboard", line_object)
 
-    def test_AC7_carousel_renders_html_summary_collapsed_details_and_url_buttons(self) -> None:
+    def test_AC1_carousel_renders_clickable_summary_links_and_collapsed_details_without_buttons(self) -> None:
         offers = (
             make_offer(),
             make_offer(
                 departure_date=date(2027, 2, 9),
                 return_date=date(2027, 2, 14),
                 total_price_twd=15000,
+                booking_url=(
+                    "https://www.google.com/travel/flights/search?tfs=second"
+                ),
             ),
         )
         message = compose_telegram(make_outcome(offers))[0]
         payload = message_payloads((message,))[0]
         self.assertEqual(payload["parse_mode"], "HTML")
         self.assertNotIn("flex", payload)
+        self.assertNotIn("reply_markup", payload)
         text = payload["text"]
         self.assertIn("<blockquote expandable>", text)
         self.assertEqual(text.count("<blockquote expandable>"), 2)
-        # Compact summary outside the collapsed block.
-        self.assertIn("2027-02-08｜台灣虎航｜來回總價 NT$16,780", text)
-        self.assertIn("2027-02-09｜台灣虎航｜來回總價 NT$15,000", text)
+        for offer in offers:
+            summary = (
+                f"{offer.departure_date.isoformat()}｜{offer.airline}｜"
+                f"來回總價 NT${offer.total_price_twd:,}"
+            )
+            anchor = f'<a href="{offer.booking_url}">{summary}</a>'
+            # The summary line itself is the clickable link, placed directly
+            # under the title and before the collapsed details.
+            self.assertIn(
+                f"✈️ 低價機票提醒\n{anchor}\n<blockquote expandable>",
+                text,
+            )
+            # The raw URL is only behind the link, not a separate visible line.
+            self.assertEqual(text.count(offer.booking_url), 1)
+            self.assertNotIn(f"\n{offer.booking_url}\n", text)
         # Route and full details are inside the expandable blockquote.
         for detail in ("TPE ⇄ FUK", "去程 08:30–12:00（3 小時 30 分）", "回程 2027-02-13"):
             self.assertIn(detail, text)
-        # Raw booking URL is no longer in the message body.
-        for offer in offers:
-            self.assertNotIn(offer.booking_url, text)
-        keyboard = payload["reply_markup"]["inline_keyboard"]
-        self.assertEqual(len(keyboard), 1)
-        self.assertEqual(len(keyboard[0]), 2)
-        for button, offer in zip(keyboard[0], offers):
-            self.assertEqual(button["url"], offer.booking_url)
-            self.assertEqual(
-                button["text"], f"查看 {offer.departure_date.isoformat()} 航班"
-            )
+        parser = _HtmlStructureParser()
+        parser.feed(text)
+        self.assertEqual(parser.tags.count("a"), 2)
+        self.assertEqual(
+            [href for href, _ in parser.anchors],
+            [offer.booking_url for offer in offers],
+        )
+        self.assertEqual(
+            [anchor_text for _, anchor_text in parser.anchors],
+            [
+                f"{offer.departure_date.isoformat()}｜{offer.airline}｜"
+                f"來回總價 NT${offer.total_price_twd:,}"
+                for offer in offers
+            ],
+        )
 
-    def test_AC7_failed_dates_annotation_stays_outside_blockquotes(self) -> None:
+    def test_AC2_failed_dates_annotation_stays_outside_blockquotes(self) -> None:
         message = CarouselMessage(
             offers=(make_offer(),),
             failed_dates=(date(2027, 2, 10), date(2027, 2, 11)),
@@ -158,39 +207,102 @@ class TelegramRenderTests(unittest.TestCase):
         self.assertTrue(text.endswith("⚠️ 部分日期查價失敗（2 天）"))
         self.assertIn("</blockquote>\n\n⚠️ 部分日期查價失敗（2 天）", text)
 
-    def test_AC8_inline_keyboard_groups_buttons_two_per_row(self) -> None:
-        for count, expected_rows in (
-            (1, [1]),
-            (2, [2]),
-            (5, [2, 2, 1]),
-            (8, [2, 2, 2, 2]),
-        ):
+    def test_AC2_each_offer_gets_its_own_summary_link_without_inline_buttons(self) -> None:
+        for count in (1, 2, 5, 8):
             with self.subTest(count=count):
                 offers = tuple(
                     make_offer(
                         departure_date=date(2027, 2, 8 + index),
                         return_date=date(2027, 2, 13 + index),
+                        booking_url=(
+                            "https://www.google.com/travel/flights/search"
+                            f"?tfs=offer{index}"
+                        ),
                     )
                     for index in range(count)
                 )
                 message = compose_telegram(make_outcome(offers))[0]
                 payload = message_payloads((message,))[0]
-                rows = payload["reply_markup"]["inline_keyboard"]
-                self.assertEqual([len(row) for row in rows], expected_rows)
-                flat = [button for row in rows for button in row]
+                self.assertNotIn("reply_markup", payload)
+                self.assertEqual(payload["text"].count("✈️ 低價機票提醒"), count)
+                parser = _HtmlStructureParser()
+                parser.feed(payload["text"])
+                self.assertEqual(parser.tags.count("a"), count)
                 self.assertEqual(
-                    [button["url"] for button in flat],
+                    [href for href, _ in parser.anchors],
                     [offer.booking_url for offer in offers],
                 )
-                self.assertTrue(all(row for row in rows))
 
-    def test_AC9_dynamic_text_is_html_escaped(self) -> None:
-        offer = make_offer(airline='Air & <Fun> "Quoted"')
+    def test_AC3_dynamic_text_and_href_are_html_escaped(self) -> None:
+        offer = make_offer(
+            airline='Air & <Fun> "Quoted" \'single\'',
+            booking_url=(
+                "https://www.google.com/travel/flights"
+                "?tfs=abc&hl=zh-TW&curr=TWD"
+            ),
+        )
         message = compose_telegram(make_outcome((offer,)))[0]
         payload = message_payloads((message,))[0]
         text = payload["text"]
-        self.assertIn('Air &amp; &lt;Fun&gt; &quot;Quoted&quot;', text)
+        self.assertIn(
+            'Air &amp; &lt;Fun&gt; &quot;Quoted&quot; &#x27;single&#x27;',
+            text,
+        )
         self.assertNotIn("<Fun>", text)
+        self.assertIn(
+            'href="https://www.google.com/travel/flights'
+            '?tfs=abc&amp;hl=zh-TW&amp;curr=TWD"',
+            text,
+        )
+        self.assertNotIn(
+            'href="https://www.google.com/travel/flights?tfs=abc&hl', text
+        )
+        parser = _HtmlStructureParser()
+        parser.feed(text)
+        self.assertEqual(parser.tags, ["a", "blockquote"])
+        self.assertEqual(
+            parser.anchors,
+            [
+                (
+                    "https://www.google.com/travel/flights"
+                    "?tfs=abc&hl=zh-TW&curr=TWD",
+                    '2027-02-08｜Air & <Fun> "Quoted" \'single\'｜'
+                    "來回總價 NT$16,780",
+                )
+            ],
+        )
+
+    def test_AC4_rendered_html_exactly_4096_is_kept_and_4097_is_dropped(self) -> None:
+        base = make_offer()
+        padding = TELEGRAM_MAX_TEXT_CHARS - len(offer_text(base))
+        self.assertGreater(padding, 0)
+        at_limit = make_offer(airline=base.airline + "航" * padding)
+        self.assertEqual(len(offer_text(at_limit)), TELEGRAM_MAX_TEXT_CHARS)
+        messages = compose_telegram(make_outcome((at_limit,)))
+        self.assertEqual(len(messages), 1)
+        self.assertIsInstance(messages[0], CarouselMessage)
+        payload = message_payloads(messages)[0]
+        self.assertEqual(len(payload["text"]), TELEGRAM_MAX_TEXT_CHARS)
+        self.assertIn(at_limit.booking_url, payload["text"])
+
+        over_limit = make_offer(airline=base.airline + "航" * (padding + 1))
+        self.assertEqual(
+            len(offer_text(over_limit)), TELEGRAM_MAX_TEXT_CHARS + 1
+        )
+        over_messages = compose_telegram(make_outcome((over_limit,)))
+        self.assertEqual(len(over_messages), 1)
+        self.assertIsInstance(over_messages[0], StatusMessage)
+        self.assertIn("已略過", over_messages[0].text)
+
+    def test_AC4_escaped_url_expansion_counts_toward_4096_limit(self) -> None:
+        raw_url = "https://example.com/?" + "&" * 1200
+        self.assertLessEqual(len(raw_url), TELEGRAM_MAX_TEXT_CHARS)
+        offer = make_offer(booking_url=raw_url)
+        self.assertGreater(len(offer_text(offer)), TELEGRAM_MAX_TEXT_CHARS)
+        messages = compose_telegram(make_outcome((offer,)))
+        self.assertEqual(len(messages), 1)
+        self.assertIsInstance(messages[0], StatusMessage)
+        self.assertIn("已略過", messages[0].text)
 
     def test_AC10_large_html_drops_tail_offers_to_stay_within_limit(self) -> None:
         offers = tuple(
@@ -467,6 +579,12 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
         payload = message_payloads((pushed,))[0]
         self.assertEqual(payload["parse_mode"], "HTML")
         self.assertIn("<blockquote expandable>", payload["text"])
+        self.assertIn(
+            f'<a href="{pushed.offers[0].booking_url}">'
+            "2027-02-08｜台灣虎航｜來回總價 NT$16,780</a>",
+            payload["text"],
+        )
+        self.assertNotIn("reply_markup", payload)
 
 
 class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
@@ -1775,9 +1893,11 @@ class MultiChannelDailyPushTests(unittest.IsolatedAsyncioTestCase):
             telegram_payload = message_payloads(telegram.push_requests[0][1])[0]
             self.assertEqual(telegram_payload["parse_mode"], "HTML")
             self.assertIn("<blockquote expandable>", telegram_payload["text"])
-            self.assertNotIn("https://www.google.com", telegram_payload["text"])
-            self.assertEqual(
-                len(telegram_payload["reply_markup"]["inline_keyboard"]), 1
+            self.assertNotIn("reply_markup", telegram_payload)
+            self.assertIn(
+                '<a href="https://www.google.com/travel/flights/search?tfs=test">'
+                "2027-02-08｜台灣虎航｜來回總價 NT$16,780</a>",
+                telegram_payload["text"],
             )
 
             line_payload = _message_objects(line.push_requests[0][1])[0]
@@ -1786,6 +1906,14 @@ class MultiChannelDailyPushTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 line_payload["quickReply"]["items"],
                 expected_line_command_quick_reply_items(),
+            )
+            line_action = line_payload["contents"]["contents"][0]["footer"][
+                "contents"
+            ][0]["action"]
+            self.assertEqual(line_action["type"], "uri")
+            self.assertEqual(line_action["label"], "查看 Google Flights")
+            self.assertTrue(
+                line_action["uri"].startswith("https://www.google.com/")
             )
         finally:
             store.close()
