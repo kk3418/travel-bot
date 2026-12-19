@@ -349,10 +349,14 @@ def _line_event_to_inbound(
     """Normalize a LINE webhook event into an ``InboundEvent``, or None to ignore.
 
     Silently ignores non-user events, non-allowlisted senders, non-text
-    messages, and duplicate webhook deliveries.
+    messages, malformed postbacks, and duplicate webhook deliveries.
     """
     event_type = event.get("type")
-    if not isinstance(event_type, str) or event_type not in {"message", "follow"}:
+    if not isinstance(event_type, str) or event_type not in {
+        "message",
+        "follow",
+        "postback",
+    }:
         return None
     source = event.get("source")
     if not isinstance(source, dict) or source.get("type") != "user":
@@ -362,11 +366,38 @@ def _line_event_to_inbound(
         return None
 
     event_id = event.get("webhookEventId")
+    message_text = ""
+    postback_data = ""
+    postback_date: date | None = None
     if event_type == "message":
         message = event.get("message")
         if not isinstance(message, dict) or message.get("type") != "text":
             return None
+        message_text = str(message.get("text", ""))
+        if not message_text.strip():
+            return None
         event_id = event_id or message.get("id")
+    elif event_type == "postback":
+        postback = event.get("postback")
+        if not isinstance(postback, dict):
+            return None
+        data = postback.get("data")
+        if not isinstance(data, str) or not data:
+            return None
+        params = postback.get("params")
+        if not isinstance(params, dict):
+            return None
+        raw_date = params.get("date")
+        if not isinstance(raw_date, str):
+            return None
+        try:
+            postback_date = parse_date_value(raw_date, field="date")
+        except SearchValidationError:
+            return None
+        if not isinstance(event_id, str) or not event_id:
+            return None
+        postback_data = data
+
     if isinstance(event_id, str) and event_id:
         if not store.claim_webhook_event(event_id, datetime.now(settings.timezone)):
             return None
@@ -381,8 +412,17 @@ def _line_event_to_inbound(
     target = ReplyTarget(reply_token, channel=LINE_CHANNEL)
     if event_type == "follow":
         return InboundEvent(recipient=recipient, target=target, kind="welcome")
-    text = str(message.get("text", ""))
-    return InboundEvent(recipient=recipient, target=target, kind="message", text=text)
+    if event_type == "postback":
+        return InboundEvent(
+            recipient=recipient,
+            target=target,
+            kind="postback",
+            postback_data=postback_data,
+            postback_date=postback_date,
+        )
+    return InboundEvent(
+        recipient=recipient, target=target, kind="message", text=message_text
+    )
 
 
 async def _handle_event(

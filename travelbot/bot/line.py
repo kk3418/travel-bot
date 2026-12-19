@@ -5,13 +5,19 @@ import hashlib
 import hmac
 import json
 import logging
+from datetime import date
 
 import httpx
 
 from ..models import FlightOffer, SearchOutcome
 from .base import ReplyTarget, TransportError
 from .commands import QUERY_BUTTON_LABEL, QUERY_COMMAND
-from .message import CarouselMessage, Message, StatusMessage
+from .message import (
+    CarouselMessage,
+    LineDatePickerAction,
+    Message,
+    StatusMessage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +29,10 @@ LINE_MAX_MESSAGE_OBJECTS = 5
 LINE_MAX_ALT_TEXT_UNITS = 1500
 LINE_MAX_FLEX_JSON_BYTES = 50 * 1024
 LINE_MAX_URI_CHARS = 10_000
+LINE_DATEPICKER_MAX_LABEL_UNITS = 20
+LINE_DATEPICKER_MAX_DATA_CHARS = 300
+LINE_DATEPICKER_MIN_DATE = date(1900, 1, 1)
+LINE_DATEPICKER_MAX_DATE = date(2100, 12, 31)
 # A single carousel carries at most this many ticket pages. A destination
 # with more deliverable combinations shows only its cheapest pages up to
 # this cap; the rest are not displayed.
@@ -263,19 +273,85 @@ def _line_alt_text(text: str) -> str:
     return text
 
 
-def _quick_reply() -> dict[str, object]:
-    return {
-        "items": [
+def _date_picker_action(action: LineDatePickerAction) -> dict[str, object]:
+    if action.mode != "date":
+        raise LineApiError("LINE date picker mode must be 'date'.")
+    if (
+        not isinstance(action.label, str)
+        or not action.label.strip()
+        or utf16_code_units(action.label) > LINE_DATEPICKER_MAX_LABEL_UNITS
+    ):
+        raise LineApiError(
+            "LINE date picker label must be 1-20 characters."
+        )
+    if (
+        not isinstance(action.data, str)
+        or not action.data
+        or len(action.data) > LINE_DATEPICKER_MAX_DATA_CHARS
+    ):
+        raise LineApiError(
+            "LINE date picker data must be 1-300 characters."
+        )
+    for value in (action.initial, action.min_date, action.max_date):
+        if value is not None and not (
+            LINE_DATEPICKER_MIN_DATE <= value <= LINE_DATEPICKER_MAX_DATE
+        ):
+            raise LineApiError(
+                "LINE date picker date is outside the supported range."
+            )
+    if (
+        action.min_date is not None
+        and action.max_date is not None
+        and action.min_date >= action.max_date
+    ):
+        raise LineApiError(
+            "LINE date picker max date must be after min date."
+        )
+    if action.initial is not None:
+        if action.min_date is not None and action.initial < action.min_date:
+            raise LineApiError(
+                "LINE date picker initial date must not be before min date."
+            )
+        if action.max_date is not None and action.initial > action.max_date:
+            raise LineApiError(
+                "LINE date picker initial date must not be after max date."
+            )
+    payload: dict[str, object] = {
+        "type": "datetimepicker",
+        "label": action.label,
+        "data": action.data,
+        "mode": action.mode,
+    }
+    if action.initial is not None:
+        payload["initial"] = action.initial.isoformat()
+    if action.min_date is not None:
+        payload["min"] = action.min_date.isoformat()
+    if action.max_date is not None:
+        payload["max"] = action.max_date.isoformat()
+    return payload
+
+
+def _quick_reply(
+    date_picker: LineDatePickerAction | None = None,
+) -> dict[str, object]:
+    items: list[dict[str, object]] = [
+        {
+            "type": "action",
+            "action": {
+                "type": "message",
+                "label": QUERY_BUTTON_LABEL,
+                "text": QUERY_COMMAND,
+            },
+        }
+    ]
+    if date_picker is not None:
+        items.append(
             {
                 "type": "action",
-                "action": {
-                    "type": "message",
-                    "label": QUERY_BUTTON_LABEL,
-                    "text": QUERY_COMMAND,
-                },
+                "action": _date_picker_action(date_picker),
             }
-        ]
-    }
+        )
+    return {"items": items}
 
 
 def _render_carousel(message: CarouselMessage) -> dict[str, object]:
@@ -295,7 +371,7 @@ def _message_object(message: Message) -> dict[str, object]:
         return {
             "type": "text",
             "text": _line_text(message.text),
-            "quickReply": _quick_reply(),
+            "quickReply": _quick_reply(message.line_date_picker),
         }
     if isinstance(message, CarouselMessage):
         carousel = _render_carousel(message)

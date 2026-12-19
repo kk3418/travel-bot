@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from typing import Mapping, Protocol
 
 from ..models import SearchOutcome
@@ -65,8 +66,10 @@ class InboundEvent:
 
     recipient: Recipient
     target: ReplyTarget
-    kind: str  # "message" | "welcome"
+    kind: str  # "message" | "welcome" | "postback"
     text: str = ""
+    postback_data: str = ""
+    postback_date: date | None = None
 
 
 class ChatTransport(Protocol):
