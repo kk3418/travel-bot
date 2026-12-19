@@ -438,6 +438,112 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             self.store,
         )
 
+    async def _post_signed_events(self, events: list[dict]) -> httpx.Response:
+        secret = self.settings.line_channel_secret
+        body = json.dumps({"events": events}, ensure_ascii=False).encode()
+        signature = base64.b64encode(
+            hmac.new(secret.encode(), body, hashlib.sha256).digest()
+        ).decode()
+        return await self.client.post(
+            "/webhook",
+            content=body,
+            headers={
+                "x-line-signature": signature,
+                "content-type": "application/json",
+            },
+        )
+
+    async def _wait_for_replies(self, count: int) -> None:
+        for _ in range(100):
+            if len(self.line.reply_requests) >= count:
+                return
+            await asyncio.sleep(0)
+        self.fail(f"expected at least {count} LINE replies")
+
+    async def test_line_date_picker_postbacks_round_trip_through_signed_webhook(
+        self,
+    ) -> None:
+        provider = FakeFlightProvider()
+        self.app.state.service.provider = provider
+        await self._send_command("dates-start", "U-allowed", "/日期")
+        self.assertEqual(len(self.line.reply_requests), 1)
+        prompt = _message_objects(self.line.reply_requests[0][1])[0]
+        start_action = prompt["quickReply"]["items"][1]["action"]
+        self.assertEqual(start_action["type"], "datetimepicker")
+        self.assertEqual(start_action["mode"], "date")
+
+        start_event = {
+            "type": "postback",
+            "webhookEventId": "pb-start",
+            "replyToken": "pb-start-reply",
+            "source": {"type": "user", "userId": "U-allowed"},
+            "postback": {
+                "data": start_action["data"],
+                "params": {"date": "2027-02-08"},
+            },
+        }
+        response = await self._post_signed_events([start_event])
+        self.assertEqual(response.status_code, 200)
+        await self._wait_for_replies(2)
+        self.assertEqual(self.line.reply_requests[1][0], "pb-start-reply")
+        end_prompt = _message_objects(self.line.reply_requests[1][1])[0]
+        end_action = end_prompt["quickReply"]["items"][1]["action"]
+        self.assertEqual(end_action["data"], "line_settings:dates_end")
+        self.assertEqual(end_action["min"], "2027-02-08")
+        self.assertEqual(end_action["max"], "2027-02-21")
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-allowed"),
+            UserSearchSettings(),
+        )
+
+        end_event = {
+            "type": "postback",
+            "webhookEventId": "pb-end",
+            "replyToken": "pb-end-reply",
+            "source": {"type": "user", "userId": "U-allowed"},
+            "postback": {
+                "data": end_action["data"],
+                "params": {"date": "2027-02-21"},
+            },
+        }
+        response = await self._post_signed_events([end_event])
+        self.assertEqual(response.status_code, 200)
+        await self._wait_for_replies(3)
+        self.assertEqual(self.line.reply_requests[2][0], "pb-end-reply")
+        settings = self.store.get_user_search_settings("line:U-allowed")
+        self.assertEqual(
+            (settings.date_start, settings.date_end),
+            (date(2027, 2, 8), date(2027, 2, 21)),
+        )
+        self.assertEqual(
+            self.line.reply_requests[2][1][0].text,
+            "已將搜索日期設為 2027-02-08～2027-02-21（共 14 天）。",
+        )
+
+        response = await self._post_signed_events([end_event])
+        self.assertEqual(response.status_code, 200)
+        for _ in range(20):
+            await asyncio.sleep(0)
+        self.assertEqual(len(self.line.reply_requests), 3)
+
+        stale_event = {
+            "type": "postback",
+            "webhookEventId": "pb-stale",
+            "replyToken": "pb-stale-reply",
+            "source": {"type": "user", "userId": "U-allowed"},
+            "postback": {
+                "data": start_action["data"],
+                "params": {"date": "2027-03-01"},
+            },
+        }
+        response = await self._post_signed_events([stale_event])
+        self.assertEqual(response.status_code, 200)
+        for _ in range(20):
+            await asyncio.sleep(0)
+        self.assertEqual(len(self.line.reply_requests), 3)
+        self.assertEqual(provider.plans, [])
+        self.assertEqual(self.store.search_count(NOW.date()), 0)
+
     async def test_AC1_slash_commands_set_get_and_reset_through_webhook(self) -> None:
         provider = FakeFlightProvider()
         self.app.state.service.provider = provider

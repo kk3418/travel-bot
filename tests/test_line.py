@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import unittest
+from datetime import date
 
 import httpx
 
@@ -14,10 +15,15 @@ from travelbot.bot.line import (
     LineApiError,
     _line_alt_text,
     _line_text,
+    _message_objects,
     flex_payload_fits,
     verify_signature,
 )
-from travelbot.bot.message import CarouselMessage, StatusMessage
+from travelbot.bot.message import (
+    CarouselMessage,
+    LineDatePickerAction,
+    StatusMessage,
+)
 
 from tests.helpers import FakeLineClient, make_offer
 
@@ -194,6 +200,139 @@ class LineRenderLimitTests(unittest.TestCase):
             ],
         }
         self.assertFalse(flex_payload_fits(oversized))
+
+
+class LineDatePickerRenderTests(unittest.TestCase):
+    def _render(self, action: LineDatePickerAction) -> dict:
+        return _message_objects(
+            (
+                StatusMessage(
+                    "目前搜索日期：2027-02-01～2027-02-14（共 14 天）。\n"
+                    "請選擇或回覆開始日期（YYYY-MM-DD）。",
+                    line_date_picker=action,
+                ),
+            )
+        )[0]
+
+    def test_start_date_picker_appends_datetimepicker_quick_reply_action(
+        self,
+    ) -> None:
+        payload = self._render(
+            LineDatePickerAction(
+                label="選擇開始日期",
+                data="line_settings:dates_start",
+            )
+        )
+        self.assertEqual(payload["type"], "text")
+        self.assertEqual(
+            payload["quickReply"]["items"],
+            [
+                {
+                    "type": "action",
+                    "action": {
+                        "type": "message",
+                        "label": "立即查詢",
+                        "text": "/查詢",
+                    },
+                },
+                {
+                    "type": "action",
+                    "action": {
+                        "type": "datetimepicker",
+                        "label": "選擇開始日期",
+                        "data": "line_settings:dates_start",
+                        "mode": "date",
+                    },
+                },
+            ],
+        )
+
+    def test_end_date_picker_serializes_initial_min_and_max_dates(self) -> None:
+        payload = self._render(
+            LineDatePickerAction(
+                label="選擇結束日期",
+                data="line_settings:dates_end",
+                initial=date(2027, 2, 8),
+                min_date=date(2027, 2, 8),
+                max_date=date(2027, 2, 21),
+            )
+        )
+        action = payload["quickReply"]["items"][1]["action"]
+        self.assertEqual(
+            action,
+            {
+                "type": "datetimepicker",
+                "label": "選擇結束日期",
+                "data": "line_settings:dates_end",
+                "mode": "date",
+                "initial": "2027-02-08",
+                "min": "2027-02-08",
+                "max": "2027-02-21",
+            },
+        )
+
+    def test_invalid_line_date_picker_actions_fail_closed(self) -> None:
+        invalid_actions = (
+            LineDatePickerAction(label="", data="data"),
+            LineDatePickerAction(label="選" * 21, data="data"),
+            LineDatePickerAction(label="選擇日期", data=""),
+            LineDatePickerAction(label="選擇日期", data="x" * 301),
+            LineDatePickerAction(label="選擇日期", data="data", mode="datetime"),
+            LineDatePickerAction(
+                label="選擇日期",
+                data="data",
+                min_date=date(1899, 12, 31),
+            ),
+            LineDatePickerAction(
+                label="選擇日期",
+                data="data",
+                max_date=date(2101, 1, 1),
+            ),
+            LineDatePickerAction(
+                label="選擇日期",
+                data="data",
+                min_date=date(2027, 2, 10),
+                max_date=date(2027, 2, 10),
+            ),
+            LineDatePickerAction(
+                label="選擇日期",
+                data="data",
+                min_date=date(2027, 2, 11),
+                max_date=date(2027, 2, 10),
+            ),
+            LineDatePickerAction(
+                label="選擇日期",
+                data="data",
+                initial=date(2027, 2, 7),
+                min_date=date(2027, 2, 8),
+            ),
+            LineDatePickerAction(
+                label="選擇日期",
+                data="data",
+                initial=date(2027, 2, 22),
+                max_date=date(2027, 2, 21),
+            ),
+        )
+        for action in invalid_actions:
+            with self.subTest(action=action):
+                with self.assertRaises(LineApiError):
+                    self._render(action)
+
+    def test_status_message_without_picker_keeps_existing_quick_reply(self) -> None:
+        payload = _message_objects((StatusMessage("查詢中"),))[0]
+        self.assertEqual(
+            payload["quickReply"]["items"],
+            [
+                {
+                    "type": "action",
+                    "action": {
+                        "type": "message",
+                        "label": "立即查詢",
+                        "text": "/查詢",
+                    },
+                }
+            ],
+        )
 
 
 class FakeLineClientLimitTests(unittest.IsolatedAsyncioTestCase):

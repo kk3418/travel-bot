@@ -16,7 +16,12 @@ from .bot.base import (
     TransportRouter,
 )
 from .bot.commands import CommandError, SlashCommand, parse_slash_command
-from .bot.message import CarouselMessage, Message, StatusMessage
+from .bot.message import (
+    CarouselMessage,
+    LineDatePickerAction,
+    Message,
+    StatusMessage,
+)
 from .config import (
     MAX_DATE_RANGE_DAYS,
     MAX_TRIP_DAYS,
@@ -88,10 +93,22 @@ TELEGRAM_DATES_END_PROMPT_TEMPLATE = (
     "請選擇或回覆結束日期（YYYY-MM-DD，最多 {max_days} 天）。"
 )
 _TELEGRAM_REMOVE_KEYBOARD: dict[str, object] = {"remove_keyboard": True}
+_LINE_INTERACTIVE_MIN_DATE = date(1900, 1, 1)
+_LINE_INTERACTIVE_MAX_START_DATE = date(2100, 12, 18)
+_LINE_DATES_START_PICKER_DATA = "line_settings:dates_start"
+_LINE_DATES_END_PICKER_DATA = "line_settings:dates_end"
+_LINE_DATES_START_PICKER_LABEL = "選擇開始日期"
+_LINE_DATES_END_PICKER_LABEL = "選擇結束日期"
 
 
 @dataclass(frozen=True)
 class _PendingTelegramSetting:
+    action: str
+    date_start: date | None = None
+
+
+@dataclass(frozen=True)
+class _PendingLineSetting:
     action: str
     date_start: date | None = None
 
@@ -140,6 +157,7 @@ class TravelBotService:
         self._cache: dict[tuple[object, ...], SearchOutcome] = {}
         self._skip_log_dates: dict[str, date] = {}
         self._pending_telegram_settings: dict[str, _PendingTelegramSetting] = {}
+        self._pending_line_settings: dict[str, _PendingLineSetting] = {}
 
     def now(self) -> datetime:
         current = self._clock()
@@ -435,6 +453,13 @@ class TravelBotService:
                 target, recipient, action
             )
             return
+        if recipient.channel == LINE_CHANNEL and action in {
+            "get_destination",
+            "get_trip_days",
+            "get_dates",
+        }:
+            await self._start_line_setting_prompt(target, recipient, action)
+            return
         try:
             today = self.now().date()
             if action == "reset":
@@ -727,6 +752,222 @@ class TravelBotService:
             message = str(error)
         await self._reply_telegram_status(target, message, reply_markup)
 
+    async def _reply_line_status(
+        self,
+        target: ReplyTarget,
+        text: str,
+        line_date_picker: LineDatePickerAction | None = None,
+    ) -> bool:
+        try:
+            await self.transport.reply(
+                target,
+                (
+                    StatusMessage(
+                        text, line_date_picker=line_date_picker
+                    ),
+                ),
+            )
+            return True
+        except TransportError:
+            logger.warning("LINE setting reply failed.", exc_info=True)
+            return False
+
+    async def _start_line_setting_prompt(
+        self,
+        target: ReplyTarget,
+        recipient: Recipient,
+        action: str,
+    ) -> None:
+        key = recipient.key
+        today = self.now().date()
+        criteria = self.effective_criteria(recipient, today=today)
+        line_date_picker: LineDatePickerAction | None = None
+        if action == "get_destination":
+            pending = _PendingLineSetting("destination")
+            message = TELEGRAM_DESTINATION_PROMPT_TEMPLATE.format(
+                destination=criteria.destination,
+                origin=criteria.origin,
+            )
+        elif action == "get_trip_days":
+            pending = _PendingLineSetting("trip_days")
+            max_days = min(MAX_TRIP_DAYS, criteria.search_days)
+            message = TELEGRAM_TRIP_DAYS_PROMPT_TEMPLATE.format(
+                trip_days=criteria.trip_days,
+                nights=criteria.trip_days - 1,
+                min_days=MIN_TRIP_DAYS,
+                max_days=max_days,
+            )
+        elif action == "get_dates":
+            pending = _PendingLineSetting("dates_start")
+            message = TELEGRAM_DATES_START_PROMPT_TEMPLATE.format(
+                date_start=criteria.date_start.isoformat(),
+                date_end=criteria.date_end.isoformat(),
+                search_days=criteria.search_days,
+            )
+            line_date_picker = LineDatePickerAction(
+                label=_LINE_DATES_START_PICKER_LABEL,
+                data=_LINE_DATES_START_PICKER_DATA,
+            )
+        else:
+            raise ValueError(f"Unknown LINE setting action: {action}")
+        self._pending_line_settings[key] = pending
+        delivered = await self._reply_line_status(
+            target, message, line_date_picker
+        )
+        if not delivered and self._pending_line_settings.get(key) is pending:
+            self._pending_line_settings.pop(key, None)
+
+    async def _handle_pending_line_setting(
+        self,
+        target: ReplyTarget,
+        recipient: Recipient,
+        pending: _PendingLineSetting,
+        *,
+        text: str | None = None,
+        postback_date: date | None = None,
+    ) -> None:
+        key = recipient.key
+        today = self.now().date()
+        try:
+            if pending.action == "destination":
+                self._pending_line_settings.pop(key, None)
+                current_settings = self.store.get_user_search_settings(key)
+                baseline = repair_user_settings(
+                    self.settings, current_settings, today=today
+                )
+                destination = normalize_destination(
+                    text or "", origin=self.settings.origin
+                )
+                candidate = replace(baseline, destination=destination)
+                criteria = resolve_criteria(
+                    self.settings, candidate, today=today
+                )
+                self.store.save_user_search_settings(
+                    key, candidate, self.now()
+                )
+                message = (
+                    f"已將旅遊目的地設為 {criteria.destination}"
+                    f"（{criteria.origin} ⇄ {criteria.destination}）。"
+                )
+            elif pending.action == "trip_days":
+                self._pending_line_settings.pop(key, None)
+                current_settings = self.store.get_user_search_settings(key)
+                baseline = repair_user_settings(
+                    self.settings, current_settings, today=today
+                )
+                trip_days = parse_trip_days_value(text or "")
+                candidate = replace(baseline, trip_days=trip_days)
+                criteria = resolve_criteria(
+                    self.settings, candidate, today=today
+                )
+                self.store.save_user_search_settings(
+                    key, candidate, self.now()
+                )
+                message = (
+                    f"已將旅遊天數設為 {criteria.trip_days} 天"
+                    f"（{criteria.trip_days} 天 {criteria.trip_days - 1} 夜）。"
+                )
+            elif pending.action == "dates_start":
+                start = (
+                    postback_date
+                    if postback_date is not None
+                    else parse_date_value(text or "", field="date_start")
+                )
+                if not (
+                    _LINE_INTERACTIVE_MIN_DATE
+                    <= start
+                    <= _LINE_INTERACTIVE_MAX_START_DATE
+                ):
+                    raise SearchValidationError(
+                        "日期超出可選範圍。", field="date_start"
+                    )
+                next_pending = _PendingLineSetting(
+                    "dates_end", date_start=start
+                )
+                self._pending_line_settings[key] = next_pending
+                message = TELEGRAM_DATES_END_PROMPT_TEMPLATE.format(
+                    date_start=start.isoformat(),
+                    max_days=MAX_DATE_RANGE_DAYS,
+                )
+                line_date_picker = LineDatePickerAction(
+                    label=_LINE_DATES_END_PICKER_LABEL,
+                    data=_LINE_DATES_END_PICKER_DATA,
+                    initial=start,
+                    min_date=start,
+                    max_date=start
+                    + timedelta(days=MAX_DATE_RANGE_DAYS - 1),
+                )
+                delivered = await self._reply_line_status(
+                    target, message, line_date_picker
+                )
+                if (
+                    not delivered
+                    and self._pending_line_settings.get(key) is next_pending
+                ):
+                    self._pending_line_settings.pop(key, None)
+                return
+            elif pending.action == "dates_end":
+                self._pending_line_settings.pop(key, None)
+                end = (
+                    postback_date
+                    if postback_date is not None
+                    else parse_date_value(text or "", field="date_end")
+                )
+                if pending.date_start is None:
+                    raise ValueError("Missing start date for pending dates.")
+                current_settings = self.store.get_user_search_settings(key)
+                baseline = repair_user_settings(
+                    self.settings, current_settings, today=today
+                )
+                candidate = replace(
+                    baseline,
+                    date_start=pending.date_start,
+                    date_end=end,
+                )
+                criteria = resolve_criteria(
+                    self.settings, candidate, today=today
+                )
+                self.store.save_user_search_settings(
+                    key, candidate, self.now()
+                )
+                message = (
+                    f"已將搜索日期設為 {criteria.date_start.isoformat()}～"
+                    f"{criteria.date_end.isoformat()}"
+                    f"（共 {criteria.search_days} 天）。"
+                )
+            else:
+                raise ValueError(
+                    f"Unknown pending LINE setting: {pending.action}"
+                )
+        except SearchValidationError as error:
+            self._pending_line_settings.pop(key, None)
+            message = str(error)
+        await self._reply_line_status(target, message)
+
+    async def _handle_line_postback(
+        self,
+        target: ReplyTarget,
+        recipient: Recipient,
+        event: InboundEvent,
+    ) -> None:
+        key = recipient.key
+        pending = self._pending_line_settings.get(key)
+        if pending is None or event.postback_date is None:
+            return
+        if (
+            pending.action == "dates_start"
+            and event.postback_data == _LINE_DATES_START_PICKER_DATA
+        ) or (
+            pending.action == "dates_end"
+            and event.postback_data == _LINE_DATES_END_PICKER_DATA
+        ):
+            await self._handle_pending_line_setting(
+                target,
+                recipient,
+                pending,
+                postback_date=event.postback_date,
+            )
+
     async def handle_follow(self, target: ReplyTarget) -> None:
         template = (
             TELEGRAM_WELCOME_MESSAGE_TEMPLATE
@@ -745,10 +986,22 @@ class TravelBotService:
     async def handle_inbound(self, event: InboundEvent) -> None:
         """Dispatch a normalized inbound event through the shared pipeline."""
         is_telegram = event.recipient.channel == TELEGRAM_CHANNEL
+        is_line = event.recipient.channel == LINE_CHANNEL
         if event.kind == "welcome":
             if is_telegram:
                 self._pending_telegram_settings.pop(event.recipient.key, None)
+            elif is_line:
+                self._pending_line_settings.pop(event.recipient.key, None)
             await self.handle_follow(event.target)
+            return
+        if event.kind == "postback":
+            if is_line:
+                try:
+                    await self._handle_line_postback(
+                        event.target, event.recipient, event
+                    )
+                except Exception:
+                    logger.exception("Could not process LINE postback.")
             return
         stripped = event.text.strip()
         if is_telegram and stripped:
@@ -766,6 +1019,26 @@ class TravelBotService:
                     except Exception:
                         logger.exception(
                             "Could not process pending Telegram setting."
+                        )
+                    return
+        if is_line and stripped:
+            if stripped.startswith("/"):
+                self._pending_line_settings.pop(event.recipient.key, None)
+            else:
+                pending = self._pending_line_settings.get(
+                    event.recipient.key
+                )
+                if pending is not None:
+                    try:
+                        await self._handle_pending_line_setting(
+                            event.target,
+                            event.recipient,
+                            pending,
+                            text=stripped,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Could not process pending LINE setting."
                         )
                     return
         try:
