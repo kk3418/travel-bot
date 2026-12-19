@@ -476,6 +476,13 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
     async def test_AC1_AC3_help_command_shows_welcome_and_cancels_pending(
         self,
     ) -> None:
+        saved_settings = UserSearchSettings(
+            destination="KIX",
+            trip_days=8,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 21),
+        )
+        self.store.save_user_search_settings("line:U-1", saved_settings, CLOCK)
         await self.service.handle_inbound(self._line_event("/destination"))
         self.assertEqual(len(self.line.replies), 1)
 
@@ -500,7 +507,7 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.line.replies), reply_count)
         self.assertEqual(
             self.store.get_user_search_settings("line:U-1"),
-            UserSearchSettings(),
+            saved_settings,
         )
 
         await self.service.handle_inbound(self._line_event(kind="welcome"))
@@ -509,6 +516,10 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         await self.service.handle_inbound(self._line_event("/help extra"))
         self.assertEqual(
             self._last_line_message().text, HELP_USAGE_MESSAGE
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"),
+            saved_settings,
         )
         self.assertEqual(self.provider.plans, [])
         self.assertEqual(self.store.search_count(CLOCK.date()), 0)

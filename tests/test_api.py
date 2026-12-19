@@ -690,6 +690,15 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_AC3_help_command_replies_welcome_through_webhook(self) -> None:
         provider = FakeFlightProvider()
         self.app.state.service.provider = provider
+        saved_settings = UserSearchSettings(
+            destination="KIX",
+            trip_days=8,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 21),
+        )
+        self.store.save_user_search_settings(
+            "line:U-allowed", saved_settings, NOW
+        )
         await self._send_command("help", "U-allowed", "/help")
         self.assertEqual(len(self.line.reply_requests), 1)
         message = self.line.reply_requests[0][1][0]
@@ -704,7 +713,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             self.store.get_user_search_settings("line:U-allowed"),
-            UserSearchSettings(),
+            saved_settings,
         )
         self.assertEqual(provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
