@@ -79,7 +79,7 @@ TELEGRAM_BOT_TOKEN=123456:ABC-DEF...
 - 啟動 polling 時自動呼叫 `setMyCommands` 註冊 6 個英文指令與繁中描述的選單（輸入 `/` 或按選單可點選），失敗只記 warning、不影響 polling；群組指令 `@botname` 後綴自動剝除；舊中文 slash 與未知指令（含 `/help`）靜默。
 - 不帶參數的設定指令為互動式（同訊息帶參數如 `/destination FUK`、`/days 6`、`/dates 2027-02-08 2027-02-21` 仍直接設定）：
   - `/destination`、`/days`：回覆目前有效值與輸入格式（`/days` 顯示目前搜索天數允許的整數範圍）並附 `ForceReply`；下一則訊息視為輸入，成功更新、失敗回錯誤並清除待填。
-  - `/dates`：先以 Reply keyboard 顯示明天起 14 天的開始日按鈕，選定或手動輸入後再顯示開始日起 14 天的結束日按鈕；結束日驗證成功才寫入，成功／失敗皆清待填並移除鍵盤（入口提示前已選日期期間的 slash 取消不額外移除鍵盤，為已知限制）。Telegram Bot API 的 `reply_markup` 沒有原生下拉選單或日期選擇器；Widgets 只支援按鈕（`select`／`input` 被移除）、Rich Messages 也沒有 `select`（2026-12-19 查證 Bot API 10.5 官方文件：`sendMessage`、`KeyboardButton`／`InlineKeyboardButton`、Rich Messages 見 https://core.telegram.org/bots/api ，Widgets 見 https://core.telegram.org/bots/widgets ），因此日期選擇維持日期按鈕鍵盤＋手動輸入。
+  - `/dates`：先以 Reply keyboard 顯示明天起 14 天的開始日按鈕，選定或手動輸入後再顯示開始日起 14 天的結束日按鈕；結束日驗證成功才寫入，成功／失敗皆清待填並移除鍵盤（入口提示前已選日期期間的 slash 取消不額外移除鍵盤，為已知限制）。Telegram Bot API 的 `reply_markup` 沒有原生下拉選單或日期選擇器；Widgets 只支援按鈕（`select`／`input` 被移除）、Rich Messages 也沒有 `select`（2026-12-19 查證 Bot API 10.5 官方文件：`sendMessage`、`KeyboardButton`／`InlineKeyboardButton`、Rich Messages 見 https://core.telegram.org/bots/api、Widgets 見 https://core.telegram.org/bots/widgets），因此日期選擇維持日期按鈕鍵盤＋手動輸入。
   - 待填規則與 LINE 相同（每 chat 一筆、記憶體、slash 取消、失敗清除）；項目按鈕與 Telegram ForceReply 皆為 Telegram 專用，不會出現在 LINE。
   - Telegram 用戶端不支援由 bot 把指令自動填入原本訊息輸入框；點選選單指令或訊息內的 `/query` 等指令文字仍會立即送出（平台行為）。
 - 呈現：查詢結果與每日推播的每筆結果為精簡摘要（出發日、航空公司、來回總價），摘要行本身為訊息內可點連結（`parse_mode="HTML"` 的 `<a href="…">`，連到該筆 booking URL），明細（航線、去程時間／時長、回程日）收在 `<blockquote expandable>` 預設收合；不另外顯示原始 URL，也不附 inline URL 按鈕（前 8 筆皆比照）。狀態訊息一般為純文字；Telegram 沒有 LINE quick reply 或 inline callback 指令按鈕。
