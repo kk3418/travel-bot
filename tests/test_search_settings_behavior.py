@@ -223,10 +223,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
     async def test_AC2_AC3_AC4_commands_cache_and_restart_persistence(
         self,
     ) -> None:
-        settings = make_settings(
-            self.root,
-            line_allowed_user_ids=("U-a", "U-b"),
-        )
+        settings = make_settings(self.root)
         provider = SearchSettingsProvider()
         line = FakeLineClient()
         app, client = await self._launch(settings, provider, line)
@@ -299,10 +296,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider2.plans[-1].destination, "FUK")
 
     async def test_AC5_AC6_daily_push_groups_and_failure_isolation(self) -> None:
-        settings = make_settings(
-            self.root,
-            line_allowed_user_ids=("U-a", "U-b", "U-c"),
-        )
+        settings = make_settings(self.root)
         provider = SearchSettingsProvider()
         line = FakeLineClient()
         app, client = await self._launch(settings, provider, line)
@@ -341,15 +335,13 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
         failure_root = self.root / "failure"
         failure_root.mkdir()
-        failing_settings = make_settings(
-            failure_root,
-            line_allowed_user_ids=("U-a", "U-b"),
-        )
+        failing_settings = make_settings(failure_root)
         failing_provider = SearchSettingsProvider(fail_trip_days=6)
         failing_line = FakeLineClient()
         app2, client2 = await self._launch(
             failing_settings, failing_provider, failing_line
         )
+        app2.state.store.register_recipient("line", "U-b", NOW)
         await self._command(
             client2, failing_settings, failing_line, "U-a", "/days 8"
         )
@@ -362,10 +354,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
     async def test_AC1_AC8_per_user_destination_dates_and_daily_grouping(
         self,
     ) -> None:
-        settings = make_settings(
-            self.root,
-            line_allowed_user_ids=("U-a", "U-b", "U-c"),
-        )
+        settings = make_settings(self.root)
         provider = SearchSettingsProvider()
         line = FakeLineClient()
         app, client = await self._launch(settings, provider, line)
@@ -421,7 +410,6 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
     async def test_AC7_AC8_AC9_ack_order_failure_and_direct_statuses(self) -> None:
         settings = make_settings(
             self.root,
-            line_allowed_user_ids=("U-a",),
             daily_search_limit=1,
         )
         provider = BlockingProvider()
@@ -484,10 +472,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         # ACK reply failure logs a warning and still pushes the result.
         failure_root = self.root / "ack-failure"
         failure_root.mkdir()
-        failure_settings = make_settings(
-            failure_root,
-            line_allowed_user_ids=("U-a",),
-        )
+        failure_settings = make_settings(failure_root)
         failure_line = FakeLineClient()
         failure_line.fail_reply_request_at = 1
         failure_provider = SearchSettingsProvider()

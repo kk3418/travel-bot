@@ -9,7 +9,8 @@ from travelbot.bot.base import LINE_CHANNEL, Recipient, ReplyTarget, TransportRo
 from travelbot.bot.line import LineApiError, _message_objects, compose_carousel
 from travelbot.bot.message import CarouselMessage, Message, StatusMessage
 from travelbot.bot.telegram import TelegramApiError, compose_telegram, message_payloads
-from travelbot.config import Settings
+from travelbot.config import RateLimitSettings, Settings
+from travelbot.store import NotificationStore
 from travelbot.models import (
     DateSearchResult,
     FlightOffer,
@@ -26,10 +27,12 @@ def make_settings(
     trip_days: int = 6,
     airlines: tuple[str, ...] = ("CI", "BR", "JL", "CX", "JX", "IT"),
     daily_search_limit: int = 10,
-    line_allowed_user_ids: tuple[str, ...] = ("U-allowed",),
     telegram_bot_token: str = "",
-    telegram_allowed_chat_ids: tuple[str, ...] = (),
     query_token: str = "",
+    legacy_line_user_ids: tuple[str, ...] = (),
+    legacy_telegram_chat_ids: tuple[str, ...] = (),
+    rate_limit_max_queries: int = 10,
+    rate_limit_window_minutes: int = 60,
 ) -> Settings:
     return Settings(
         root=root,
@@ -43,15 +46,33 @@ def make_settings(
         state_path=root / "state.sqlite3",
         line_channel_secret="test-channel-secret",
         line_channel_access_token="test-token",
-        line_allowed_user_ids=line_allowed_user_ids,
         telegram_bot_token=telegram_bot_token,
-        telegram_allowed_chat_ids=telegram_allowed_chat_ids,
         query_token=query_token,
+        legacy_line_user_ids=legacy_line_user_ids,
+        legacy_telegram_chat_ids=legacy_telegram_chat_ids,
+        rate_limit=RateLimitSettings(
+            max_queries=rate_limit_max_queries,
+            window_minutes=rate_limit_window_minutes,
+        ),
     )
 
 
 def line_recipient(user_id: str) -> Recipient:
     return Recipient(LINE_CHANNEL, user_id)
+
+
+def register_recipients(
+    store: NotificationStore,
+    *,
+    line: tuple[str, ...] = (),
+    telegram: tuple[str, ...] = (),
+    now: datetime,
+) -> None:
+    """Seed the SQLite recipient registry directly (bypassing webhook events)."""
+    for user_id in line:
+        store.register_recipient("line", user_id, now)
+    for chat_id in telegram:
+        store.register_recipient("telegram", chat_id, now)
 
 
 def line_router(line: "FakeLineClient") -> TransportRouter:

@@ -38,6 +38,7 @@ from .scheduler import DailyScheduler
 from .service import (
     GLOBAL_ERROR_MESSAGE,
     QUOTA_EXHAUSTED_MESSAGE,
+    RATE_LIMITED_MESSAGE,
     SOURCE_UNCONFIGURED_MESSAGE,
     TravelBotService,
 )
@@ -52,6 +53,7 @@ QUERY_TOKEN_UNCONFIGURED_MESSAGE = (
 QUERY_NO_RESULTS_MESSAGE = "查無符合條件的機票。"
 QUERY_STATUS_MESSAGES = {
     "quota_exhausted": QUOTA_EXHAUSTED_MESSAGE,
+    "rate_limited": RATE_LIMITED_MESSAGE,
     "unconfigured": SOURCE_UNCONFIGURED_MESSAGE,
     "no_results": QUERY_NO_RESULTS_MESSAGE,
     "error": GLOBAL_ERROR_MESSAGE,
@@ -230,10 +232,20 @@ def create_app(
 
         try:
             outcome = await service.search(
-                manual=True, criteria_factory=criteria_factory
+                manual=True,
+                criteria_factory=criteria_factory,
+                enforce_rate_limit=True,
             )
         except SearchValidationError as error:
             return _invalid_query_parameters_response(error)
+        if outcome.status == "rate_limited":
+            return JSONResponse(
+                {
+                    "error": "rate_limited",
+                    "message": RATE_LIMITED_MESSAGE,
+                },
+                status_code=429,
+            )
         return JSONResponse(_serialize_outcome(outcome))
 
     return app
@@ -348,13 +360,15 @@ def _line_event_to_inbound(
 ) -> InboundEvent | None:
     """Normalize a LINE webhook event into an ``InboundEvent``, or None to ignore.
 
-    Silently ignores non-user events, non-allowlisted senders, non-text
-    messages, malformed postbacks, and duplicate webhook deliveries.
+    Accepts any one-to-one user event (message, follow, unfollow, postback).
+    Silently ignores non-user events, empty user ids, non-text messages,
+    malformed postbacks, and duplicate webhook deliveries.
     """
     event_type = event.get("type")
     if not isinstance(event_type, str) or event_type not in {
         "message",
         "follow",
+        "unfollow",
         "postback",
     }:
         return None
@@ -362,7 +376,7 @@ def _line_event_to_inbound(
     if not isinstance(source, dict) or source.get("type") != "user":
         return None
     sender_id = source.get("userId", "")
-    if not isinstance(sender_id, str) or sender_id not in settings.line_allowed_user_ids:
+    if not isinstance(sender_id, str) or not sender_id.strip():
         return None
 
     event_id = event.get("webhookEventId")
@@ -398,20 +412,31 @@ def _line_event_to_inbound(
             return None
         postback_data = data
 
+    reply_token = event.get("replyToken")
+    has_reply_token = isinstance(reply_token, str) and bool(reply_token)
+    target: ReplyTarget | None = None
+    if event_type in {"follow", "unfollow"}:
+        if has_reply_token:
+            target = ReplyTarget(reply_token, channel=LINE_CHANNEL)
+    else:
+        # Message and postback events are only usable with a reply token;
+        # reject them before consuming their webhookEventId.
+        if not has_reply_token:
+            return None
+        target = ReplyTarget(reply_token, channel=LINE_CHANNEL)
+
     if isinstance(event_id, str) and event_id:
         if not store.claim_webhook_event(event_id, datetime.now(settings.timezone)):
             return None
-
-    reply_token = event.get("replyToken")
-    if not isinstance(reply_token, str) or not reply_token:
-        if event_type == "follow":
-            logger.warning("Follow event has no reply token; skipping welcome.")
-        return None
+    if event_type == "follow" and not has_reply_token:
+        logger.warning("Follow event has no reply token; skipping welcome.")
 
     recipient = Recipient(LINE_CHANNEL, sender_id)
-    target = ReplyTarget(reply_token, channel=LINE_CHANNEL)
     if event_type == "follow":
         return InboundEvent(recipient=recipient, target=target, kind="welcome")
+    if event_type == "unfollow":
+        return InboundEvent(recipient=recipient, target=None, kind="unfollow")
+    assert target is not None
     if event_type == "postback":
         return InboundEvent(
             recipient=recipient,

@@ -299,20 +299,22 @@ def normalize_update(
 ) -> InboundEvent | None:
     """Normalize a Telegram update into an ``InboundEvent``, or None to ignore.
 
-    Non-text updates, non-allowlisted chats, and messages without a usable
-    chat id are silently ignored (matching LINE's silent behaviour).
+    Only private one-to-one chats are accepted; group/channel updates,
+    non-text updates, and messages without a usable chat id are silently
+    ignored (matching LINE's silent behaviour). ``settings`` is retained for
+    call-site compatibility and future per-channel parsing options.
     """
     message = update.get("message")
     if not isinstance(message, dict):
         return None
     chat = message.get("chat")
-    if not isinstance(chat, dict):
+    if not isinstance(chat, dict) or chat.get("type") != "private":
         return None
     chat_id = chat.get("id")
     if chat_id is None:
         return None
     user_id = str(chat_id)
-    if user_id not in settings.telegram_allowed_chat_ids:
+    if not user_id.strip():
         return None
     text = message.get("text")
     if not isinstance(text, str):

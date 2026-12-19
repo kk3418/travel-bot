@@ -7,7 +7,11 @@ from datetime import date, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from travelbot.config import ConfigurationError, load_settings
+from travelbot.config import (
+    ConfigurationError,
+    RateLimitSettings,
+    load_settings,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,7 +49,10 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(settings.timezone, ZoneInfo("Asia/Taipei"))
         self.assertEqual(settings.daily_at, time(9, 0))
         self.assertEqual(settings.daily_search_limit, 10)
-        self.assertEqual(settings.line_allowed_user_ids, ())
+        self.assertEqual(settings.rate_limit, RateLimitSettings(10, 60))
+        self.assertEqual(raw["rate_limit"]["max_queries"], 10)
+        self.assertEqual(raw["rate_limit"]["window_minutes"], 60)
+        self.assertEqual(settings.legacy_line_user_ids, ())
         self.assertEqual(
             settings.state_path, ROOT / "data/travelbot.sqlite3"
         )
@@ -200,7 +207,7 @@ class SettingsTests(unittest.TestCase):
                             write_config(Path(temp_dir), config), environ={}
                         )
 
-    def test_allowlist_prefers_explicit_multi_user_env(self) -> None:
+    def test_legacy_line_env_prefers_explicit_multi_user_env(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             settings = load_settings(
                 write_config(Path(temp_dir), BASE_CONFIG),
@@ -210,9 +217,9 @@ class SettingsTests(unittest.TestCase):
                     "LINE_USER_ID": "U-legacy",
                 },
             )
-            self.assertEqual(settings.line_allowed_user_ids, ("U-a", "U-b"))
+            self.assertEqual(settings.legacy_line_user_ids, ("U-a", "U-b"))
 
-    def test_allowlist_blank_explicit_env_falls_back_to_legacy(self) -> None:
+    def test_legacy_line_blank_explicit_env_falls_back_to_legacy(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             path = write_config(Path(temp_dir), BASE_CONFIG)
             for env, expected in (
@@ -235,9 +242,9 @@ class SettingsTests(unittest.TestCase):
             ):
                 with self.subTest(env=env):
                     settings = load_settings(path, environ=env)
-                    self.assertEqual(settings.line_allowed_user_ids, expected)
+                    self.assertEqual(settings.legacy_line_user_ids, expected)
 
-    def test_different_legacy_allowlist_and_push_user_prefers_allowlist(
+    def test_different_legacy_line_env_values_prefers_explicit(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -250,7 +257,7 @@ class SettingsTests(unittest.TestCase):
                         "LINE_USER_ID": "U-push",
                     },
                 )
-            self.assertEqual(settings.line_allowed_user_ids, ("U-allowed",))
+            self.assertEqual(settings.legacy_line_user_ids, ("U-allowed",))
             self.assertTrue(
                 any("differ" in line for line in logs.output)
             )
@@ -271,7 +278,7 @@ class SettingsTests(unittest.TestCase):
                 },
             )
             self.assertEqual(settings.telegram_bot_token, "123:token")
-            self.assertEqual(settings.telegram_allowed_chat_ids, ("111", "222"))
+            self.assertEqual(settings.legacy_telegram_chat_ids, ("111", "222"))
 
     def test_telegram_settings_default_to_empty(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -279,7 +286,7 @@ class SettingsTests(unittest.TestCase):
                 write_config(Path(temp_dir), BASE_CONFIG), environ={}
             )
             self.assertEqual(settings.telegram_bot_token, "")
-            self.assertEqual(settings.telegram_allowed_chat_ids, ())
+            self.assertEqual(settings.legacy_telegram_chat_ids, ())
 
     def test_whitespace_telegram_token_is_treated_as_unconfigured(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -288,6 +295,72 @@ class SettingsTests(unittest.TestCase):
                 environ={"TELEGRAM_BOT_TOKEN": "   "},
             )
             self.assertEqual(settings.telegram_bot_token, "")
+
+    def test_rate_limit_defaults_when_omitted_or_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            for config in (
+                BASE_CONFIG,
+                {**BASE_CONFIG, "rate_limit": {}},
+                {**BASE_CONFIG, "rate_limit": {"max_queries": 3}},
+                {**BASE_CONFIG, "rate_limit": {"window_minutes": 15}},
+            ):
+                with self.subTest(config=config):
+                    settings = load_settings(
+                        write_config(root, config), environ={}
+                    )
+                    if config.get("rate_limit", {}).get("max_queries") == 3:
+                        expected = RateLimitSettings(3, 60)
+                    elif config.get("rate_limit", {}).get("window_minutes") == 15:
+                        expected = RateLimitSettings(10, 15)
+                    else:
+                        expected = RateLimitSettings(10, 60)
+                    self.assertEqual(settings.rate_limit, expected)
+
+    def test_rate_limit_accepts_bounds_and_custom_values(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            for payload, expected in (
+                ({"max_queries": 1, "window_minutes": 1}, RateLimitSettings(1, 1)),
+                (
+                    {"max_queries": 1000, "window_minutes": 1440},
+                    RateLimitSettings(1000, 1440),
+                ),
+                (
+                    {"max_queries": 25, "window_minutes": 120},
+                    RateLimitSettings(25, 120),
+                ),
+            ):
+                with self.subTest(payload=payload):
+                    config = {**BASE_CONFIG, "rate_limit": payload}
+                    settings = load_settings(
+                        write_config(root, config), environ={}
+                    )
+                    self.assertEqual(settings.rate_limit, expected)
+
+    def test_rate_limit_rejects_invalid_values(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            invalid_objects = (None, [], "10", 10, True)
+            for value in invalid_objects:
+                with self.subTest(value=value):
+                    config = {**BASE_CONFIG, "rate_limit": value}
+                    with self.assertRaises(ConfigurationError):
+                        load_settings(write_config(root, config), environ={})
+            for field, values in (
+                ("max_queries", (0, -1, 1001, True, 1.5, "10", None)),
+                ("window_minutes", (0, -1, 1441, True, 1.5, "60", None)),
+            ):
+                for value in values:
+                    with self.subTest(field=field, value=value):
+                        config = {
+                            **BASE_CONFIG,
+                            "rate_limit": {field: value},
+                        }
+                        with self.assertRaises(ConfigurationError):
+                            load_settings(
+                                write_config(root, config), environ={}
+                            )
 
 
 if __name__ == "__main__":

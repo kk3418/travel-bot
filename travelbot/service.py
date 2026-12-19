@@ -55,6 +55,7 @@ SOURCE_UNCONFIGURED_MESSAGE = "目前尚未設定可用查價來源，無法查�
 QUERY_IN_PROGRESS_MESSAGE = "查詢中，完成後會再傳送結果。"
 NO_PUSH_CONTENT_MESSAGE = "今日無符合條件的推播內容。"
 QUOTA_EXHAUSTED_MESSAGE = "查價額度已用盡，請明天再試。"
+RATE_LIMITED_MESSAGE = "查詢次數過多，請稍後再試。"
 GLOBAL_ERROR_MESSAGE = "查詢暫時無法完成，請稍後再試。"
 WELCOME_MESSAGE_TEMPLATE = (
     "歡迎使用機票提醒 bot！\n"
@@ -158,6 +159,13 @@ class TravelBotService:
         self._skip_log_dates: dict[str, date] = {}
         self._pending_telegram_settings: dict[str, _PendingTelegramSetting] = {}
         self._pending_line_settings: dict[str, _PendingLineSetting] = {}
+        # One-time migration of legacy allowlist env values into SQLite. The
+        # import flag makes repeated service construction a no-op.
+        self.store.import_legacy_recipients_once(
+            self.settings.legacy_line_user_ids,
+            self.settings.legacy_telegram_chat_ids,
+            self.now(),
+        )
 
     def now(self) -> datetime:
         current = self._clock()
@@ -213,12 +221,15 @@ class TravelBotService:
         manual: bool = False,
         criteria: SearchCriteria | None = None,
         criteria_factory: Callable[[date], SearchCriteria] | None = None,
+        enforce_rate_limit: bool = True,
     ) -> SearchOutcome:
         """Search once, reusing the day's cached result for the criteria.
 
         `manual` is kept for callers to express intent; the daily quota is
         shared by scheduled, manual, and HTTP searches and is claimed only on
         a cache miss. Cache entries are keyed by (local date, full criteria).
+        ``enforce_rate_limit=False`` is used by daily pushes: they still count
+        as provider searches but are never blocked by the short-window limit.
         """
         def resolve_for(today: date) -> SearchCriteria:
             if criteria_factory is not None:
@@ -259,12 +270,21 @@ class TravelBotService:
                 return SearchOutcome(status="no_results")
             if not self.provider.configured:
                 return SearchOutcome(status="unconfigured")
-            if not self.store.claim_search(
+            claim = self.store.claim_search(
                 local_date,
                 current,
                 daily_limit=self.settings.daily_search_limit,
-            ):
+                max_queries=(
+                    self.settings.rate_limit.max_queries
+                    if enforce_rate_limit
+                    else None
+                ),
+                window_minutes=self.settings.rate_limit.window_minutes,
+            )
+            if claim == "quota_exhausted":
                 return SearchOutcome(status="quota_exhausted")
+            if claim == "rate_limited":
+                return SearchOutcome(status="rate_limited")
             try:
                 provider_results = await self.provider.search(plan, now=current)
             except FlightSourceNotConfigured:
@@ -342,6 +362,8 @@ class TravelBotService:
             return (StatusMessage(SOURCE_UNCONFIGURED_MESSAGE),)
         if outcome.status == "quota_exhausted":
             return (StatusMessage(QUOTA_EXHAUSTED_MESSAGE),)
+        if outcome.status == "rate_limited":
+            return (StatusMessage(RATE_LIMITED_MESSAGE),)
         if outcome.status == "error":
             return (StatusMessage(GLOBAL_ERROR_MESSAGE),)
         return (StatusMessage(NO_PUSH_CONTENT_MESSAGE),)
@@ -392,6 +414,19 @@ class TravelBotService:
             )
             return
 
+        if (
+            self.store.recent_search_count(
+                current, self.settings.rate_limit.window_minutes
+            )
+            >= self.settings.rate_limit.max_queries
+        ):
+            await self._reply_outcome(
+                target,
+                recipient,
+                SearchOutcome(status="rate_limited"),
+            )
+            return
+
         # This request needs to scrape Google Flights. Acknowledge with the
         # reply target before starting; the result is delivered by push once
         # the search finishes.
@@ -405,7 +440,9 @@ class TravelBotService:
                 "and attempting result delivery."
             )
         outcome = await self.search(
-            manual=True, criteria_factory=criteria_factory
+            manual=True,
+            criteria_factory=criteria_factory,
+            enforce_rate_limit=True,
         )
         messages = self.format_outcome_messages(recipient.channel, outcome)
         await self._push_message_batches(
@@ -992,21 +1029,40 @@ class TravelBotService:
         """Dispatch a normalized inbound event through the shared pipeline."""
         is_telegram = event.recipient.channel == TELEGRAM_CHANNEL
         is_line = event.recipient.channel == LINE_CHANNEL
+        if event.kind == "unfollow":
+            if is_line:
+                self._pending_line_settings.pop(event.recipient.key, None)
+            self.store.unregister_recipient(
+                event.recipient.channel, event.recipient.user_id
+            )
+            return
+
+        # Every accepted one-to-one event registers the sender for daily
+        # pushes, even when the text/command itself is ignored.
+        self.store.register_recipient(
+            event.recipient.channel,
+            event.recipient.user_id,
+            self.now(),
+        )
+
         if event.kind == "welcome":
             if is_telegram:
                 self._pending_telegram_settings.pop(event.recipient.key, None)
             elif is_line:
                 self._pending_line_settings.pop(event.recipient.key, None)
-            await self.handle_follow(event.target)
+            if event.target is not None:
+                await self.handle_follow(event.target)
             return
         if event.kind == "postback":
-            if is_line:
+            if is_line and event.target is not None:
                 try:
                     await self._handle_line_postback(
                         event.target, event.recipient, event
                     )
                 except Exception:
                     logger.exception("Could not process LINE postback.")
+            return
+        if event.target is None:
             return
         stripped = event.text.strip()
         if is_telegram and stripped:
@@ -1091,7 +1147,7 @@ class TravelBotService:
             self._log_skip_once(
                 "no_recipients",
                 local_date,
-                "%s skipped: no allowlisted recipients.",
+                "%s skipped: no registered recipients.",
                 label,
             )
             return RunResult(status="no_recipients")
@@ -1164,6 +1220,7 @@ class TravelBotService:
                         overrides, today=today, user_id=members[0].key
                     )
                 ),
+                enforce_rate_limit=False,
             )
             if outcome.status == "error":
                 finish("provider_error", self.now())
@@ -1267,6 +1324,7 @@ class TravelBotService:
                             overrides, today=today, user_id=members[0].key
                         )
                     ),
+                    enforce_rate_limit=False,
                 )
             except asyncio.CancelledError:
                 raise
@@ -1380,16 +1438,11 @@ class TravelBotService:
         return True
 
     def _recipient_registry(self) -> tuple[Recipient, ...]:
-        """All allowlisted recipients across channels, for the daily push."""
-        recipients = [
-            Recipient(LINE_CHANNEL, user_id)
-            for user_id in self.settings.line_allowed_user_ids
-        ]
-        recipients.extend(
-            Recipient(TELEGRAM_CHANNEL, chat_id)
-            for chat_id in self.settings.telegram_allowed_chat_ids
+        """All registered recipients across channels, in registration order."""
+        return tuple(
+            Recipient(channel, user_id)
+            for channel, user_id in self.store.list_recipients()
         )
-        return tuple(recipients)
 
     async def maybe_run_missed_schedule(self, now: datetime | None = None) -> RunResult:
         current = (now or self.now()).astimezone(self.settings.timezone)

@@ -237,13 +237,14 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         finally:
             store.close()
 
-    async def test_ignores_non_allowlisted_user(self) -> None:
+    async def test_AC1_any_user_is_accepted_and_registered(self) -> None:
         secret = self.settings.line_channel_secret
         body = json.dumps(
             {
                 "events": [
                     {
                         "type": "message",
+                        "webhookEventId": "event-open",
                         "replyToken": "reply-1",
                         "source": {"type": "user", "userId": "U-other"},
                         "message": {"type": "text", "text": "/query"},
@@ -260,7 +261,57 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             headers={"x-line-signature": signature, "content-type": "application/json"},
         )
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(self.line.replies, [])
+        await asyncio.wait_for(self.line.reply_event.wait(), timeout=1)
+        self.assertEqual(len(self.line.replies), 1)
+        self.assertEqual(self.line.replies[0][0], "reply-1")
+        self.assertEqual(
+            self.line.replies[0][1].text, SOURCE_UNCONFIGURED_MESSAGE
+        )
+        self.assertEqual(
+            self.store.list_recipients(), (("line", "U-other"),)
+        )
+
+    async def test_AC1_non_user_or_missing_user_id_events_are_ignored(self) -> None:
+        events = (
+            {
+                "type": "message",
+                "webhookEventId": "group-source",
+                "replyToken": "reply-group",
+                "source": {"type": "group", "groupId": "G-1", "userId": "U-g"},
+                "message": {"type": "text", "text": "/query"},
+            },
+            {
+                "type": "message",
+                "webhookEventId": "room-source",
+                "replyToken": "reply-room",
+                "source": {"type": "room", "roomId": "R-1", "userId": "U-r"},
+                "message": {"type": "text", "text": "/query"},
+            },
+            {
+                "type": "message",
+                "webhookEventId": "missing-user",
+                "replyToken": "reply-missing",
+                "source": {"type": "user"},
+                "message": {"type": "text", "text": "/query"},
+            },
+            {
+                "type": "message",
+                "webhookEventId": "blank-user",
+                "replyToken": "reply-blank",
+                "source": {"type": "user", "userId": "   "},
+                "message": {"type": "text", "text": "/query"},
+            },
+        )
+        for event in events:
+            with self.subTest(event=event["webhookEventId"]):
+                await _handle_event(
+                    event,
+                    self.settings,
+                    self.app.state.service,
+                    self.store,
+                )
+        self.assertEqual(self.line.reply_requests, [])
+        self.assertEqual(self.store.list_recipients(), ())
 
     async def test_ignores_unrelated_text_without_reply_or_search(self) -> None:
         provider = FakeFlightProvider()
@@ -293,7 +344,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.line.replies, [])
         self.assertEqual(provider.plans, [])
 
-    async def test_allowlisted_follow_gets_welcome_with_quick_reply(self) -> None:
+    async def test_AC1_follow_gets_welcome_with_quick_reply(self) -> None:
         event = {
             "type": "follow",
             "webhookEventId": "follow-1",
@@ -320,12 +371,11 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             objects[0]["quickReply"]["items"],
             expected_line_command_quick_reply_items(),
         )
-
-    async def test_follow_from_second_allowlisted_user_is_accepted(self) -> None:
-        settings = make_settings(
-            Path(self.temp_dir.name),
-            line_allowed_user_ids=("U-a", "U-b"),
+        self.assertEqual(
+            self.store.list_recipients(), (("line", "U-allowed"),)
         )
+
+    async def test_AC1_follow_from_another_user_is_accepted(self) -> None:
         event = {
             "type": "follow",
             "webhookEventId": "follow-b",
@@ -334,16 +384,15 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             "follow": {"isUnblocked": True},
         }
         await _handle_event(
-            event, settings, self.app.state.service, self.store
+            event, self.settings, self.app.state.service, self.store
         )
         self.assertEqual(len(self.line.reply_requests), 1)
         self.assertEqual(self.line.reply_requests[0][0], "follow-b-reply")
-
-    async def test_second_allowlisted_user_can_query(self) -> None:
-        settings = make_settings(
-            Path(self.temp_dir.name),
-            line_allowed_user_ids=("U-a", "U-b"),
+        self.assertEqual(
+            self.store.list_recipients(), (("line", "U-b"),)
         )
+
+    async def test_AC1_another_user_can_query(self) -> None:
         event = {
             "type": "message",
             "webhookEventId": "message-b",
@@ -352,13 +401,16 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             "message": {"id": "message-b", "type": "text", "text": "/query"},
         }
         await _handle_event(
-            event, settings, self.app.state.service, self.store
+            event, self.settings, self.app.state.service, self.store
         )
         self.assertEqual(len(self.line.reply_requests), 1)
         self.assertEqual(self.line.reply_requests[0][0], "reply-b")
         self.assertEqual(
             self.line.reply_requests[0][1][0].text,
             SOURCE_UNCONFIGURED_MESSAGE,
+        )
+        self.assertEqual(
+            self.store.list_recipients(), (("line", "U-b"),)
         )
 
     async def test_malformed_event_type_is_ignored(self) -> None:
@@ -370,7 +422,9 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.line.reply_requests, [])
 
-    async def test_follow_without_reply_token_logs_warning(self) -> None:
+    async def test_AC1_ADD3_follow_without_reply_token_still_registers(
+        self,
+    ) -> None:
         event = {
             "type": "follow",
             "webhookEventId": "follow-no-token",
@@ -388,22 +442,120 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             any("no reply token" in record.getMessage() for record in logs.records)
         )
-
-    async def test_ignores_non_allowlisted_follow(self) -> None:
-        event = {
-            "type": "follow",
-            "webhookEventId": "follow-other",
-            "replyToken": "follow-other-reply",
-            "source": {"type": "user", "userId": "U-other"},
-            "follow": {"isUnblocked": False},
-        }
+        self.assertEqual(
+            self.store.list_recipients(), (("line", "U-allowed"),)
+        )
+        # Duplicate delivery is a no-op (no extra reply/warning).
         await _handle_event(
             event,
             self.settings,
             self.app.state.service,
             self.store,
         )
+        self.assertEqual(
+            self.store.list_recipients(), (("line", "U-allowed"),)
+        )
+
+    async def test_AC4_unfollow_removes_registration_silently_and_keeps_settings(
+        self,
+    ) -> None:
+        self.store.register_recipient("line", "U-a", NOW)
+        self.store.register_recipient("line", "U-b", NOW)
+        self.store.save_user_search_settings(
+            "line:U-a", UserSearchSettings(destination="KIX"), NOW
+        )
+        event = {
+            "type": "unfollow",
+            "webhookEventId": "unfollow-a",
+            "source": {"type": "user", "userId": "U-a"},
+        }
+        await _handle_event(
+            event, self.settings, self.app.state.service, self.store
+        )
         self.assertEqual(self.line.reply_requests, [])
+        self.assertEqual(
+            self.store.list_recipients(), (("line", "U-b"),)
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-a").destination, "KIX"
+        )
+        # Duplicate unfollow is a no-op; missing users are harmless.
+        await _handle_event(
+            event, self.settings, self.app.state.service, self.store
+        )
+        await _handle_event(
+            {
+                "type": "unfollow",
+                "webhookEventId": "unfollow-missing",
+                "source": {"type": "user", "userId": "U-missing"},
+            },
+            self.settings,
+            self.app.state.service,
+            self.store,
+        )
+        self.assertEqual(
+            self.store.list_recipients(), (("line", "U-b"),)
+        )
+
+    async def test_AC14_postback_registers_any_user_and_invalid_does_not(
+        self,
+    ) -> None:
+        valid = {
+            "type": "postback",
+            "webhookEventId": "pb-new",
+            "replyToken": "pb-new-reply",
+            "source": {"type": "user", "userId": "U-new"},
+            "postback": {
+                "data": "line_settings:dates_start",
+                "params": {"date": "2027-02-08"},
+            },
+        }
+        await _handle_event(
+            valid, self.settings, self.app.state.service, self.store
+        )
+        self.assertEqual(self.line.reply_requests, [])
+        self.assertEqual(
+            self.store.list_recipients(), (("line", "U-new"),)
+        )
+        # Duplicate event is processed once (no state change).
+        await _handle_event(
+            valid, self.settings, self.app.state.service, self.store
+        )
+        self.assertEqual(
+            self.store.list_recipients(), (("line", "U-new"),)
+        )
+        invalid = {
+            "type": "postback",
+            "webhookEventId": "pb-invalid",
+            "replyToken": "pb-invalid-reply",
+            "source": {"type": "user", "userId": "U-invalid"},
+            "postback": {
+                "data": "line_settings:dates_start",
+                "params": {"date": "2027-02-30"},
+            },
+        }
+        await _handle_event(
+            invalid, self.settings, self.app.state.service, self.store
+        )
+        missing_reply_token = {
+            **valid,
+            "webhookEventId": "pb-no-token",
+            "replyToken": "",
+            "source": {"type": "user", "userId": "U-no-token"},
+        }
+        await _handle_event(
+            missing_reply_token,
+            self.settings,
+            self.app.state.service,
+            self.store,
+        )
+        self.assertEqual(
+            self.store.list_recipients(), (("line", "U-new"),)
+        )
+        # Invalid postbacks (bad date / missing reply token) did not consume
+        # their webhookEventId.
+        self.assertTrue(self.store.claim_webhook_event("pb-invalid", NOW))
+        self.assertTrue(self.store.claim_webhook_event("pb-no-token", NOW))
 
     async def test_duplicate_follow_is_processed_once(self) -> None:
         event = {
@@ -649,13 +801,17 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
 
-    async def test_AC2b_non_allowlisted_slash_command_is_silent(self) -> None:
+    async def test_AC1b_any_user_slash_command_is_accepted(self) -> None:
         provider = FakeFlightProvider()
         self.app.state.service.provider = provider
         await self._send_command("days-other", "U-other", "/days 8")
-        self.assertEqual(self.line.reply_requests, [])
+        self.assertEqual(len(self.line.reply_requests), 1)
+        self.assertIn("8 天", self.line.reply_requests[0][1][0].text)
         self.assertEqual(
-            self.store.get_user_search_settings("line:U-other"), UserSearchSettings()
+            self.store.get_user_search_settings("line:U-other").trip_days, 8
+        )
+        self.assertEqual(
+            self.store.list_recipients(), (("line", "U-other"),)
         )
         self.assertEqual(provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
