@@ -1166,33 +1166,54 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.provider.plans, [])
 
-    async def test_AC12_line_bare_commands_still_display_without_keyboard_or_pending(
+    async def test_ADD2_line_bare_commands_are_interactive_without_telegram_markup(
         self,
     ) -> None:
         await self.service.handle_inbound(self._line_event("/目的地"))
         reply = self.line.replies[-1][1]
         self.assertIn("目前旅遊目的地", reply.text)
+        self.assertIn("3 碼 IATA", reply.text)
         self.assertIsNone(reply.reply_markup)
-        reply_count = len(self.line.replies)
+        self.assertIsNone(reply.line_date_picker)
         await self.service.handle_inbound(self._line_event("KIX"))
-        self.assertEqual(len(self.line.replies), reply_count)
         self.assertEqual(
-            self.store.get_user_search_settings("line:U-1"),
-            UserSearchSettings(),
+            self.store.get_user_search_settings("line:U-1").destination, "KIX"
         )
+        self.assertEqual(
+            self.line.replies[-1][1].text,
+            "已將旅遊目的地設為 KIX（TPE ⇄ KIX）。",
+        )
+        reply_count = len(self.line.replies)
+        await self.service.handle_inbound(self._line_event("FUK"))
+        self.assertEqual(len(self.line.replies), reply_count)
 
         await self.service.handle_inbound(self._line_event("/天數"))
         reply = self.line.replies[-1][1]
         self.assertIn("目前旅遊天數", reply.text)
-        self.assertIsNone(reply.reply_markup)
-        await self.service.handle_inbound(self._line_event("/日期"))
-        reply = self.line.replies[-1][1]
-        self.assertIn("目前搜索日期", reply.text)
+        self.assertIn("2～14", reply.text)
         self.assertIsNone(reply.reply_markup)
         await self.service.handle_inbound(self._line_event("8"))
         self.assertEqual(
-            self.store.get_user_search_settings("line:U-1"),
-            UserSearchSettings(),
+            self.store.get_user_search_settings("line:U-1").trip_days, 8
+        )
+
+        await self.service.handle_inbound(self._line_event("/日期"))
+        reply = self.line.replies[-1][1]
+        self.assertIn("目前搜索日期", reply.text)
+        self.assertIn("YYYY-MM-DD", reply.text)
+        self.assertIsNone(reply.reply_markup)
+        self.assertIsNotNone(reply.line_date_picker)
+        await self.service.handle_inbound(self._line_event("2027-02-08"))
+        self.assertIsNone(
+            self.store.get_user_search_settings("line:U-1").date_start
+        )
+        end_picker = self.line.replies[-1][1].line_date_picker
+        self.assertIsNotNone(end_picker)
+        await self.service.handle_inbound(self._line_event("2027-02-21"))
+        settings = self.store.get_user_search_settings("line:U-1")
+        self.assertEqual(
+            (settings.date_start, settings.date_end),
+            (date(2027, 2, 8), date(2027, 2, 21)),
         )
 
         await self.service.handle_inbound(self._line_event("/目的地 kix"))
