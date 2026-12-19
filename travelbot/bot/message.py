@@ -8,9 +8,14 @@ from ..models import FlightOffer
 
 @dataclass(frozen=True)
 class StatusMessage:
-    """A plain-text status message (channel-neutral)."""
+    """A plain-text status message (channel-neutral).
+
+    ``reply_markup`` is an optional Telegram-only payload (ForceReply,
+    ReplyKeyboardMarkup, ReplyKeyboardRemove); other channels ignore it.
+    """
 
     text: str
+    reply_markup: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)

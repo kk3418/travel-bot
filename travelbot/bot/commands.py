@@ -65,6 +65,16 @@ TELEGRAM_RESET_USAGE_MESSAGE = (
     f"請直接傳送「{TELEGRAM_RESET_COMMAND}」，即可清除個人設定。"
 )
 
+# Registered with Telegram's setMyCommands (command names must be Latin).
+TELEGRAM_COMMAND_MENU: tuple[tuple[str, str], ...] = (
+    ("start", "開始使用與查看指令說明"),
+    ("query", "立即查詢目前設定"),
+    ("destination", "查看或設定目的地（3碼IATA）"),
+    ("days", "查看或設定旅遊天數"),
+    ("dates", "查看或設定搜索日期區間"),
+    ("reset", "清除個人設定，回復預設"),
+)
+
 @dataclass(frozen=True)
 class CommandVocabulary:
     query: str

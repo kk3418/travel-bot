@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Callable
 
 from .bot.base import (
@@ -17,11 +17,19 @@ from .bot.base import (
 )
 from .bot.commands import CommandError, SlashCommand, parse_slash_command
 from .bot.message import CarouselMessage, Message, StatusMessage
-from .config import Settings
+from .config import (
+    MAX_DATE_RANGE_DAYS,
+    MAX_TRIP_DAYS,
+    MIN_TRIP_DAYS,
+    Settings,
+)
 from .criteria import (
     SearchValidationError,
     default_criteria,
+    default_date_range,
     normalize_destination,
+    parse_date_value,
+    parse_trip_days_value,
     recover_effective_criteria,
     repair_user_settings,
     resolve_criteria,
@@ -63,6 +71,49 @@ TELEGRAM_WELCOME_MESSAGE_TEMPLATE = (
     "/dates [開始] [結束] — 查看或設定搜索日期區間\n"
     "/reset — 清除個人設定，回復預設"
 )
+TELEGRAM_DESTINATION_PROMPT_TEMPLATE = (
+    "目前旅遊目的地：{destination}（出發地：{origin}）。\n"
+    "請回覆新的目的地（3 碼 IATA，例如 KIX）。"
+)
+TELEGRAM_TRIP_DAYS_PROMPT_TEMPLATE = (
+    "目前旅遊天數：{trip_days} 天（{trip_days} 天 {nights} 夜）。\n"
+    "請回覆新的旅遊天數（{min_days}～{max_days} 的整數）。"
+)
+TELEGRAM_DATES_START_PROMPT_TEMPLATE = (
+    "目前搜索日期：{date_start}～{date_end}（共 {search_days} 天）。\n"
+    "請選擇或回覆開始日期（YYYY-MM-DD）。"
+)
+TELEGRAM_DATES_END_PROMPT_TEMPLATE = (
+    "開始日期：{date_start}。\n"
+    "請選擇或回覆結束日期（YYYY-MM-DD，最多 {max_days} 天）。"
+)
+_TELEGRAM_REMOVE_KEYBOARD: dict[str, object] = {"remove_keyboard": True}
+
+
+@dataclass(frozen=True)
+class _PendingTelegramSetting:
+    action: str
+    date_start: date | None = None
+
+
+def _force_reply_markup(placeholder: str) -> dict[str, object]:
+    return {
+        "force_reply": True,
+        "input_field_placeholder": placeholder,
+    }
+
+
+def _telegram_date_keyboard(start_date: date) -> dict[str, object]:
+    buttons = [
+        {"text": (start_date + timedelta(days=offset)).isoformat()}
+        for offset in range(MAX_DATE_RANGE_DAYS)
+    ]
+    rows = [buttons[index : index + 4] for index in range(0, len(buttons), 4)]
+    return {
+        "keyboard": rows,
+        "one_time_keyboard": True,
+        "resize_keyboard": True,
+    }
 
 
 @dataclass(frozen=True)
@@ -88,6 +139,7 @@ class TravelBotService:
         self._search_lock = asyncio.Lock()
         self._cache: dict[tuple[object, ...], SearchOutcome] = {}
         self._skip_log_dates: dict[str, date] = {}
+        self._pending_telegram_settings: dict[str, _PendingTelegramSetting] = {}
 
     def now(self) -> datetime:
         current = self._clock()
@@ -374,6 +426,15 @@ class TravelBotService:
     ) -> None:
         """Handle setting/display slash commands without searching."""
         action = command.action
+        if recipient.channel == TELEGRAM_CHANNEL and action in {
+            "get_destination",
+            "get_trip_days",
+            "get_dates",
+        }:
+            await self._start_telegram_setting_prompt(
+                target, recipient, action
+            )
+            return
         try:
             today = self.now().date()
             if action == "reset":
@@ -493,6 +554,166 @@ class TravelBotService:
         except TransportError:
             logger.warning("Search command reply failed.", exc_info=True)
 
+    async def _reply_telegram_status(
+        self,
+        target: ReplyTarget,
+        text: str,
+        reply_markup: dict[str, object] | None = None,
+    ) -> None:
+        try:
+            await self.transport.reply(
+                target, (StatusMessage(text, reply_markup=reply_markup),)
+            )
+        except TransportError:
+            logger.warning("Telegram setting reply failed.", exc_info=True)
+
+    async def _start_telegram_setting_prompt(
+        self,
+        target: ReplyTarget,
+        recipient: Recipient,
+        action: str,
+    ) -> None:
+        key = recipient.key
+        today = self.now().date()
+        criteria = self.effective_criteria(recipient, today=today)
+        if action == "get_destination":
+            self._pending_telegram_settings[key] = _PendingTelegramSetting(
+                "destination"
+            )
+            message = TELEGRAM_DESTINATION_PROMPT_TEMPLATE.format(
+                destination=criteria.destination,
+                origin=criteria.origin,
+            )
+            reply_markup = _force_reply_markup("3碼IATA，例如 KIX")
+        elif action == "get_trip_days":
+            self._pending_telegram_settings[key] = _PendingTelegramSetting(
+                "trip_days"
+            )
+            max_days = min(MAX_TRIP_DAYS, criteria.search_days)
+            message = TELEGRAM_TRIP_DAYS_PROMPT_TEMPLATE.format(
+                trip_days=criteria.trip_days,
+                nights=criteria.trip_days - 1,
+                min_days=MIN_TRIP_DAYS,
+                max_days=max_days,
+            )
+            reply_markup = _force_reply_markup(
+                f"{MIN_TRIP_DAYS}～{max_days} 的整數"
+            )
+        elif action == "get_dates":
+            self._pending_telegram_settings[key] = _PendingTelegramSetting(
+                "dates_start"
+            )
+            message = TELEGRAM_DATES_START_PROMPT_TEMPLATE.format(
+                date_start=criteria.date_start.isoformat(),
+                date_end=criteria.date_end.isoformat(),
+                search_days=criteria.search_days,
+            )
+            default_start, _ = default_date_range(today)
+            reply_markup = _telegram_date_keyboard(default_start)
+        else:
+            raise ValueError(f"Unknown Telegram setting action: {action}")
+        await self._reply_telegram_status(target, message, reply_markup)
+
+    async def _handle_pending_telegram_setting(
+        self,
+        target: ReplyTarget,
+        recipient: Recipient,
+        pending: _PendingTelegramSetting,
+        text: str,
+    ) -> None:
+        key = recipient.key
+        today = self.now().date()
+        reply_markup: dict[str, object] | None = None
+        try:
+            if pending.action == "destination":
+                self._pending_telegram_settings.pop(key, None)
+                current_settings = self.store.get_user_search_settings(key)
+                baseline = repair_user_settings(
+                    self.settings, current_settings, today=today
+                )
+                destination = normalize_destination(
+                    text, origin=self.settings.origin
+                )
+                candidate = replace(baseline, destination=destination)
+                criteria = resolve_criteria(
+                    self.settings, candidate, today=today
+                )
+                self.store.save_user_search_settings(
+                    key, candidate, self.now()
+                )
+                message = (
+                    f"已將旅遊目的地設為 {criteria.destination}"
+                    f"（{criteria.origin} ⇄ {criteria.destination}）。"
+                )
+            elif pending.action == "trip_days":
+                self._pending_telegram_settings.pop(key, None)
+                current_settings = self.store.get_user_search_settings(key)
+                baseline = repair_user_settings(
+                    self.settings, current_settings, today=today
+                )
+                trip_days = parse_trip_days_value(text)
+                candidate = replace(baseline, trip_days=trip_days)
+                criteria = resolve_criteria(
+                    self.settings, candidate, today=today
+                )
+                self.store.save_user_search_settings(
+                    key, candidate, self.now()
+                )
+                message = (
+                    f"已將旅遊天數設為 {criteria.trip_days} 天"
+                    f"（{criteria.trip_days} 天 {criteria.trip_days - 1} 夜）。"
+                )
+            elif pending.action == "dates_start":
+                start = parse_date_value(text, field="date_start")
+                self._pending_telegram_settings[key] = _PendingTelegramSetting(
+                    "dates_end", date_start=start
+                )
+                message = TELEGRAM_DATES_END_PROMPT_TEMPLATE.format(
+                    date_start=start.isoformat(),
+                    max_days=MAX_DATE_RANGE_DAYS,
+                )
+                reply_markup = _telegram_date_keyboard(start)
+                await self._reply_telegram_status(
+                    target, message, reply_markup
+                )
+                return
+            elif pending.action == "dates_end":
+                self._pending_telegram_settings.pop(key, None)
+                end = parse_date_value(text, field="date_end")
+                if pending.date_start is None:
+                    raise ValueError("Missing start date for pending dates.")
+                current_settings = self.store.get_user_search_settings(key)
+                baseline = repair_user_settings(
+                    self.settings, current_settings, today=today
+                )
+                candidate = replace(
+                    baseline,
+                    date_start=pending.date_start,
+                    date_end=end,
+                )
+                criteria = resolve_criteria(
+                    self.settings, candidate, today=today
+                )
+                self.store.save_user_search_settings(
+                    key, candidate, self.now()
+                )
+                message = (
+                    f"已將搜索日期設為 {criteria.date_start.isoformat()}～"
+                    f"{criteria.date_end.isoformat()}"
+                    f"（共 {criteria.search_days} 天）。"
+                )
+                reply_markup = _TELEGRAM_REMOVE_KEYBOARD
+            else:
+                raise ValueError(
+                    f"Unknown pending Telegram setting: {pending.action}"
+                )
+        except SearchValidationError as error:
+            self._pending_telegram_settings.pop(key, None)
+            if pending.action in ("dates_start", "dates_end"):
+                reply_markup = _TELEGRAM_REMOVE_KEYBOARD
+            message = str(error)
+        await self._reply_telegram_status(target, message, reply_markup)
+
     async def handle_follow(self, target: ReplyTarget) -> None:
         template = (
             TELEGRAM_WELCOME_MESSAGE_TEMPLATE
@@ -510,9 +731,30 @@ class TravelBotService:
 
     async def handle_inbound(self, event: InboundEvent) -> None:
         """Dispatch a normalized inbound event through the shared pipeline."""
+        is_telegram = event.recipient.channel == TELEGRAM_CHANNEL
         if event.kind == "welcome":
+            if is_telegram:
+                self._pending_telegram_settings.pop(event.recipient.key, None)
             await self.handle_follow(event.target)
             return
+        stripped = event.text.strip()
+        if is_telegram and stripped:
+            if stripped.startswith("/"):
+                self._pending_telegram_settings.pop(event.recipient.key, None)
+            else:
+                pending = self._pending_telegram_settings.get(
+                    event.recipient.key
+                )
+                if pending is not None:
+                    try:
+                        await self._handle_pending_telegram_setting(
+                            event.target, event.recipient, pending, stripped
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Could not process pending Telegram setting."
+                        )
+                    return
         try:
             command = parse_slash_command(
                 event.text, channel=event.recipient.channel
