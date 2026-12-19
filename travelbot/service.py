@@ -559,13 +559,15 @@ class TravelBotService:
         target: ReplyTarget,
         text: str,
         reply_markup: dict[str, object] | None = None,
-    ) -> None:
+    ) -> bool:
         try:
             await self.transport.reply(
                 target, (StatusMessage(text, reply_markup=reply_markup),)
             )
+            return True
         except TransportError:
             logger.warning("Telegram setting reply failed.", exc_info=True)
+            return False
 
     async def _start_telegram_setting_prompt(
         self,
@@ -577,18 +579,14 @@ class TravelBotService:
         today = self.now().date()
         criteria = self.effective_criteria(recipient, today=today)
         if action == "get_destination":
-            self._pending_telegram_settings[key] = _PendingTelegramSetting(
-                "destination"
-            )
+            pending = _PendingTelegramSetting("destination")
             message = TELEGRAM_DESTINATION_PROMPT_TEMPLATE.format(
                 destination=criteria.destination,
                 origin=criteria.origin,
             )
             reply_markup = _force_reply_markup("3碼IATA，例如 KIX")
         elif action == "get_trip_days":
-            self._pending_telegram_settings[key] = _PendingTelegramSetting(
-                "trip_days"
-            )
+            pending = _PendingTelegramSetting("trip_days")
             max_days = min(MAX_TRIP_DAYS, criteria.search_days)
             message = TELEGRAM_TRIP_DAYS_PROMPT_TEMPLATE.format(
                 trip_days=criteria.trip_days,
@@ -600,9 +598,7 @@ class TravelBotService:
                 f"{MIN_TRIP_DAYS}～{max_days} 的整數"
             )
         elif action == "get_dates":
-            self._pending_telegram_settings[key] = _PendingTelegramSetting(
-                "dates_start"
-            )
+            pending = _PendingTelegramSetting("dates_start")
             message = TELEGRAM_DATES_START_PROMPT_TEMPLATE.format(
                 date_start=criteria.date_start.isoformat(),
                 date_end=criteria.date_end.isoformat(),
@@ -612,7 +608,14 @@ class TravelBotService:
             reply_markup = _telegram_date_keyboard(default_start)
         else:
             raise ValueError(f"Unknown Telegram setting action: {action}")
-        await self._reply_telegram_status(target, message, reply_markup)
+        # Set pending before awaiting so a concurrent reply in the same batch
+        # sees it; if the prompt itself fails to send, drop it again.
+        self._pending_telegram_settings[key] = pending
+        delivered = await self._reply_telegram_status(
+            target, message, reply_markup
+        )
+        if not delivered and self._pending_telegram_settings.get(key) == pending:
+            self._pending_telegram_settings.pop(key, None)
 
     async def _handle_pending_telegram_setting(
         self,
@@ -665,17 +668,27 @@ class TravelBotService:
                 )
             elif pending.action == "dates_start":
                 start = parse_date_value(text, field="date_start")
-                self._pending_telegram_settings[key] = _PendingTelegramSetting(
+                if start > date.max - timedelta(days=MAX_DATE_RANGE_DAYS - 1):
+                    raise SearchValidationError(
+                        "日期超出可選範圍。", field="date_start"
+                    )
+                next_pending = _PendingTelegramSetting(
                     "dates_end", date_start=start
                 )
+                self._pending_telegram_settings[key] = next_pending
                 message = TELEGRAM_DATES_END_PROMPT_TEMPLATE.format(
                     date_start=start.isoformat(),
                     max_days=MAX_DATE_RANGE_DAYS,
                 )
                 reply_markup = _telegram_date_keyboard(start)
-                await self._reply_telegram_status(
+                delivered = await self._reply_telegram_status(
                     target, message, reply_markup
                 )
+                if (
+                    not delivered
+                    and self._pending_telegram_settings.get(key) == next_pending
+                ):
+                    self._pending_telegram_settings.pop(key, None)
                 return
             elif pending.action == "dates_end":
                 self._pending_telegram_settings.pop(key, None)
