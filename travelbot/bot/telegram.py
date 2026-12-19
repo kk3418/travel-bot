@@ -64,7 +64,7 @@ def _escape(value: object) -> str:
 
 
 def offer_text(offer: FlightOffer) -> str:
-    """One offer rendered as compact summary plus a collapsed HTML detail block."""
+    """One offer rendered as a clickable summary plus a collapsed HTML detail block."""
     summary = (
         f"{_escape(offer.departure_date.isoformat())}｜"
         f"{_escape(offer.airline)}｜來回總價 NT${offer.total_price_twd:,}"
@@ -82,7 +82,7 @@ def offer_text(offer: FlightOffer) -> str:
     )
     return (
         "✈️ 低價機票提醒\n"
-        f"{summary}\n"
+        f'<a href="{_escape(offer.booking_url)}">{summary}</a>\n'
         f"<blockquote expandable>{details}</blockquote>"
     )
 
@@ -93,19 +93,6 @@ def carousel_text(message: CarouselMessage) -> str:
     if message.failed_dates:
         blocks.append(f"⚠️ 部分日期查價失敗（{len(message.failed_dates)} 天）")
     return "\n\n".join(blocks)
-
-
-def _inline_keyboard(message: CarouselMessage) -> dict[str, object]:
-    """Booking-URL buttons, two per row, in offer order."""
-    buttons = [
-        {
-            "text": f"查看 {offer.departure_date.isoformat()} 航班",
-            "url": offer.booking_url,
-        }
-        for offer in message.offers
-    ]
-    rows = [buttons[index : index + 2] for index in range(0, len(buttons), 2)]
-    return {"inline_keyboard": rows}
 
 
 def _message_payload(message: Message) -> dict[str, object]:
@@ -123,7 +110,6 @@ def _message_payload(message: Message) -> dict[str, object]:
         return {
             "parse_mode": "HTML",
             "text": text,
-            "reply_markup": _inline_keyboard(message),
         }
     raise TypeError(f"Unsupported message type: {type(message).__name__}")
 
@@ -154,27 +140,20 @@ def _carousel_fit_length(
     offers: tuple[FlightOffer, ...],
     failed_dates: tuple[date, ...],
 ) -> int:
-    """Equivalent Telegram budget: rendered HTML plus booking URLs.
-
-    URLs live in inline buttons rather than in the message body, but the
-    existing limit semantics still budget them so oversized URLs keep dropping
-    offers instead of being sent to Telegram unchecked.
-    """
+    """Telegram's rendered HTML length, including inline booking links."""
     message = CarouselMessage(offers=offers, failed_dates=failed_dates)
-    return len(carousel_text(message)) + sum(
-        len(offer.booking_url) for offer in offers
-    )
+    return len(carousel_text(message))
 
 
 def compose_telegram(outcome: SearchOutcome) -> tuple[Message, ...]:
     """Compose neutral messages from a results outcome for Telegram.
 
     Caps offers at ``TELEGRAM_MAX_OFFERS`` and drops offers that would exceed
-    Telegram's 4096-character budget (rendered HTML plus booking URL, either
-    individually or in aggregate), so the pipeline never produces content
-    Telegram would reject. When every offer is dropped, returns a warning
-    ``StatusMessage`` (mirroring LINE's oversized-offer warning) so the user
-    is not left with silence.
+    Telegram's 4096-character budget (rendered HTML including inline booking
+    links, either individually or in aggregate), so the pipeline never
+    produces content Telegram would reject. When every offer is dropped,
+    returns a warning ``StatusMessage`` (mirroring LINE's oversized-offer
+    warning) so the user is not left with silence.
     """
     if outcome.status != "results":
         return ()
@@ -184,8 +163,7 @@ def compose_telegram(outcome: SearchOutcome) -> tuple[Message, ...]:
     deliverable = tuple(
         offer
         for offer in top
-        if len(offer_text(offer)) + len(offer.booking_url)
-        <= TELEGRAM_MAX_TEXT_CHARS
+        if len(offer_text(offer)) <= TELEGRAM_MAX_TEXT_CHARS
     )
     dropped = len(top) - len(deliverable)
     fitted = deliverable
