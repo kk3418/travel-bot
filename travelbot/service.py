@@ -614,7 +614,7 @@ class TravelBotService:
         delivered = await self._reply_telegram_status(
             target, message, reply_markup
         )
-        if not delivered and self._pending_telegram_settings.get(key) == pending:
+        if not delivered and self._pending_telegram_settings.get(key) is pending:
             self._pending_telegram_settings.pop(key, None)
 
     async def _handle_pending_telegram_setting(
@@ -686,7 +686,7 @@ class TravelBotService:
                 )
                 if (
                     not delivered
-                    and self._pending_telegram_settings.get(key) == next_pending
+                    and self._pending_telegram_settings.get(key) is next_pending
                 ):
                     self._pending_telegram_settings.pop(key, None)
                 return
