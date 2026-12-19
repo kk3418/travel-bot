@@ -30,7 +30,6 @@ from travelbot.bot.base import (
     channel_key,
 )
 from travelbot.bot.commands import (
-    TELEGRAM_COMMAND_MENU,
     TELEGRAM_DATE_USAGE_MESSAGE,
     TELEGRAM_DESTINATION_USAGE_MESSAGE,
     TELEGRAM_INVALID_TRIP_DAYS_MESSAGE,
@@ -731,6 +730,28 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
             date(2027, 2, 8),
         )
 
+    async def test_AC7_dates_keyboard_supports_latest_representable_start(self) -> None:
+        await self.service.handle_inbound(self._tg_event("/dates"))
+        await self.service.handle_inbound(self._tg_event("9999-12-18"))
+        self.assertEqual(
+            self._keyboard_dates(self._last_telegram_message()),
+            [
+                (date(9999, 12, 18) + timedelta(days=offset)).isoformat()
+                for offset in range(14)
+            ],
+        )
+        await self.service.handle_inbound(self._tg_event("9999-12-31"))
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:123"),
+            UserSearchSettings(
+                date_start=date(9999, 12, 18), date_end=date(9999, 12, 31)
+            ),
+        )
+        self.assertEqual(
+            self._last_telegram_message().text,
+            "已將搜索日期設為 9999-12-18～9999-12-31（共 14 天）。",
+        )
+
     async def test_AC8_invalid_date_format_clears_pending_and_removes_keyboard(
         self,
     ) -> None:
@@ -783,6 +804,16 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
                 UserSearchSettings(trip_days=8),
                 ("/dates", "2027-02-08", "2027-02-14"),
                 "旅遊天數（8 天）不得大於搜索天數（7 天）。",
+            ),
+            (
+                UserSearchSettings(),
+                ("/dates", "9999-12-19"),
+                "日期超出可選範圍。",
+            ),
+            (
+                UserSearchSettings(),
+                ("/dates", "9999-12-31"),
+                "日期超出可選範圍。",
             ),
         )
         for saved, steps, expected in cases:
@@ -930,6 +961,26 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
             self.store.get_user_search_settings("telegram:123").trip_days
         )
 
+    async def test_AC10_slash_command_cancels_pending_dates_stage(self) -> None:
+        await self.service.handle_inbound(self._tg_event("/dates"))
+        await self.service.handle_inbound(self._tg_event("2027-02-08"))
+        await self.service.handle_inbound(self._tg_event("/destination kix"))
+        self.assertEqual(
+            self._last_telegram_message().text,
+            "已將旅遊目的地設為 KIX（TPE ⇄ KIX）。",
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:123"),
+            UserSearchSettings(destination="KIX"),
+        )
+        reply_count = len(self.telegram.replies)
+        await self.service.handle_inbound(self._tg_event("2027-02-21"))
+        self.assertEqual(len(self.telegram.replies), reply_count)
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:123"),
+            UserSearchSettings(destination="KIX"),
+        )
+
     async def test_AC10_pending_is_per_user_and_lost_on_restart(self) -> None:
         await self.service.handle_inbound(self._tg_event("/days", chat_id="123"))
         await self.service.handle_inbound(self._tg_event("8", chat_id="456"))
@@ -1004,6 +1055,59 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         finally:
             gated.release_first_reply.set()
             await asyncio.gather(prompt_task, return_exceptions=True)
+
+    async def test_AC5_AC6_AC7_prompt_send_failure_clears_pending(self) -> None:
+        class FailingTelegramClient(FakeTelegramClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.fail_next_reply = False
+
+            async def reply(self, target, messages) -> None:
+                if self.fail_next_reply:
+                    self.fail_next_reply = False
+                    raise TelegramApiError("mock prompt failure")
+                await super().reply(target, messages)
+
+        for action in ("/destination", "/days", "/dates"):
+            with self.subTest(action=action):
+                client = FailingTelegramClient()
+                service = TravelBotService(
+                    self.settings,
+                    self.provider,
+                    TransportRouter({TELEGRAM_CHANNEL: client}),
+                    self.store,
+                    clock=lambda: self.clock,
+                )
+                client.fail_next_reply = True
+                await service.handle_inbound(self._tg_event(action))
+                self.assertEqual(client.replies, [])
+                await service.handle_inbound(self._tg_event("hello"))
+                self.assertEqual(client.replies, [])
+                self.assertEqual(
+                    self.store.get_user_search_settings("telegram:123"),
+                    UserSearchSettings(),
+                )
+
+        client = FailingTelegramClient()
+        service = TravelBotService(
+            self.settings,
+            self.provider,
+            TransportRouter({TELEGRAM_CHANNEL: client}),
+            self.store,
+            clock=lambda: self.clock,
+        )
+        await service.handle_inbound(self._tg_event("/dates"))
+        self.assertEqual(len(client.replies), 1)
+        client.fail_next_reply = True
+        await service.handle_inbound(self._tg_event("2027-02-08"))
+        self.assertEqual(len(client.replies), 1)
+        await service.handle_inbound(self._tg_event("2027-02-21"))
+        self.assertEqual(len(client.replies), 1)
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:123"),
+            UserSearchSettings(),
+        )
+        self.assertEqual(self.provider.plans, [])
 
     async def test_AC12_line_bare_commands_still_display_without_keyboard_or_pending(
         self,
@@ -1180,10 +1284,13 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
         expected_commands = [
-            {"command": name, "description": description}
-            for name, description in TELEGRAM_COMMAND_MENU
+            {"command": "start", "description": "開始使用與查看指令說明"},
+            {"command": "query", "description": "立即查詢目前設定"},
+            {"command": "destination", "description": "查看或設定目的地（3碼IATA）"},
+            {"command": "days", "description": "查看或設定旅遊天數"},
+            {"command": "dates", "description": "查看或設定搜索日期區間"},
+            {"command": "reset", "description": "清除個人設定，回復預設"},
         ]
-        self.assertEqual(len(expected_commands), 6)
         self.assertEqual(
             requests,
             [
