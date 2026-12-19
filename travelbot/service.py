@@ -60,11 +60,11 @@ WELCOME_MESSAGE_TEMPLATE = (
     "歡迎使用機票提醒 bot！\n"
     "目前航線：{origin} ⇄ {destination}\n"
     "可用指令：\n"
-    "/查詢 — 立即查詢目前設定\n"
-    "/目的地 [3碼IATA] — 查看或設定目的地\n"
-    "/天數 [N] — 查看或設定旅遊天數\n"
-    "/日期 [開始] [結束] — 查看或設定搜索日期區間\n"
-    "/重設 — 清除個人設定，回復預設"
+    "/query — 立即查詢目前設定\n"
+    "/destination [3碼IATA] — 查看或設定目的地\n"
+    "/days [N] — 查看或設定旅遊天數\n"
+    "/dates [開始] [結束] — 查看或設定搜索日期區間\n"
+    "/reset — 清除個人設定，回復預設"
 )
 TELEGRAM_WELCOME_MESSAGE_TEMPLATE = (
     "歡迎使用機票提醒 bot！\n"
@@ -462,8 +462,10 @@ class TravelBotService:
             return
         try:
             today = self.now().date()
-            if action == "reset":
-                # Clear first so /重設 also works when a config change made
+            if action == "help":
+                message = self._welcome_message(recipient.channel)
+            elif action == "reset":
+                # Clear first so /reset also works when a config change made
                 # the stored overrides invalid.
                 self.store.clear_user_search_settings(recipient.key)
                 criteria = resolve_criteria(
@@ -968,16 +970,19 @@ class TravelBotService:
                 postback_date=event.postback_date,
             )
 
-    async def handle_follow(self, target: ReplyTarget) -> None:
+    def _welcome_message(self, channel: str) -> str:
         template = (
             TELEGRAM_WELCOME_MESSAGE_TEMPLATE
-            if target.channel == TELEGRAM_CHANNEL
+            if channel == TELEGRAM_CHANNEL
             else WELCOME_MESSAGE_TEMPLATE
         )
-        message = template.format(
+        return template.format(
             origin=self.settings.origin,
             destination=self.settings.destination,
         )
+
+    async def handle_follow(self, target: ReplyTarget) -> None:
+        message = self._welcome_message(target.channel)
         try:
             await self.transport.reply(target, (StatusMessage(message),))
         except TransportError:
