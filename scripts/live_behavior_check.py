@@ -8,7 +8,8 @@ Flights endpoint. Run it from the repo root after installing dependencies:
 
 It creates a temp config and SQLite database, runs one full-travel-window
 daily search (default 14-day window, 9 departure dates for trip_days=6),
-checks the recorded LINE payloads for two allowlisted users, and verifies the
+checks the recorded LINE payloads for two registered users (seeded through the
+one-time legacy env import), and verifies the
 same-day cache without sending a real LINE message. The query-endpoint check
 serves GET /explore-flights-price over a real HTTP socket with the real
 provider.
