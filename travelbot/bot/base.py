@@ -65,8 +65,8 @@ class InboundEvent:
     """
 
     recipient: Recipient
-    target: ReplyTarget
-    kind: str  # "message" | "welcome" | "postback"
+    target: ReplyTarget | None
+    kind: str  # "message" | "welcome" | "postback" | "unfollow"
     text: str = ""
     postback_data: str = ""
     postback_date: date | None = None

@@ -19,6 +19,7 @@ from tests.helpers import (
     make_date_result,
     make_offer,
     make_settings,
+    register_recipients,
 )
 from travelbot.api import create_app
 from travelbot.bot.line import _message_objects
@@ -47,10 +48,10 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.temp_dir.name)
         self.settings = make_settings(
             self.root,
-            line_allowed_user_ids=("U-a", "U-b"),
             daily_search_limit=10,
         )
         self.store = TrackingStore(self.root / "state.sqlite3")
+        register_recipients(self.store, line=("U-a", "U-b"), now=NOW)
         for user_id in ("U-a", "U-b"):
             self.store.save_user_search_settings(
                 f"line:{user_id}",
@@ -198,10 +199,10 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
     async def test_AC8_quota_exhausted_with_cache_still_replies(self) -> None:
         settings = make_settings(
             self.root,
-            line_allowed_user_ids=("U-a", "U-b"),
             daily_search_limit=1,
         )
         store = TrackingStore(self.root / "quota.sqlite3")
+        register_recipients(store, line=("U-a", "U-b"), now=NOW)
         for user_id in ("U-a", "U-b"):
             store.save_user_search_settings(
                 f"line:{user_id}",

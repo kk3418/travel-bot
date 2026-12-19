@@ -4,18 +4,23 @@ import logging
 import re
 import sqlite3
 import threading
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import Iterable, Literal
 
 from .config import MAX_DATE_RANGE_DAYS, MAX_TRIP_DAYS, MIN_TRIP_DAYS
 from .models import UserSearchSettings
 
 logger = logging.getLogger(__name__)
 
+SearchClaimResult = Literal["claimed", "quota_exhausted", "rate_limited"]
+
 # Bumping the schema version drops the known tables and recreates them. v3
 # changed per-user keys from bare LINE userIds to channel-qualified
 # "channel:user_id" strings; the stored settings are reconstructable, so the
-# tables are dropped rather than migrated.
+# tables are dropped rather than migrated. v3 stays in place for additive
+# tables (recipient registry, rate-limit events, metadata) so existing v3
+# databases keep their user settings and budgets.
 _SCHEMA_VERSION = 3
 _KNOWN_TABLES = (
     "schedule_runs",
@@ -26,6 +31,9 @@ _KNOWN_TABLES = (
     "user_trip_days",
     "user_search_settings",
     "telegram_poll_state",
+    "registered_recipients",
+    "search_events",
+    "app_metadata",
 )
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schedule_runs (
@@ -55,14 +63,33 @@ CREATE TABLE IF NOT EXISTS telegram_poll_state (
     value INTEGER NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS registered_recipients (
+    id INTEGER PRIMARY KEY,
+    channel TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    registered_at TEXT NOT NULL,
+    UNIQUE(channel, user_id)
+);
+CREATE TABLE IF NOT EXISTS search_events (
+    id INTEGER PRIMARY KEY,
+    occurred_at_us INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_search_events_occurred_at
+    ON search_events(occurred_at_us);
+CREATE TABLE IF NOT EXISTS app_metadata (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 _AIRPORT_PATTERN = re.compile(r"^[A-Z]{3}$")
 _DATE_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _TELEGRAM_OFFSET_KEY = "offset"
+_LEGACY_IMPORT_KEY = "legacy_allowlist_imported"
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 # `manual_queries` is a historical column name. It now stores the shared
 # number of searches that actually reached the provider today (scheduled and
-# manual), because the daily limit is shared by every allowlisted user.
+# manual), because the daily limit is shared by every registered user.
 
 
 class NotificationStore:
@@ -154,14 +181,24 @@ class NotificationStore:
             return None if row is None else str(row["status"])
 
     def claim_search(
-        self, local_date: date, now: datetime, *, daily_limit: int = 10
-    ) -> bool:
+        self,
+        local_date: date,
+        now: datetime,
+        *,
+        daily_limit: int = 10,
+        max_queries: int | None = None,
+        window_minutes: int = 60,
+    ) -> SearchClaimResult:
         """Atomically count one shared provider search for the local day.
 
         Cache hits and unconfigured sources never call this method. The
-        counter is shared by scheduled and manual searches and survives
-        restarts.
+        daily counter is shared by scheduled and manual searches and survives
+        restarts. When ``max_queries`` is provided, the claim is also checked
+        against the global sliding window; daily quota exhaustion takes
+        precedence over the short-window limit.
         """
+        now_us = _to_epoch_us(now)
+        cutoff_us = now_us - window_minutes * 60 * 1_000_000
         with self._lock:
             self._connection.execute("BEGIN IMMEDIATE")
             try:
@@ -172,7 +209,18 @@ class NotificationStore:
                 ).fetchone()
                 if int(row["manual_queries"]) >= daily_limit:
                     self._connection.execute("ROLLBACK")
-                    return False
+                    return "quota_exhausted"
+                if max_queries is not None:
+                    recent = self._connection.execute(
+                        """
+                        SELECT COUNT(*) FROM search_events
+                        WHERE occurred_at_us > ?
+                        """,
+                        (cutoff_us,),
+                    ).fetchone()[0]
+                    if int(recent) >= max_queries:
+                        self._connection.execute("ROLLBACK")
+                        return "rate_limited"
                 self._connection.execute(
                     """
                     UPDATE source_budget_daily
@@ -180,6 +228,114 @@ class NotificationStore:
                     WHERE local_date = ?
                     """,
                     (now.isoformat(), local_date.isoformat()),
+                )
+                self._connection.execute(
+                    "DELETE FROM search_events WHERE occurred_at_us <= ?",
+                    (cutoff_us,),
+                )
+                self._connection.execute(
+                    "INSERT INTO search_events(occurred_at_us) VALUES (?)",
+                    (now_us,),
+                )
+                self._connection.execute("COMMIT")
+                return "claimed"
+            except Exception:
+                self._connection.execute("ROLLBACK")
+                raise
+
+    def recent_search_count(
+        self, now: datetime, window_minutes: int
+    ) -> int:
+        """Provider searches still inside the sliding window at ``now``."""
+        cutoff_us = (
+            _to_epoch_us(now) - window_minutes * 60 * 1_000_000
+        )
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT COUNT(*) FROM search_events WHERE occurred_at_us > ?",
+                (cutoff_us,),
+            ).fetchone()
+            return int(row[0])
+
+    def register_recipient(
+        self, channel: str, user_id: str, now: datetime
+    ) -> None:
+        """Register a user for daily pushes; duplicate registrations keep order."""
+        if not channel or not user_id:
+            return
+        with self._lock:
+            self._connection.execute(
+                """
+                INSERT OR IGNORE INTO registered_recipients(
+                    channel, user_id, registered_at
+                ) VALUES (?, ?, ?)
+                """,
+                (channel, user_id, now.isoformat()),
+            )
+
+    def unregister_recipient(self, channel: str, user_id: str) -> None:
+        """Remove a user from the daily-push registry (personal settings remain)."""
+        with self._lock:
+            self._connection.execute(
+                "DELETE FROM registered_recipients WHERE channel = ? AND user_id = ?",
+                (channel, user_id),
+            )
+
+    def list_recipients(self) -> tuple[tuple[str, str], ...]:
+        """Registered (channel, user_id) pairs in first-registration order."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT channel, user_id FROM registered_recipients ORDER BY id"
+            ).fetchall()
+        return tuple((str(row[0]), str(row[1])) for row in rows)
+
+    def import_legacy_recipients_once(
+        self,
+        line_user_ids: Iterable[str],
+        telegram_chat_ids: Iterable[str],
+        now: datetime,
+    ) -> bool:
+        """Import legacy allowlist env recipients once, on first startup.
+
+        The flag is written even when both lists are empty so later env
+        changes never trigger an import. Returns True when this call ran the
+        one-time import and False when it had already happened.
+        """
+        with self._lock:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._connection.execute(
+                    "SELECT value FROM app_metadata WHERE key = ?",
+                    (_LEGACY_IMPORT_KEY,),
+                ).fetchone()
+                if existing is not None:
+                    self._connection.execute("ROLLBACK")
+                    return False
+                for user_id in line_user_ids:
+                    if not user_id:
+                        continue
+                    self._connection.execute(
+                        """
+                        INSERT OR IGNORE INTO registered_recipients(
+                            channel, user_id, registered_at
+                        ) VALUES ('line', ?, ?)
+                        """,
+                        (user_id, now.isoformat()),
+                    )
+                for chat_id in telegram_chat_ids:
+                    if not chat_id:
+                        continue
+                    self._connection.execute(
+                        """
+                        INSERT OR IGNORE INTO registered_recipients(
+                            channel, user_id, registered_at
+                        ) VALUES ('telegram', ?, ?)
+                        """,
+                        (chat_id, now.isoformat()),
+                    )
+                self._connection.execute(
+                    "INSERT INTO app_metadata(key, value) VALUES (?, ?)",
+                    (_LEGACY_IMPORT_KEY, "1"),
                 )
                 self._connection.execute("COMMIT")
                 return True
@@ -355,6 +511,14 @@ class NotificationStore:
     def close(self) -> None:
         with self._lock:
             self._connection.close()
+
+
+def _to_epoch_us(value: datetime) -> int:
+    """Convert an aware datetime to UTC epoch microseconds (exact integers)."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    delta = value.astimezone(timezone.utc) - _EPOCH
+    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
 
 
 def _parse_stored_date_range(

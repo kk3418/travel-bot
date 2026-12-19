@@ -39,9 +39,7 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.settings = make_settings(
             Path(self.temp_dir.name),
-            line_allowed_user_ids=("U-1", "U-2"),
             telegram_bot_token="test-token",
-            telegram_allowed_chat_ids=("123",),
         )
         self.store = NotificationStore(":memory:")
         self.provider = FakeFlightProvider(
@@ -744,12 +742,41 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         )
 
 
+    async def test_AC14_postback_registers_user_even_without_pending(self) -> None:
+        await self.service.handle_inbound(
+            self._line_event(
+                kind="postback",
+                user="U-9",
+                postback_data="line_settings:dates_start",
+                postback_date=date(2027, 2, 8),
+            )
+        )
+        self.assertEqual(self.line.replies, [])
+        self.assertEqual(
+            self.store.list_recipients(), (("line", "U-9"),)
+        )
+
+        await self.service.handle_inbound(self._line_event("/日期"))
+        reply_count = len(self.line.replies)
+        await self.service.handle_inbound(
+            self._line_event(
+                user="U-9",
+                kind="postback",
+                postback_data="line_settings:dates_start",
+                postback_date=date(2027, 2, 8),
+            )
+        )
+        self.assertEqual(len(self.line.replies), reply_count)
+        self.assertEqual(
+            self.store.list_recipients(),
+            (("line", "U-9"), ("line", "U-1")),
+        )
+
+
 class LinePostbackNormalizationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
-        self.settings = make_settings(
-            Path(self.temp_dir.name), line_allowed_user_ids=("U-allowed",)
-        )
+        self.settings = make_settings(Path(self.temp_dir.name))
         self.store = NotificationStore(":memory:")
 
     def tearDown(self) -> None:
@@ -785,14 +812,34 @@ class LinePostbackNormalizationTests(unittest.TestCase):
             _line_event_to_inbound(event, self.settings, self.store)
         )
 
-    def test_invalid_or_non_allowlisted_postbacks_are_ignored(self) -> None:
+    def test_AC14_any_user_postback_is_accepted_and_invalid_ones_ignored(
+        self,
+    ) -> None:
+        accepted_other = self._event(
+            webhookEventId="other-user",
+            source={"type": "user", "userId": "U-other"},
+        )
+        inbound_other = _line_event_to_inbound(
+            accepted_other, self.settings, self.store
+        )
+        self.assertIsNotNone(inbound_other)
+        assert inbound_other is not None
+        self.assertEqual(inbound_other.recipient, Recipient(LINE_CHANNEL, "U-other"))
+        self.assertEqual(inbound_other.kind, "postback")
+
         missing_event_id = self._event(webhookEventId="missing-event-id")
         missing_event_id.pop("webhookEventId")
+        missing_user_id = self._event(
+            webhookEventId="missing-user-id",
+            source={"type": "user"},
+        )
+        blank_user_id = self._event(
+            webhookEventId="blank-user-id",
+            source={"type": "user", "userId": "   "},
+        )
         invalid_events = (
-            self._event(
-                webhookEventId="non-allowlisted",
-                source={"type": "user", "userId": "U-other"},
-            ),
+            missing_user_id,
+            blank_user_id,
             self._event(
                 webhookEventId="group-source",
                 source={"type": "group", "groupId": "G-1", "userId": "U-allowed"},

@@ -18,6 +18,7 @@ from tests.helpers import (
     make_date_result,
     make_offer,
     make_settings,
+    register_recipients,
 )
 from travelbot.api import _line_event_to_inbound, create_app
 from travelbot.bot.base import (
@@ -264,9 +265,7 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.settings = make_settings(
             Path(self.temp_dir.name),
-            line_allowed_user_ids=("U-1",),
             telegram_bot_token="test-token",
-            telegram_allowed_chat_ids=("123",),
         )
         self.store = NotificationStore(":memory:")
         self.provider = FakeFlightProvider(
@@ -435,6 +434,19 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("KIX", self.line.replies[-1][1].text)
         self.assertIn("目前旅遊目的地", self.line.replies[-1][1].text)
 
+    async def test_AC2_AC3_private_start_and_message_register_recipient(
+        self,
+    ) -> None:
+        await self.service.handle_inbound(self._telegram_event(kind="welcome"))
+        self.assertIn("歡迎", self.telegram.replies[-1][1].text)
+        self.assertEqual(
+            self.store.list_recipients(), (("telegram", "123"),)
+        )
+        await self.service.handle_inbound(self._telegram_event("hello"))
+        self.assertEqual(
+            self.store.list_recipients(), (("telegram", "123"),)
+        )
+
     async def test_AC1_telegram_query_command_acknowledges_and_pushes_result(
         self,
     ) -> None:
@@ -462,9 +474,7 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.settings = make_settings(
             Path(self.temp_dir.name),
-            line_allowed_user_ids=("U-1",),
             telegram_bot_token="test-token",
-            telegram_allowed_chat_ids=("123", "456"),
         )
         self.clock = datetime(2027, 1, 1, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
         self.store = NotificationStore(":memory:")
@@ -1228,11 +1238,7 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
 class InboundNormalizationParityTests(unittest.TestCase):
     def test_line_and_telegram_produce_same_inbound_shape(self) -> None:
         temp_dir = tempfile.TemporaryDirectory()
-        settings = make_settings(
-            Path(temp_dir.name),
-            line_allowed_user_ids=("U123",),
-            telegram_allowed_chat_ids=("123",),
-        )
+        settings = make_settings(Path(temp_dir.name))
         store = NotificationStore(":memory:")
         try:
             line_event = _line_event_to_inbound(
@@ -1249,7 +1255,7 @@ class InboundNormalizationParityTests(unittest.TestCase):
             tg_event = normalize_update(
                 {
                     "update_id": 1,
-                    "message": {"chat": {"id": 123}, "text": "/目的地 kix"},
+                    "message": {"chat": {"id": 123, "type": "private"}, "text": "/目的地 kix"},
                 },
                 settings,
             )
@@ -1270,16 +1276,13 @@ class InboundNormalizationParityTests(unittest.TestCase):
 class TelegramNormalizeTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
-        self.settings = make_settings(
-            Path(self.temp_dir.name),
-            telegram_allowed_chat_ids=("123", "456"),
-        )
+        self.settings = make_settings(Path(self.temp_dir.name))
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
     def _update(self, *, text: str, chat_id=123) -> dict:
-        return {"update_id": 1, "message": {"chat": {"id": chat_id}, "text": text}}
+        return {"update_id": 1, "message": {"chat": {"id": chat_id, "type": "private"}, "text": text}}
 
     def test_start_normalizes_to_welcome(self) -> None:
         event = normalize_update(self._update(text="/start"), self.settings)
@@ -1312,13 +1315,40 @@ class TelegramNormalizeTests(unittest.TestCase):
         self.assertEqual(event.text, "/查詢")
 
     def test_non_text_message_is_ignored(self) -> None:
-        update = {"update_id": 1, "message": {"chat": {"id": 123}, "photo": []}}
+        update = {
+            "update_id": 1,
+            "message": {"chat": {"id": 123, "type": "private"}, "photo": []},
+        }
         self.assertIsNone(normalize_update(update, self.settings))
 
-    def test_non_allowlisted_chat_is_ignored(self) -> None:
-        self.assertIsNone(
-            normalize_update(self._update(text="/查詢", chat_id=999), self.settings)
+    def test_AC1_any_private_chat_is_accepted(self) -> None:
+        event = normalize_update(
+            self._update(text="/query", chat_id=999), self.settings
         )
+        self.assertIsNotNone(event)
+        assert event is not None
+        self.assertEqual(event.recipient, Recipient(TELEGRAM_CHANNEL, "999"))
+
+    def test_AC2_non_private_or_missing_chat_type_is_ignored(self) -> None:
+        for chat_type in ("group", "supergroup", "channel", None):
+            with self.subTest(chat_type=chat_type):
+                chat: dict[str, object] = {"id": 123}
+                if chat_type is not None:
+                    chat["type"] = chat_type
+                update = {
+                    "update_id": 1,
+                    "message": {"chat": chat, "text": "/query"},
+                }
+                self.assertIsNone(normalize_update(update, self.settings))
+
+    def test_AC2_missing_or_blank_chat_id_is_ignored(self) -> None:
+        for chat in ({"type": "private"}, {"id": "", "type": "private"}):
+            with self.subTest(chat=chat):
+                update = {
+                    "update_id": 1,
+                    "message": {"chat": chat, "text": "/query"},
+                }
+                self.assertIsNone(normalize_update(update, self.settings))
 
     def test_non_message_update_is_ignored(self) -> None:
         self.assertIsNone(
@@ -1528,9 +1558,7 @@ class FakeService:
 class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
     async def test_polls_dispatches_and_persists_offset(self) -> None:
         temp_dir = tempfile.TemporaryDirectory()
-        settings = make_settings(
-            Path(temp_dir.name), telegram_allowed_chat_ids=("123",)
-        )
+        settings = make_settings(Path(temp_dir.name))
         store = NotificationStore(":memory:")
         service = FakeService()
         client = FakeUpdatesClient(
@@ -1538,7 +1566,7 @@ class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
                 [
                     {
                         "update_id": 10,
-                        "message": {"chat": {"id": 123}, "text": "/query"},
+                        "message": {"chat": {"id": 123, "type": "private"}, "text": "/query"},
                     }
                 ]
             ]
@@ -1560,9 +1588,7 @@ class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_AC2_restores_offset_on_start(self) -> None:
         temp_dir = tempfile.TemporaryDirectory()
-        settings = make_settings(
-            Path(temp_dir.name), telegram_allowed_chat_ids=("123",)
-        )
+        settings = make_settings(Path(temp_dir.name))
         store = NotificationStore(":memory:")
         store.save_telegram_offset(10, NOW)
         service = FakeService()
@@ -1585,9 +1611,7 @@ class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_AC2_start_does_not_block_while_registering_commands(self) -> None:
         temp_dir = tempfile.TemporaryDirectory()
-        settings = make_settings(
-            Path(temp_dir.name), telegram_allowed_chat_ids=("123",)
-        )
+        settings = make_settings(Path(temp_dir.name))
         store = NotificationStore(":memory:")
         service = FakeService()
         gate = asyncio.Event()
@@ -1596,7 +1620,7 @@ class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
                 [
                     {
                         "update_id": 30,
-                        "message": {"chat": {"id": 123}, "text": "hello"},
+                        "message": {"chat": {"id": 123, "type": "private"}, "text": "hello"},
                     }
                 ]
             ],
@@ -1622,9 +1646,7 @@ class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_AC3_register_commands_failure_logs_warning_and_keeps_polling(self) -> None:
         temp_dir = tempfile.TemporaryDirectory()
-        settings = make_settings(
-            Path(temp_dir.name), telegram_allowed_chat_ids=("123",)
-        )
+        settings = make_settings(Path(temp_dir.name))
         store = NotificationStore(":memory:")
         service = FakeService()
         client = FakeUpdatesClient(
@@ -1632,7 +1654,7 @@ class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
                 [
                     {
                         "update_id": 20,
-                        "message": {"chat": {"id": 123}, "text": "hello"},
+                        "message": {"chat": {"id": 123, "type": "private"}, "text": "hello"},
                     }
                 ]
             ],
@@ -1703,12 +1725,13 @@ class MultiChannelDailyPushTests(unittest.IsolatedAsyncioTestCase):
         temp_dir = tempfile.TemporaryDirectory()
         settings = make_settings(
             Path(temp_dir.name),
-            line_allowed_user_ids=line_ids,
             telegram_bot_token="test-token",
-            telegram_allowed_chat_ids=chat_ids,
             daily_search_limit=daily_search_limit,
         )
         store = NotificationStore(":memory:")
+        register_recipients(
+            store, line=tuple(line_ids), telegram=tuple(chat_ids), now=NOW
+        )
         for key in (*(f"line:{uid}" for uid in line_ids), *(f"telegram:{cid}" for cid in chat_ids)):
             store.save_user_search_settings(
                 key,
@@ -1783,15 +1806,67 @@ class MultiChannelDailyPushTests(unittest.IsolatedAsyncioTestCase):
             store.close()
             temp_dir.cleanup()
 
+    async def test_ADD2_group_and_channel_order_follows_registration(self) -> None:
+        temp_dir = tempfile.TemporaryDirectory()
+        try:
+            settings = make_settings(
+                Path(temp_dir.name), telegram_bot_token="test-token"
+            )
+            store = NotificationStore(":memory:")
+            for channel, user_id in (
+                ("line", "U-a"),
+                ("telegram", "123"),
+                ("line", "U-b"),
+            ):
+                store.register_recipient(channel, user_id, NOW)
+            for key in ("line:U-a", "telegram:123", "line:U-b"):
+                store.save_user_search_settings(
+                    key,
+                    UserSearchSettings(
+                        date_start=date(2027, 2, 8),
+                        date_end=date(2027, 2, 13),
+                    ),
+                    NOW,
+                )
+            provider = FakeFlightProvider(
+                (make_date_result(date(2027, 2, 8), offers=(make_offer(),)),)
+            )
+            line = FakeLineClient()
+            telegram = FakeTelegramClient()
+            service = TravelBotService(
+                settings,
+                provider,
+                TransportRouter(
+                    {LINE_CHANNEL: line, TELEGRAM_CHANNEL: telegram}
+                ),
+                store,
+                clock=lambda: NOW,
+            )
+            try:
+                result = await service.run_daily_search(NOW)
+                self.assertEqual(result.status, "notified")
+                self.assertEqual(len(provider.plans), 1)
+                self.assertEqual(
+                    [recipient for recipient, _ in line.push_requests],
+                    ["U-a", "U-b"],
+                )
+                self.assertEqual(
+                    [recipient for recipient, _ in telegram.push_requests],
+                    ["123"],
+                )
+            finally:
+                store.close()
+        finally:
+            temp_dir.cleanup()
+
     async def test_channel_unconfigured_skips_telegram_recipients(self) -> None:
         temp_dir = tempfile.TemporaryDirectory()
         settings = make_settings(
             Path(temp_dir.name),
-            line_allowed_user_ids=("U-a",),
             telegram_bot_token="",  # Telegram not configured
-            telegram_allowed_chat_ids=("123",),
         )
         store = NotificationStore(":memory:")
+        register_recipients(store, line=("U-a",), telegram=("123",), now=NOW)
         store.save_user_search_settings(
             "line:U-a",
             UserSearchSettings(date_start=date(2027, 2, 8), date_end=date(2027, 2, 13)),
@@ -1820,7 +1895,6 @@ class TelegramEndToEndTests(unittest.IsolatedAsyncioTestCase):
         settings = make_settings(
             Path(temp_dir.name),
             telegram_bot_token="tok",
-            telegram_allowed_chat_ids=("123",),
         )
         store = NotificationStore(":memory:")
         store.save_user_search_settings(
@@ -1835,7 +1909,7 @@ class TelegramEndToEndTests(unittest.IsolatedAsyncioTestCase):
         router = TransportRouter({TELEGRAM_CHANNEL: telegram})
         service = TravelBotService(settings, provider, router, store, clock=lambda: NOW)
         client = FakeUpdatesClient(
-            [[{"update_id": 5, "message": {"chat": {"id": 123}, "text": "/query"}}]]
+            [[{"update_id": 5, "message": {"chat": {"id": 123, "type": "private"}, "text": "/query"}}]]
         )
         poller = TelegramPoller(settings, client, service, store)  # type: ignore[arg-type]
         try:
@@ -1862,7 +1936,6 @@ class TelegramStartupTests(unittest.IsolatedAsyncioTestCase):
         settings = make_settings(
             Path(temp_dir.name),
             telegram_bot_token="",
-            line_allowed_user_ids=("U-1",),
         )
         store = NotificationStore(":memory:")
         try:

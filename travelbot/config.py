@@ -35,6 +35,20 @@ class ConfigurationError(ValueError):
     """Raised when local configuration is missing or invalid."""
 
 
+DEFAULT_RATE_LIMIT_MAX_QUERIES = 10
+DEFAULT_RATE_LIMIT_WINDOW_MINUTES = 60
+MIN_RATE_LIMIT_MAX_QUERIES = 1
+MAX_RATE_LIMIT_MAX_QUERIES = 1000
+MIN_RATE_LIMIT_WINDOW_MINUTES = 1
+MAX_RATE_LIMIT_WINDOW_MINUTES = 1440
+
+
+@dataclass(frozen=True)
+class RateLimitSettings:
+    max_queries: int = DEFAULT_RATE_LIMIT_MAX_QUERIES
+    window_minutes: int = DEFAULT_RATE_LIMIT_WINDOW_MINUTES
+
+
 @dataclass(frozen=True)
 class Settings:
     root: Path
@@ -48,10 +62,11 @@ class Settings:
     state_path: Path
     line_channel_secret: str
     line_channel_access_token: str
-    line_allowed_user_ids: tuple[str, ...]
     telegram_bot_token: str
-    telegram_allowed_chat_ids: tuple[str, ...]
     query_token: str = ""
+    legacy_line_user_ids: tuple[str, ...] = ()
+    legacy_telegram_chat_ids: tuple[str, ...] = ()
+    rate_limit: RateLimitSettings = RateLimitSettings()
 
 
 def load_dotenv(path: Path | None = None) -> None:
@@ -134,8 +149,13 @@ def load_settings(
         minimum=1,
         maximum=1000,
     )
-    line_allowed_user_ids = _line_allowed_user_ids(env)
-    telegram_allowed_chat_ids = _split_user_ids(env.get("TELEGRAM_ALLOWED_CHAT_IDS", ""))
+    rate_limit = _parse_rate_limit(raw.get("rate_limit", {}))
+    # Legacy allowlists are only read once at startup to seed the SQLite
+    # recipient registry; they never gate access to the bot anymore.
+    legacy_line_user_ids = _legacy_line_user_ids(env)
+    legacy_telegram_chat_ids = _split_user_ids(
+        env.get("TELEGRAM_ALLOWED_CHAT_IDS", "")
+    )
 
     state_value = raw.get("state_file", "data/travelbot.sqlite3")
     if not isinstance(state_value, str) or not state_value.strip():
@@ -156,10 +176,32 @@ def load_settings(
         state_path=state_path,
         line_channel_secret=env.get("LINE_CHANNEL_SECRET", ""),
         line_channel_access_token=env.get("LINE_CHANNEL_ACCESS_TOKEN", ""),
-        line_allowed_user_ids=line_allowed_user_ids,
         telegram_bot_token=env.get("TELEGRAM_BOT_TOKEN", "").strip(),
-        telegram_allowed_chat_ids=telegram_allowed_chat_ids,
         query_token=env.get("HTTP_QUERY_TOKEN", "").strip(),
+        legacy_line_user_ids=legacy_line_user_ids,
+        legacy_telegram_chat_ids=legacy_telegram_chat_ids,
+        rate_limit=rate_limit,
+    )
+
+
+def _parse_rate_limit(value: Any) -> RateLimitSettings:
+    if not isinstance(value, dict):
+        raise ConfigurationError("'rate_limit' must be an object.")
+    max_queries = _int_in_range(
+        value.get("max_queries", DEFAULT_RATE_LIMIT_MAX_QUERIES),
+        "rate_limit.max_queries",
+        minimum=MIN_RATE_LIMIT_MAX_QUERIES,
+        maximum=MAX_RATE_LIMIT_MAX_QUERIES,
+    )
+    window_minutes = _int_in_range(
+        value.get("window_minutes", DEFAULT_RATE_LIMIT_WINDOW_MINUTES),
+        "rate_limit.window_minutes",
+        minimum=MIN_RATE_LIMIT_WINDOW_MINUTES,
+        maximum=MAX_RATE_LIMIT_WINDOW_MINUTES,
+    )
+    return RateLimitSettings(
+        max_queries=max_queries,
+        window_minutes=window_minutes,
     )
 
 
@@ -218,12 +260,12 @@ def _parse_time(value: Any) -> time:
     return parsed
 
 
-def _line_allowed_user_ids(environ: Mapping[str, str]) -> tuple[str, ...]:
-    """Resolve the shared allowlist used for commands and daily pushes.
+def _legacy_line_user_ids(environ: Mapping[str, str]) -> tuple[str, ...]:
+    """Resolve legacy LINE allowlist env values for one-time migration.
 
-    The new comma-separated variable wins when it has at least one non-empty
+    The comma-separated variable wins when it has at least one non-empty
     value. Blank values mean "unset" so existing single-user .env files keep
-    working during migration.
+    migrating their historical recipients.
     """
     explicit = _split_user_ids(environ.get("LINE_ALLOWED_USER_IDS", ""))
     if explicit:
@@ -234,8 +276,7 @@ def _line_allowed_user_ids(environ: Mapping[str, str]) -> tuple[str, ...]:
     if legacy_allowed and legacy_user and legacy_allowed != legacy_user:
         logger.warning(
             "LINE_ALLOWED_USER_ID and LINE_USER_ID differ; using "
-            "LINE_ALLOWED_USER_ID. Set LINE_ALLOWED_USER_IDS to make the "
-            "allowlist explicit."
+            "LINE_ALLOWED_USER_ID for the one-time recipient import."
         )
     if legacy_allowed:
         return _split_user_ids(legacy_allowed)

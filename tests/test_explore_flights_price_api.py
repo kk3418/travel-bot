@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from travelbot.bot.base import ReplyTarget
 from tests.helpers import (
     FakeFlightProvider,
     FakeLineClient,
@@ -28,6 +29,7 @@ from travelbot.models import SearchOutcome, UserSearchSettings
 from travelbot.service import (
     GLOBAL_ERROR_MESSAGE,
     QUOTA_EXHAUSTED_MESSAGE,
+    RATE_LIMITED_MESSAGE,
     SOURCE_UNCONFIGURED_MESSAGE,
 )
 from travelbot.store import NotificationStore
@@ -269,10 +271,11 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ac3_quota_exhausted_returns_status_without_search(self) -> None:
         for _ in range(10):
-            self.assertTrue(
+            self.assertEqual(
                 self.store.claim_search(
                     NOW.date(), NOW, daily_limit=self.settings.daily_search_limit
-                )
+                ),
+                "claimed",
             )
         response = await self.client.get(QUERY_PATH, headers=self._auth_headers())
         self.assertEqual(response.status_code, 200)
@@ -281,6 +284,194 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["message"], QUOTA_EXHAUSTED_MESSAGE)
         self.assertEqual(payload["offers"], [])
         self.assertEqual(len(self.provider.plans), 0)
+
+    async def test_AC9_rate_limited_returns_429_and_cache_still_works(self) -> None:
+        settings = make_settings(
+            Path(self.temp_dir.name),
+            query_token=TOKEN,
+            rate_limit_max_queries=1,
+            rate_limit_window_minutes=60,
+        )
+        store = NotificationStore(":memory:")
+        provider = FakeFlightProvider(results=provider_results())
+        line = FakeLineClient()
+        app = create_app(
+            settings,
+            provider=provider,
+            transport=line,
+            store=store,
+            start_scheduler=False,
+            clock=lambda: NOW,
+        )
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test",
+            ) as client:
+                first = await client.get(
+                    QUERY_PATH,
+                    headers=self._auth_headers(),
+                    params={
+                        "destination": "kix",
+                        "trip_days": "6",
+                        "date_start": "2027-02-08",
+                        "date_end": "2027-02-21",
+                    },
+                )
+                self.assertEqual(first.status_code, 200)
+                self.assertEqual(first.json()["status"], "results")
+                self.assertEqual(len(provider.plans), 1)
+                self.assertEqual(store.search_count(NOW.date()), 1)
+
+                limited = await client.get(
+                    QUERY_PATH, headers=self._auth_headers()
+                )
+                self.assertEqual(limited.status_code, 429)
+                self.assertEqual(
+                    limited.json(),
+                    {
+                        "error": "rate_limited",
+                        "message": RATE_LIMITED_MESSAGE,
+                    },
+                )
+                self.assertEqual(len(provider.plans), 1)
+                self.assertEqual(store.search_count(NOW.date()), 1)
+                self.assertEqual(store.recent_search_count(NOW, 60), 1)
+
+                cached = await client.get(
+                    QUERY_PATH,
+                    headers=self._auth_headers(),
+                    params={
+                        "destination": "KIX",
+                        "trip_days": "6",
+                        "date_start": "2027-02-08",
+                        "date_end": "2027-02-21",
+                    },
+                )
+                self.assertEqual(cached.status_code, 200)
+                self.assertEqual(cached.json()["status"], "results")
+                self.assertEqual(cached.content, first.content)
+                self.assertEqual(len(provider.plans), 1)
+                self.assertEqual(store.search_count(NOW.date()), 1)
+                self.assertEqual(line.replies, [])
+                self.assertEqual(line.pushes, [])
+        finally:
+            store.close()
+
+    async def test_AC9_rate_limit_preserves_auth_validation_and_quota_contracts(
+        self,
+    ) -> None:
+        settings = make_settings(
+            Path(self.temp_dir.name),
+            query_token=TOKEN,
+            rate_limit_max_queries=1,
+            rate_limit_window_minutes=60,
+            daily_search_limit=1,
+        )
+        store = NotificationStore(":memory:")
+        provider = FakeFlightProvider(results=provider_results())
+        app = create_app(
+            settings,
+            provider=provider,
+            transport=FakeLineClient(),
+            store=store,
+            start_scheduler=False,
+            clock=lambda: NOW,
+        )
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test",
+            ) as client:
+                for headers, params, expected in (
+                    ({}, None, 401),
+                    (
+                        self._auth_headers(),
+                        {"trip_days": "abc"},
+                        400,
+                    ),
+                ):
+                    response = await client.get(
+                        QUERY_PATH, headers=headers, params=params
+                    )
+                    self.assertEqual(response.status_code, expected)
+                self.assertEqual(store.search_count(NOW.date()), 0)
+                self.assertEqual(store.recent_search_count(NOW, 60), 0)
+
+                first = await client.get(
+                    QUERY_PATH,
+                    headers=self._auth_headers(),
+                    params={"destination": "kix"},
+                )
+                self.assertEqual(first.status_code, 200)
+                self.assertEqual(first.json()["status"], "results")
+
+                # Auth and validation still take precedence after the limit.
+                unauthorized = await client.get(QUERY_PATH)
+                self.assertEqual(unauthorized.status_code, 401)
+                invalid = await client.get(
+                    QUERY_PATH,
+                    headers=self._auth_headers(),
+                    params={"trip_days": "abc"},
+                )
+                self.assertEqual(invalid.status_code, 400)
+
+                # Daily quota exhaustion takes precedence over the short limit.
+                exhausted = await client.get(
+                    QUERY_PATH, headers=self._auth_headers()
+                )
+                self.assertEqual(exhausted.status_code, 200)
+                payload = exhausted.json()
+                self.assertEqual(payload["status"], "quota_exhausted")
+                self.assertEqual(payload["message"], QUOTA_EXHAUSTED_MESSAGE)
+                self.assertEqual(len(provider.plans), 1)
+        finally:
+            store.close()
+
+    async def test_AC9_http_search_counts_toward_global_chat_limit(self) -> None:
+        settings = make_settings(
+            Path(self.temp_dir.name),
+            query_token=TOKEN,
+            rate_limit_max_queries=1,
+            rate_limit_window_minutes=60,
+        )
+        store = NotificationStore(":memory:")
+        provider = FakeFlightProvider(results=provider_results())
+        line = FakeLineClient()
+        app = create_app(
+            settings,
+            provider=provider,
+            transport=line,
+            store=store,
+            start_scheduler=False,
+            clock=lambda: NOW,
+        )
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test",
+            ) as client:
+                response = await client.get(
+                    QUERY_PATH,
+                    headers=self._auth_headers(),
+                    params={"destination": "kix"},
+                )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(len(provider.plans), 1)
+
+            service = app.state.service
+            await service.handle_immediate_query(
+                ReplyTarget("chat-reply"), line_recipient("U-a")
+            )
+            self.assertEqual(len(line.reply_requests), 1)
+            self.assertEqual(
+                line.reply_requests[0][1][0].text, RATE_LIMITED_MESSAGE
+            )
+            self.assertEqual(line.push_requests, [])
+            self.assertEqual(len(provider.plans), 1)
+            self.assertEqual(store.search_count(NOW.date()), 1)
+        finally:
+            store.close()
 
     async def test_ac4_missing_or_wrong_token_is_unauthorized(self) -> None:
         for headers in (
