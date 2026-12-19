@@ -961,6 +961,63 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
             self.store.get_user_search_settings("telegram:123").trip_days
         )
 
+    async def test_AC5_AC6_AC10_failed_prompt_does_not_clear_newer_same_command_pending(
+        self,
+    ) -> None:
+        class RacingTelegramClient(FakeTelegramClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.first_started = asyncio.Event()
+                self.release_first = asyncio.Event()
+                self.second_done = asyncio.Event()
+                self.reply_calls = 0
+
+            async def reply(self, target, messages) -> None:
+                self.reply_calls += 1
+                call_number = self.reply_calls
+                if call_number == 1:
+                    self.first_started.set()
+                    await self.release_first.wait()
+                    raise TelegramApiError("mock first prompt failure")
+                await super().reply(target, messages)
+                if call_number == 2:
+                    self.second_done.set()
+
+        client = RacingTelegramClient()
+        service = TravelBotService(
+            self.settings,
+            self.provider,
+            TransportRouter({TELEGRAM_CHANNEL: client}),
+            self.store,
+            clock=lambda: self.clock,
+        )
+        first_prompt = asyncio.create_task(
+            service.handle_inbound(self._tg_event("/destination"))
+        )
+        try:
+            await asyncio.wait_for(client.first_started.wait(), timeout=1)
+            second_prompt = asyncio.create_task(
+                service.handle_inbound(self._tg_event("/destination"))
+            )
+            await asyncio.wait_for(client.second_done.wait(), timeout=1)
+            client.release_first.set()
+            await asyncio.wait_for(
+                asyncio.gather(first_prompt, second_prompt), timeout=1
+            )
+        finally:
+            client.release_first.set()
+            await asyncio.gather(first_prompt, return_exceptions=True)
+        self.assertEqual(len(client.replies), 1)
+        await service.handle_inbound(self._tg_event("kix"))
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:123").destination,
+            "KIX",
+        )
+        self.assertEqual(
+            client.replies[-1][1].text,
+            "已將旅遊目的地設為 KIX（TPE ⇄ KIX）。",
+        )
+
     async def test_AC10_slash_command_cancels_pending_dates_stage(self) -> None:
         await self.service.handle_inbound(self._tg_event("/dates"))
         await self.service.handle_inbound(self._tg_event("2027-02-08"))
