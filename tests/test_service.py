@@ -686,7 +686,7 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
                 recipient=line_recipient("U-new"),
                 target=ReplyTarget("r-new"),
                 kind="message",
-                text="/目的地 kix",
+                text="/destination kix",
             )
         )
         self.assertEqual(
@@ -791,7 +791,7 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
                 recipient=line_recipient("U-a"),
                 target=ReplyTarget("r-prompt"),
                 kind="message",
-                text="/目的地",
+                text="/destination",
             )
         )
         self.assertIn("line:U-a", service._pending_line_settings)
@@ -859,11 +859,11 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
             rate_limit_max_queries=2,
             rate_limit_window_minutes=60,
         )
-        await self.send_slash(service, "s1", "U-a", "/目的地 KIX")
+        await self.send_slash(service, "s1", "U-a", "/destination KIX")
         await service.handle_immediate_query(
             ReplyTarget("q1"), line_recipient("U-a")
         )
-        await self.send_slash(service, "s2", "U-b", "/目的地 NRT")
+        await self.send_slash(service, "s2", "U-b", "/destination NRT")
         await service.handle_immediate_query(
             ReplyTarget("q2"), line_recipient("U-b")
         )
@@ -897,7 +897,7 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
 
         # Setting/display commands are not rate-limited.
         replies_before = len(line.reply_requests)
-        await self.send_slash(service, "cmd", "U-c", "/目的地")
+        await self.send_slash(service, "cmd", "U-c", "/destination")
         self.assertEqual(len(line.reply_requests), replies_before + 1)
         self.assertIn("FUK", line.reply_requests[-1][1][0].text)
         self.assertEqual(len(provider.plans), 2)
@@ -1771,27 +1771,27 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         self,
     ) -> None:
         service, provider, line = self.make_service()
-        await self.send_slash(service, "r1", "U-a", "/目的地 kix")
+        await self.send_slash(service, "r1", "U-a", "/destination kix")
         self.assertEqual(
             self.store.get_user_search_settings("line:U-a").destination, "KIX"
         )
         self.assertIn("KIX", line.reply_requests[0][1][0].text)
 
-        await self.send_slash(service, "r2", "U-a", "/目的地")
+        await self.send_slash(service, "r2", "U-a", "/destination")
         self.assertIn("KIX", line.reply_requests[1][1][0].text)
 
-        await self.send_slash(service, "r3", "U-a", "/天數 8")
+        await self.send_slash(service, "r3", "U-a", "/days 8")
         self.assertEqual(
             self.store.get_user_search_settings("line:U-a").trip_days, 8
         )
         self.assertEqual(service.effective_criteria(line_recipient("U-a")).trip_days, 8)
         self.assertIn("8 天", line.reply_requests[2][1][0].text)
 
-        await self.send_slash(service, "r4", "U-a", "/天數")
+        await self.send_slash(service, "r4", "U-a", "/days")
         self.assertIn("8 天", line.reply_requests[3][1][0].text)
 
         await self.send_slash(
-            service, "r5", "U-a", "/日期 2027-02-08 2027-02-21"
+            service, "r5", "U-a", "/dates 2027-02-08 2027-02-21"
         )
         settings = self.store.get_user_search_settings("line:U-a")
         self.assertEqual(
@@ -1800,11 +1800,11 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         )
         self.assertIn("14 天", line.reply_requests[4][1][0].text)
 
-        await self.send_slash(service, "r6", "U-a", "/日期")
+        await self.send_slash(service, "r6", "U-a", "/dates")
         self.assertIn("2027-02-08", line.reply_requests[5][1][0].text)
         self.assertIn("2027-02-21", line.reply_requests[5][1][0].text)
 
-        await self.send_slash(service, "r7", "U-a", "/重設")
+        await self.send_slash(service, "r7", "U-a", "/reset")
         self.assertEqual(
             self.store.get_user_search_settings("line:U-a"),
             UserSearchSettings(),
@@ -1829,7 +1829,7 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
             settings, provider, line_router(line), first_store, clock=lambda: NOW
         )
         try:
-            for text in ("/天數 2", "/天數 14"):
+            for text in ("/days 2", "/days 14"):
                 await self.send_slash(
                     first_service, "r", "U-a", text
                 )
@@ -1840,9 +1840,9 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
                     command.trip_days,
                 )
             with self.assertRaises(CommandError) as raised:
-                parse_slash_command("/天數 15")
+                parse_slash_command("/days 15")
             self.assertIn("2～14", str(raised.exception))
-            await self.send_slash(first_service, "r", "U-a", "/天數 8")
+            await self.send_slash(first_service, "r", "U-a", "/days 8")
         finally:
             first_store.close()
 
@@ -1874,12 +1874,12 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
             line_user_ids=("U-a", "U-b"),
         )
         await self.send_slash(
-            service, "r0", "U-a", "/日期 2027-02-08 2027-02-21"
+            service, "r0", "U-a", "/dates 2027-02-08 2027-02-21"
         )
-        await self.send_slash(service, "r1", "U-a", "/目的地 kix")
-        await self.send_slash(service, "r2", "U-a", "/天數 8")
+        await self.send_slash(service, "r1", "U-a", "/destination kix")
+        await self.send_slash(service, "r2", "U-a", "/days 8")
         await self.send_slash(
-            service, "r3", "U-b", "/日期 2027-02-08 2027-02-21"
+            service, "r3", "U-b", "/dates 2027-02-08 2027-02-21"
         )
         await service.handle_immediate_query(ReplyTarget("q1"), line_recipient("U-a"))
         await service.handle_immediate_query(ReplyTarget("q2"), line_recipient("U-b"))
@@ -1916,10 +1916,10 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
             provider,  # type: ignore[arg-type]
         )
         await service.handle_immediate_query(ReplyTarget("q1"), line_recipient("U-a"))
-        await self.send_slash(service, "r1", "U-a", "/目的地 KIX")
+        await self.send_slash(service, "r1", "U-a", "/destination KIX")
         await service.handle_immediate_query(ReplyTarget("q2"), line_recipient("U-a"))
         await self.send_slash(
-            service, "r2", "U-a", "/日期 2027-02-08 2027-02-21"
+            service, "r2", "U-a", "/dates 2027-02-08 2027-02-21"
         )
         await service.handle_immediate_query(ReplyTarget("q3"), line_recipient("U-a"))
         self.assertEqual(len(provider.plans), 3)
@@ -1937,11 +1937,11 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         self,
     ) -> None:
         service, provider, line = self.make_service()
-        await self.send_slash(service, "r1", "U-a", "/天數 10")
+        await self.send_slash(service, "r1", "U-a", "/days 10")
         self.assertIn("10 天", line.reply_requests[-1][1][0].text)
 
         await self.send_slash(
-            service, "r2", "U-a", "/日期 2027-02-08 2027-02-14"
+            service, "r2", "U-a", "/dates 2027-02-08 2027-02-14"
         )
         self.assertIn("不得大於搜索天數", line.reply_requests[-1][1][0].text)
         settings = self.store.get_user_search_settings("line:U-a")
@@ -1950,12 +1950,12 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         self.assertIsNone(settings.date_end)
 
         await self.send_slash(
-            service, "r3", "U-a", "/日期 2027-02-08 2027-02-08"
+            service, "r3", "U-a", "/dates 2027-02-08 2027-02-08"
         )
         self.assertIn("不得大於搜索天數", line.reply_requests[-1][1][0].text)
 
         await self.send_slash(
-            service, "r4", "U-a", "/日期 2027-02-08 2027-02-17"
+            service, "r4", "U-a", "/dates 2027-02-08 2027-02-17"
         )
         settings = self.store.get_user_search_settings("line:U-a")
         self.assertEqual(
@@ -1963,19 +1963,19 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
             (date(2027, 2, 8), date(2027, 2, 17)),
         )
 
-        await self.send_slash(service, "r5", "U-a", "/天數 11")
+        await self.send_slash(service, "r5", "U-a", "/days 11")
         self.assertIn("不得大於搜索天數", line.reply_requests[-1][1][0].text)
         self.assertEqual(
             self.store.get_user_search_settings("line:U-a").trip_days, 10
         )
 
-        await self.send_slash(service, "r6", "U-a", "/目的地 TPE")
+        await self.send_slash(service, "r6", "U-a", "/destination TPE")
         self.assertIn("不得與出發地相同", line.reply_requests[-1][1][0].text)
         self.assertEqual(
             self.store.get_user_search_settings("line:U-a").destination, None
         )
 
-        await self.send_slash(service, "r7", "U-a", "/目的地 fuk")
+        await self.send_slash(service, "r7", "U-a", "/destination fuk")
         self.assertEqual(
             self.store.get_user_search_settings("line:U-a").destination, "FUK"
         )
@@ -1994,18 +1994,18 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         )
         self.store.save_user_search_settings("line:U-a", UserSearchSettings(destination="KIX"), NOW
         )
-        await self.send_slash(service, "r1", "U-a", "/目的地")
+        await self.send_slash(service, "r1", "U-a", "/destination")
         self.assertIn("FUK", line.reply_requests[-1][1][0].text)
-        await self.send_slash(service, "r2", "U-a", "/天數 8")
+        await self.send_slash(service, "r2", "U-a", "/days 8")
         self.assertIn("8 天", line.reply_requests[-1][1][0].text)
         self.assertEqual(
             self.store.get_user_search_settings("line:U-a"),
             UserSearchSettings(trip_days=8),
         )
-        await self.send_slash(service, "r3", "U-a", "/查詢")
+        await self.send_slash(service, "r3", "U-a", "/query")
         self.assertEqual(provider.plans[-1].destination, "FUK")
         self.assertEqual(provider.plans[-1].trip_days, 8)
-        await self.send_slash(service, "r4", "U-a", "/重設")
+        await self.send_slash(service, "r4", "U-a", "/reset")
         self.assertEqual(
             self.store.get_user_search_settings("line:U-a"),
             UserSearchSettings(),
@@ -2025,13 +2025,13 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
             ),
             NOW,
         )
-        await self.send_slash(service2, "r5", "U-b", "/天數")
+        await self.send_slash(service2, "r5", "U-b", "/days")
         self.assertIn("7 天", line2.reply_requests[-1][1][0].text)
-        await self.send_slash(service2, "r6", "U-b", "/日期")
+        await self.send_slash(service2, "r6", "U-b", "/dates")
         date_text = line2.reply_requests[-1][1][0].text
         self.assertIn("2027-02-08", date_text)
         self.assertIn("2027-02-14", date_text)
-        await self.send_slash(service2, "r7", "U-b", "/目的地 kix")
+        await self.send_slash(service2, "r7", "U-b", "/destination kix")
         self.assertIn("KIX", line2.reply_requests[-1][1][0].text)
         self.assertEqual(
             self.store.get_user_search_settings("line:U-b"),
@@ -2059,8 +2059,8 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         criteria = service.effective_criteria(line_recipient("U-a"))
         self.assertEqual(criteria.date_start, date(2027, 1, 16))
         self.assertEqual(criteria.date_end, date(2027, 1, 29))
-        await self.send_slash(service, "r1", "U-a", "/日期 2027-02-08 2027-02-21")
-        await self.send_slash(service, "r2", "U-a", "/重設")
+        await self.send_slash(service, "r1", "U-a", "/dates 2027-02-08 2027-02-21")
+        await self.send_slash(service, "r2", "U-a", "/reset")
         self.assertIn("2027-01-16", line.reply_requests[-1][1][0].text)
         self.assertIn("2027-01-29", line.reply_requests[-1][1][0].text)
 
@@ -2816,7 +2816,7 @@ class ImmediateQueryAckTests(ServiceTestsBase):
             date_end=date(2027, 2, 21),
             line_user_ids=("U-a", "U-b"),
         )
-        await self.send_slash(service, "r0", "U-a", "/天數 8")
+        await self.send_slash(service, "r0", "U-a", "/days 8")
         first = asyncio.create_task(
             service.handle_immediate_query(ReplyTarget("r1"), line_recipient("U-a"))
         )

@@ -16,6 +16,7 @@ import httpx
 from tests.helpers import (
     FakeFlightProvider,
     FakeLineClient,
+    expected_line_command_quick_reply_items,
     make_date_result,
     make_offer,
     make_settings,
@@ -125,7 +126,7 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
         )
         return response.status_code
 
-    def _message_event(self, event_id: str, user_id: str, text: str = "/查詢") -> dict:
+    def _message_event(self, event_id: str, user_id: str, text: str = "/query") -> dict:
         return {
             "type": "message",
             "webhookEventId": event_id,
@@ -172,8 +173,8 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
         for request in self.line.reply_requests:
             payload = _message_objects(request[1])[0]
             self.assertEqual(
-                payload["quickReply"]["items"][0]["action"]["text"],
-                "/查詢",
+                payload["quickReply"]["items"],
+                expected_line_command_quick_reply_items(),
             )
 
     async def test_AC2_scheduled_push_then_manual_query_uses_cache(self) -> None:
@@ -262,12 +263,12 @@ class BehaviorTests(unittest.IsolatedAsyncioTestCase):
         welcome = self.line.reply_requests[0][1][0]
         self.assertIn("歡迎", welcome.text)
         self.assertIn("TPE ⇄ FUK", welcome.text)
-        for command in ("/查詢", "/目的地", "/天數", "/日期", "/重設"):
+        for command in ("/query", "/destination", "/days", "/dates", "/reset"):
             self.assertIn(command, welcome.text)
         payload = _message_objects(self.line.reply_requests[0][1])[0]
         self.assertEqual(
-            payload["quickReply"]["items"][0]["action"]["text"],
-            "/查詢",
+            payload["quickReply"]["items"],
+            expected_line_command_quick_reply_items(),
         )
 
         self.store.event_claimed.clear()

@@ -210,7 +210,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         expected_replies = len(line.reply_requests) + 1
         expected_pushes = len(line.push_requests) + 1
         self.assertEqual(
-            await self._post_event(client, settings, user_id, "/查詢"), 200
+            await self._post_event(client, settings, user_id, "/query"), 200
         )
         await asyncio.wait_for(line.reply_event.wait(), timeout=2)
         await asyncio.wait_for(line.push_event.wait(), timeout=2)
@@ -229,19 +229,19 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         app, client = await self._launch(settings, provider, line)
 
         await self._command(
-            client, settings, line, "U-a", "/日期 2027-02-08 2027-02-21"
+            client, settings, line, "U-a", "/dates 2027-02-08 2027-02-21"
         )
         await self._command(
-            client, settings, line, "U-b", "/日期 2027-02-08 2027-02-21"
+            client, settings, line, "U-b", "/dates 2027-02-08 2027-02-21"
         )
-        await self._command(client, settings, line, "U-a", "/目的地 kix")
-        await self._command(client, settings, line, "U-a", "/天數 8")
+        await self._command(client, settings, line, "U-a", "/destination kix")
+        await self._command(client, settings, line, "U-a", "/days 8")
         self.assertIn("8 天", line.reply_requests[-1][1][0].text)
-        await self._command(client, settings, line, "U-a", "/天數")
+        await self._command(client, settings, line, "U-a", "/days")
         self.assertIn("8 天", line.reply_requests[-1][1][0].text)
-        await self._command(client, settings, line, "U-a", "/天數 1")
+        await self._command(client, settings, line, "U-a", "/days 1")
         self.assertIn("2～14", line.reply_requests[-1][1][0].text)
-        await self._command(client, settings, line, "U-a", "/天數")
+        await self._command(client, settings, line, "U-a", "/days")
         self.assertIn("8 天", line.reply_requests[-1][1][0].text)
         self.assertEqual(provider.plans, [])
 
@@ -267,7 +267,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         pushes_before = len(line.push_requests)
         line.reply_event.clear()
         self.assertEqual(
-            await self._post_event(client, settings, "U-a", "/查詢"), 200
+            await self._post_event(client, settings, "U-a", "/query"), 200
         )
         await asyncio.wait_for(line.reply_event.wait(), timeout=2)
         while len(line.reply_requests) == replies_before:
@@ -282,11 +282,11 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         provider2 = SearchSettingsProvider()
         line2 = FakeLineClient()
         _, client2 = await self._launch(settings, provider2, line2)
-        await self._command(client2, settings, line2, "U-a", "/天數")
+        await self._command(client2, settings, line2, "U-a", "/days")
         self.assertIn("8 天", line2.reply_requests[-1][1][0].text)
-        await self._command(client2, settings, line2, "U-a", "/目的地")
+        await self._command(client2, settings, line2, "U-a", "/destination")
         self.assertIn("KIX", line2.reply_requests[-1][1][0].text)
-        await self._command(client2, settings, line2, "U-a", "/重設")
+        await self._command(client2, settings, line2, "U-a", "/reset")
         self.assertIn("6 天", line2.reply_requests[-1][1][0].text)
         self.assertIn("FUK", line2.reply_requests[-1][1][0].text)
         await self._immediate_query_ack_then_push(
@@ -306,10 +306,10 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 settings,
                 line,
                 user_id,
-                "/日期 2027-02-08 2027-02-21",
+                "/dates 2027-02-08 2027-02-21",
             )
-        await self._command(client, settings, line, "U-a", "/天數 8")
-        await self._command(client, settings, line, "U-c", "/天數 8")
+        await self._command(client, settings, line, "U-a", "/days 8")
+        await self._command(client, settings, line, "U-c", "/days 8")
 
         result = await app.state.service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified")
@@ -343,7 +343,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         )
         app2.state.store.register_recipient("line", "U-b", NOW)
         await self._command(
-            client2, failing_settings, failing_line, "U-a", "/天數 8"
+            client2, failing_settings, failing_line, "U-a", "/days 8"
         )
         result2 = await app2.state.service.run_daily_search(NOW)
         self.assertEqual(result2.status, "notified_partial")
@@ -360,22 +360,22 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         app, client = await self._launch(settings, provider, line)
         for user_id, destination in (("U-a", "kix"), ("U-c", "KIX")):
             await self._command(
-                client, settings, line, user_id, f"/目的地 {destination}"
+                client, settings, line, user_id, f"/destination {destination}"
             )
             await self._command(
                 client,
                 settings,
                 line,
                 user_id,
-                "/日期 2027-02-08 2027-02-21",
+                "/dates 2027-02-08 2027-02-21",
             )
-            await self._command(client, settings, line, user_id, "/天數 8")
+            await self._command(client, settings, line, user_id, "/days 8")
         await self._command(
             client,
             settings,
             line,
             "U-b",
-            "/日期 2027-02-08 2027-02-21",
+            "/dates 2027-02-08 2027-02-21",
         )
         result = await app.state.service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified")
@@ -417,7 +417,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         app, client = await self._launch(settings, provider, line)
 
         self.assertEqual(
-            await self._post_event(client, settings, "U-a", "/查詢"), 200
+            await self._post_event(client, settings, "U-a", "/query"), 200
         )
         await asyncio.wait_for(line.reply_started.wait(), timeout=2)
         for _ in range(5):
@@ -442,7 +442,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         pushes_before = len(line.push_requests)
         replies_before = len(line.reply_requests)
         self.assertEqual(
-            await self._post_event(client, settings, "U-a", "/查詢"), 200
+            await self._post_event(client, settings, "U-a", "/query"), 200
         )
         await asyncio.wait_for(line.reply_event.wait(), timeout=2)
         while len(line.reply_requests) == replies_before:
@@ -458,7 +458,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         line.reply_event.clear()
         replies_before = len(line.reply_requests)
         self.assertEqual(
-            await self._post_event(client, settings, "U-a", "/查詢"), 200
+            await self._post_event(client, settings, "U-a", "/query"), 200
         )
         await asyncio.wait_for(line.reply_event.wait(), timeout=2)
         while len(line.reply_requests) == replies_before:
@@ -482,7 +482,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs("travelbot.service", level="WARNING") as logs:
             self.assertEqual(
                 await self._post_event(
-                    client2, failure_settings, "U-a", "/查詢"
+                    client2, failure_settings, "U-a", "/query"
                 ),
                 200,
             )

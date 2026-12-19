@@ -15,6 +15,7 @@ from tests.helpers import (
     FakeFlightProvider,
     FakeLineClient,
     FakeTelegramClient,
+    expected_line_command_quick_reply_items,
     make_date_result,
     make_offer,
     make_settings,
@@ -370,9 +371,11 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.service.handle_inbound(self._line_event(kind="welcome"))
         line_text = self.line.replies[-1][1].text
         self.assertIn("歡迎", line_text)
-        for command in ("/查詢", "/目的地", "/天數", "/日期", "/重設"):
+        self.assertIn("TPE ⇄ FUK", line_text)
+        for command in ("/query", "/destination", "/days", "/dates", "/reset"):
             self.assertIn(command, line_text)
-        self.assertNotIn("/query", line_text)
+        for chinese in ("/查詢", "/目的地", "/天數", "/日期", "/重設"):
+            self.assertNotIn(chinese, line_text)
 
     async def test_AC5_telegram_malformed_commands_reply_with_english_usage_only(
         self,
@@ -403,15 +406,12 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.search_count(NOW.date()), 0)
 
     async def test_AC2_AC3_cross_channel_command_vocabulary_is_silent(self) -> None:
-        await self.service.handle_inbound(self._telegram_event("/查詢"))
-        await self.service.handle_inbound(self._telegram_event("/目的地 FUK"))
-        await self.service.handle_inbound(self._telegram_event("/foo"))
-        await self.service.handle_inbound(self._telegram_event("hello"))
+        for text in ("/查詢", "/目的地 FUK", "/help", "/foo", "hello"):
+            await self.service.handle_inbound(self._telegram_event(text))
         self.assertEqual(self.telegram.replies, [])
 
-        await self.service.handle_inbound(self._line_event("/query"))
-        await self.service.handle_inbound(self._line_event("/destination FUK"))
-        await self.service.handle_inbound(self._line_event("/foo"))
+        for text in ("/查詢", "/目的地 FUK", "/start", "/foo"):
+            await self.service.handle_inbound(self._line_event(text))
         self.assertEqual(self.line.replies, [])
 
         self.assertEqual(
@@ -425,9 +425,9 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
 
-    async def test_AC2_line_chinese_commands_still_work_unchanged(self) -> None:
-        await self.service.handle_inbound(self._line_event("/目的地 kix"))
-        await self.service.handle_inbound(self._line_event("/目的地"))
+    async def test_AC2_line_english_commands_work_unchanged(self) -> None:
+        await self.service.handle_inbound(self._line_event("/destination kix"))
+        await self.service.handle_inbound(self._line_event("/destination"))
         self.assertEqual(
             self.store.get_user_search_settings("line:U-1").destination, "KIX"
         )
@@ -1179,7 +1179,7 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
     async def test_ADD2_line_bare_commands_are_interactive_without_telegram_markup(
         self,
     ) -> None:
-        await self.service.handle_inbound(self._line_event("/目的地"))
+        await self.service.handle_inbound(self._line_event("/destination"))
         reply = self.line.replies[-1][1]
         self.assertIn("目前旅遊目的地", reply.text)
         self.assertIn("3 碼 IATA", reply.text)
@@ -1197,7 +1197,7 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         await self.service.handle_inbound(self._line_event("FUK"))
         self.assertEqual(len(self.line.replies), reply_count)
 
-        await self.service.handle_inbound(self._line_event("/天數"))
+        await self.service.handle_inbound(self._line_event("/days"))
         reply = self.line.replies[-1][1]
         self.assertIn("目前旅遊天數", reply.text)
         self.assertIn("2～14", reply.text)
@@ -1207,7 +1207,7 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
             self.store.get_user_search_settings("line:U-1").trip_days, 8
         )
 
-        await self.service.handle_inbound(self._line_event("/日期"))
+        await self.service.handle_inbound(self._line_event("/dates"))
         reply = self.line.replies[-1][1]
         self.assertIn("目前搜索日期", reply.text)
         self.assertIn("YYYY-MM-DD", reply.text)
@@ -1226,7 +1226,7 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
             (date(2027, 2, 8), date(2027, 2, 21)),
         )
 
-        await self.service.handle_inbound(self._line_event("/目的地 kix"))
+        await self.service.handle_inbound(self._line_event("/destination kix"))
         self.assertEqual(
             self.store.get_user_search_settings("line:U-1").destination, "KIX"
         )
@@ -1247,7 +1247,7 @@ class InboundNormalizationParityTests(unittest.TestCase):
                     "webhookEventId": "e1",
                     "replyToken": "rt",
                     "source": {"type": "user", "userId": "U123"},
-                    "message": {"id": "m1", "type": "text", "text": "/目的地 kix"},
+                    "message": {"id": "m1", "type": "text", "text": "/destination kix"},
                 },
                 settings,
                 store,
@@ -1255,7 +1255,7 @@ class InboundNormalizationParityTests(unittest.TestCase):
             tg_event = normalize_update(
                 {
                     "update_id": 1,
-                    "message": {"chat": {"id": 123, "type": "private"}, "text": "/目的地 kix"},
+                    "message": {"chat": {"id": 123, "type": "private"}, "text": "/destination kix"},
                 },
                 settings,
             )
@@ -1264,8 +1264,8 @@ class InboundNormalizationParityTests(unittest.TestCase):
             assert line_event is not None and tg_event is not None
             self.assertEqual(line_event.kind, "message")
             self.assertEqual(tg_event.kind, "message")
-            self.assertEqual(line_event.text, "/目的地 kix")
-            self.assertEqual(tg_event.text, "/目的地 kix")
+            self.assertEqual(line_event.text, "/destination kix")
+            self.assertEqual(tg_event.text, "/destination kix")
             self.assertEqual(line_event.recipient.channel, LINE_CHANNEL)
             self.assertEqual(tg_event.recipient.channel, TELEGRAM_CHANNEL)
         finally:
@@ -1363,7 +1363,7 @@ class TelegramNormalizeTests(unittest.TestCase):
                 )
 
     def test_chat_id_is_normalized_to_string(self) -> None:
-        event = normalize_update(self._update(text="/查詢", chat_id=123), self.settings)
+        event = normalize_update(self._update(text="/query", chat_id=123), self.settings)
         assert event is not None
         self.assertEqual(event.recipient.user_id, "123")
 
@@ -1784,8 +1784,8 @@ class MultiChannelDailyPushTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(line_payload["type"], "flex")
             self.assertEqual(line_payload["contents"]["type"], "carousel")
             self.assertEqual(
-                line_payload["quickReply"]["items"][0]["action"],
-                {"type": "message", "label": "立即查詢", "text": "/查詢"},
+                line_payload["quickReply"]["items"],
+                expected_line_command_quick_reply_items(),
             )
         finally:
             store.close()

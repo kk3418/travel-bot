@@ -11,7 +11,7 @@ import httpx
 
 from ..models import FlightOffer, SearchOutcome
 from .base import ReplyTarget, TransportError
-from .commands import QUERY_BUTTON_LABEL, QUERY_COMMAND
+from .commands import LINE_COMMAND_BUTTONS
 from .message import (
     CarouselMessage,
     LineDatePickerAction,
@@ -339,10 +339,11 @@ def _quick_reply(
             "type": "action",
             "action": {
                 "type": "message",
-                "label": QUERY_BUTTON_LABEL,
-                "text": QUERY_COMMAND,
+                "label": label,
+                "text": text,
             },
         }
+        for label, text in LINE_COMMAND_BUTTONS
     ]
     if date_picker is not None:
         items.append(

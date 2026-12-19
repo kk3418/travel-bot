@@ -261,6 +261,28 @@ class FakeTelegramClient:
         self.push_event.set()
 
 
+def expected_line_command_quick_reply_items() -> list[dict[str, object]]:
+    """The six command quick reply buttons every LINE message must carry."""
+    return [
+        {
+            "type": "action",
+            "action": {
+                "type": "message",
+                "label": label,
+                "text": text,
+            },
+        }
+        for label, text in (
+            ("立即查詢", "/query"),
+            ("目的地", "/destination"),
+            ("天數", "/days"),
+            ("日期", "/dates"),
+            ("重設", "/reset"),
+            ("指令說明", "/help"),
+        )
+    ]
+
+
 def message_text_content(message: Message) -> str:
     """altText plus every text/label/uri string inside a rendered LINE payload.
 
