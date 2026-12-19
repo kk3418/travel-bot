@@ -16,6 +16,7 @@ import httpx
 from tests.helpers import (
     FakeFlightProvider,
     FakeLineClient,
+    expected_line_command_quick_reply_items,
     make_date_result,
     make_offer,
     make_settings,
@@ -133,7 +134,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                         "message": {
                             "id": "message-1",
                             "type": "text",
-                            "text": "/查詢",
+                            "text": "/query",
                         },
                     }
                 ]
@@ -200,7 +201,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                                 "message": {
                                     "id": "message-carousel",
                                     "type": "text",
-                                    "text": "/查詢",
+                                    "text": "/query",
                                 },
                             }
                         ]
@@ -245,7 +246,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                         "type": "message",
                         "replyToken": "reply-1",
                         "source": {"type": "user", "userId": "U-other"},
-                        "message": {"type": "text", "text": "/查詢"},
+                        "message": {"type": "text", "text": "/query"},
                     }
                 ]
             }
@@ -310,12 +311,14 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         message = self.line.reply_requests[0][1][0]
         self.assertIn("歡迎", message.text)
         self.assertIn("TPE ⇄ FUK", message.text)
-        for command in ("/查詢", "/目的地", "/天數", "/日期", "/重設"):
+        for command in ("/query", "/destination", "/days", "/dates", "/reset"):
             self.assertIn(command, message.text)
+        for chinese in ("/查詢", "/目的地", "/天數", "/日期", "/重設"):
+            self.assertNotIn(chinese, message.text)
         objects = _message_objects(self.line.reply_requests[0][1])
         self.assertEqual(
-            objects[0]["quickReply"]["items"][0]["action"],
-            {"type": "message", "label": "立即查詢", "text": "/查詢"},
+            objects[0]["quickReply"]["items"],
+            expected_line_command_quick_reply_items(),
         )
 
     async def test_follow_from_second_allowlisted_user_is_accepted(self) -> None:
@@ -346,7 +349,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             "webhookEventId": "message-b",
             "replyToken": "reply-b",
             "source": {"type": "user", "userId": "U-b"},
-            "message": {"id": "message-b", "type": "text", "text": "/查詢"},
+            "message": {"id": "message-b", "type": "text", "text": "/query"},
         }
         await _handle_event(
             event, settings, self.app.state.service, self.store
@@ -465,10 +468,10 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         provider = FakeFlightProvider()
         self.app.state.service.provider = provider
-        await self._send_command("dates-start", "U-allowed", "/日期")
+        await self._send_command("dates-start", "U-allowed", "/dates")
         self.assertEqual(len(self.line.reply_requests), 1)
         prompt = _message_objects(self.line.reply_requests[0][1])[0]
-        start_action = prompt["quickReply"]["items"][1]["action"]
+        start_action = prompt["quickReply"]["items"][6]["action"]
         self.assertEqual(start_action["type"], "datetimepicker")
         self.assertEqual(start_action["mode"], "date")
 
@@ -487,7 +490,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         await self._wait_for_replies(2)
         self.assertEqual(self.line.reply_requests[1][0], "pb-start-reply")
         end_prompt = _message_objects(self.line.reply_requests[1][1])[0]
-        end_action = end_prompt["quickReply"]["items"][1]["action"]
+        end_action = end_prompt["quickReply"]["items"][6]["action"]
         self.assertEqual(end_action["data"], "line_settings:dates_end")
         self.assertEqual(end_action["min"], "2027-02-08")
         self.assertEqual(end_action["max"], "2027-02-21")
@@ -547,18 +550,18 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_AC1_slash_commands_set_get_and_reset_through_webhook(self) -> None:
         provider = FakeFlightProvider()
         self.app.state.service.provider = provider
-        await self._send_command("dest-set", "U-allowed", "/目的地 kix")
+        await self._send_command("dest-set", "U-allowed", "/destination kix")
         self.assertEqual(
             self.store.get_user_search_settings("line:U-allowed").destination, "KIX"
         )
         self.assertIn("KIX", self.line.reply_requests[0][1][0].text)
-        await self._send_command("days-set", "U-allowed", "/天數 8")
+        await self._send_command("days-set", "U-allowed", "/days 8")
         self.assertEqual(
             self.store.get_user_search_settings("line:U-allowed").trip_days, 8
         )
         self.assertIn("8 天", self.line.reply_requests[1][1][0].text)
         await self._send_command(
-            "dates-set", "U-allowed", "/日期 2027-02-08 2027-02-21"
+            "dates-set", "U-allowed", "/dates 2027-02-08 2027-02-21"
         )
         settings = self.store.get_user_search_settings("line:U-allowed")
         self.assertEqual(
@@ -567,14 +570,14 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("14 天", self.line.reply_requests[2][1][0].text)
 
-        await self._send_command("dest-get", "U-allowed", "/目的地")
+        await self._send_command("dest-get", "U-allowed", "/destination")
         self.assertIn("KIX", self.line.reply_requests[3][1][0].text)
-        await self._send_command("days-get", "U-allowed", "/天數")
+        await self._send_command("days-get", "U-allowed", "/days")
         self.assertIn("8 天", self.line.reply_requests[4][1][0].text)
-        await self._send_command("dates-get", "U-allowed", "/日期")
+        await self._send_command("dates-get", "U-allowed", "/dates")
         self.assertIn("2027-02-08", self.line.reply_requests[5][1][0].text)
 
-        await self._send_command("reset", "U-allowed", "/重設")
+        await self._send_command("reset", "U-allowed", "/reset")
         self.assertEqual(
             self.store.get_user_search_settings("line:U-allowed"),
             UserSearchSettings(),
@@ -590,7 +593,8 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                 self.line.reply_requests[reply_index][1]
             )[0]
             self.assertEqual(
-                payload["quickReply"]["items"][0]["action"]["text"], "/查詢"
+                payload["quickReply"]["items"],
+                expected_line_command_quick_reply_items(),
             )
 
     async def test_AC1b_invalid_slash_commands_reply_error_without_side_effects(
@@ -608,37 +612,47 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             NOW,
         )
         baseline = self.store.get_user_search_settings("line:U-allowed")
-        invalid_texts = (
-            "/天數 1",
-            "/天數 15",
-            "/天數 abc",
-            "/天數 8 9",
-            "/重設 8",
-            "/目的地 TPE",
-            "/目的地 ab1",
-            "/日期 2027-02-08 2027-02-22",
-            "/日期 2027-02-08",
-            "/日期 2027-02-08 2027-02-14",
-            "/查詢 abc",
+        invalid_cases = (
+            ("/days 1", "天數需為 2～14 的整數，例如：/days 6。"),
+            ("/days 15", "天數需為 2～14 的整數，例如：/days 6。"),
+            ("/days abc", "天數需為 2～14 的整數，例如：/days 6。"),
+            ("/days 8 9", "天數需為 2～14 的整數，例如：/days 6。"),
+            ("/reset 8", "請直接傳送「/reset」，即可清除個人設定。"),
+            ("/destination TPE", "目的地不得與出發地相同（TPE）。"),
+            ("/destination ab1", "目的地需為 3 碼 IATA 機場代碼。"),
+            (
+                "/dates 2027-02-08 2027-02-22",
+                "搜索日期範圍（含頭尾）不得超過 14 天。",
+            ),
+            (
+                "/dates 2027-02-08",
+                "用法：/dates <YYYY-MM-DD> <YYYY-MM-DD>，"
+                "例如：/dates 2027-02-08 2027-02-21。",
+            ),
+            (
+                "/dates 2027-02-08 2027-02-14",
+                "旅遊天數（10 天）不得大於搜索天數（7 天）。",
+            ),
+            ("/query abc", "請直接傳送「/query」執行立即查詢。"),
         )
-        for index, text in enumerate(invalid_texts):
+        for index, (text, expected) in enumerate(invalid_cases):
             with self.subTest(text=text):
                 await self._send_command(f"invalid-{index}", "U-allowed", text)
                 self.assertEqual(
                     self.store.get_user_search_settings("line:U-allowed"), baseline
                 )
-                self.assertNotEqual(
+                self.assertEqual(
                     self.line.reply_requests[index][1][0].text,
-                    "",
+                    expected,
                 )
-        self.assertEqual(len(self.line.reply_requests), len(invalid_texts))
+        self.assertEqual(len(self.line.reply_requests), len(invalid_cases))
         self.assertEqual(provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
 
     async def test_AC2b_non_allowlisted_slash_command_is_silent(self) -> None:
         provider = FakeFlightProvider()
         self.app.state.service.provider = provider
-        await self._send_command("days-other", "U-other", "/天數 8")
+        await self._send_command("days-other", "U-other", "/days 8")
         self.assertEqual(self.line.reply_requests, [])
         self.assertEqual(
             self.store.get_user_search_settings("line:U-other"), UserSearchSettings()
@@ -646,14 +660,48 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
 
-    async def test_AC4_old_chinese_commands_are_silent(self) -> None:
+    async def test_AC2_old_chinese_commands_are_silent(self) -> None:
         provider = FakeFlightProvider()
         self.app.state.service.provider = provider
         for index, text in enumerate(
-            ("立即查詢", "立即查詢 5", "天數 8", "重設天數")
+            (
+                "立即查詢",
+                "立即查詢 5",
+                "天數 8",
+                "重設天數",
+                "/查詢",
+                "/目的地",
+                "/目的地 FUK",
+                "/天數 8",
+                "/日期 2027-02-08 2027-02-21",
+                "/重設",
+                "/start",
+            )
         ):
             await self._send_command(f"old-{index}", "U-allowed", text)
         self.assertEqual(self.line.reply_requests, [])
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-allowed"),
+            UserSearchSettings(),
+        )
+        self.assertEqual(provider.plans, [])
+        self.assertEqual(self.store.search_count(NOW.date()), 0)
+
+    async def test_AC3_help_command_replies_welcome_through_webhook(self) -> None:
+        provider = FakeFlightProvider()
+        self.app.state.service.provider = provider
+        await self._send_command("help", "U-allowed", "/help")
+        self.assertEqual(len(self.line.reply_requests), 1)
+        message = self.line.reply_requests[0][1][0]
+        self.assertIn("歡迎", message.text)
+        self.assertIn("TPE ⇄ FUK", message.text)
+        for command in ("/query", "/destination", "/days", "/dates", "/reset"):
+            self.assertIn(command, message.text)
+        payload = _message_objects(self.line.reply_requests[0][1])[0]
+        self.assertEqual(
+            payload["quickReply"]["items"],
+            expected_line_command_quick_reply_items(),
+        )
         self.assertEqual(
             self.store.get_user_search_settings("line:U-allowed"),
             UserSearchSettings(),
@@ -673,7 +721,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                         "webhookEventId": "event-malformed",
                         "replyToken": "reply-malformed",
                         "source": {"type": "user", "userId": "U-allowed"},
-                        "message": {"type": "text", "text": "/查詢 abc"},
+                        "message": {"type": "text", "text": "/query abc"},
                     }
                 ]
             },
@@ -690,7 +738,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         await self.line.reply_event.wait()
         self.assertEqual(self.line.replies[0][0], "reply-malformed")
-        self.assertIn("/查詢", self.line.replies[0][1].text)
+        self.assertIn("/query", self.line.replies[0][1].text)
         self.assertEqual(provider.plans, [])
 
 
