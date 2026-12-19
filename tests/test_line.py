@@ -25,7 +25,11 @@ from travelbot.bot.message import (
     StatusMessage,
 )
 
-from tests.helpers import FakeLineClient, make_offer
+from tests.helpers import (
+    FakeLineClient,
+    expected_line_command_quick_reply_items,
+    make_offer,
+)
 
 EMPTY_CAROUSEL = {"type": "carousel", "contents": []}
 
@@ -71,16 +75,7 @@ class LineApiClientTests(unittest.IsolatedAsyncioTestCase):
             quick_reply = payload["messages"][0]["quickReply"]
             self.assertEqual(
                 quick_reply["items"],
-                [
-                    {
-                        "type": "action",
-                        "action": {
-                            "type": "message",
-                            "label": "立即查詢",
-                            "text": "/查詢",
-                        },
-                    }
-                ],
+                expected_line_command_quick_reply_items(),
             )
 
     async def test_batch_request_accepts_five_message_objects(self) -> None:
@@ -135,8 +130,8 @@ class LineApiClientTests(unittest.IsolatedAsyncioTestCase):
             "TPE ⇄ FUK 低價機票提醒：1 天，最低 NT$16,780",
         )
         self.assertEqual(
-            payload["messages"][0]["quickReply"]["items"][0]["action"]["text"],
-            "/查詢",
+            payload["messages"][0]["quickReply"]["items"],
+            expected_line_command_quick_reply_items(),
         )
 
     async def test_line_api_error_is_reported(self) -> None:
@@ -226,15 +221,8 @@ class LineDatePickerRenderTests(unittest.TestCase):
         self.assertEqual(payload["type"], "text")
         self.assertEqual(
             payload["quickReply"]["items"],
-            [
-                {
-                    "type": "action",
-                    "action": {
-                        "type": "message",
-                        "label": "立即查詢",
-                        "text": "/查詢",
-                    },
-                },
+            expected_line_command_quick_reply_items()
+            + [
                 {
                     "type": "action",
                     "action": {
@@ -243,7 +231,7 @@ class LineDatePickerRenderTests(unittest.TestCase):
                         "data": "line_settings:dates_start",
                         "mode": "date",
                     },
-                },
+                }
             ],
         )
 
@@ -257,7 +245,7 @@ class LineDatePickerRenderTests(unittest.TestCase):
                 max_date=date(2027, 2, 21),
             )
         )
-        action = payload["quickReply"]["items"][1]["action"]
+        action = payload["quickReply"]["items"][6]["action"]
         self.assertEqual(
             action,
             {
@@ -318,20 +306,11 @@ class LineDatePickerRenderTests(unittest.TestCase):
                 with self.assertRaises(LineApiError):
                     self._render(action)
 
-    def test_status_message_without_picker_keeps_existing_quick_reply(self) -> None:
+    def test_status_message_without_picker_has_all_command_buttons(self) -> None:
         payload = _message_objects((StatusMessage("查詢中"),))[0]
         self.assertEqual(
             payload["quickReply"]["items"],
-            [
-                {
-                    "type": "action",
-                    "action": {
-                        "type": "message",
-                        "label": "立即查詢",
-                        "text": "/查詢",
-                    },
-                }
-            ],
+            expected_line_command_quick_reply_items(),
         )
 
 
