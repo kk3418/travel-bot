@@ -737,7 +737,8 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         reset_text = self.line.reply_requests[6][1][0].text
         self.assertIn("FUK", reset_text)
         self.assertIn("6 天", reset_text)
-        self.assertIn("2027-01-14", reset_text)
+        self.assertIn("2026-12-15", reset_text)
+        self.assertIn("2026-12-28", reset_text)
         self.assertEqual(provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
         for reply_index in (0, 1, 2):

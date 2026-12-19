@@ -434,7 +434,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         provider.release.set()
         await asyncio.wait_for(line.push_event.wait(), timeout=2)
         self.assertIn(
-            "回程 2027-01-19", message_text_content(line.push_requests[-1][1][0])
+            "回程 2026-12-20", message_text_content(line.push_requests[-1][1][0])
         )
 
         # Same criteria cache hit: direct reply, no ACK and no push.
@@ -494,7 +494,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.assertIn(
-            "回程 2027-01-19",
+            "回程 2026-12-20",
             message_text_content(failure_line.push_requests[-1][1][0]),
         )
 

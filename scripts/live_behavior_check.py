@@ -173,8 +173,8 @@ async def run_daily_live() -> bool:
         return result.status == "no_matches"
     plan = provider.plans[0]
     default_start, default_end = default_date_range(NOW.date())
-    assert default_start == date(2027, 1, 14)
-    assert default_end == date(2027, 1, 27)
+    assert default_start == date(2026, 12, 15)
+    assert default_end == date(2026, 12, 28)
     assert plan.departure_dates[0] == default_start
     assert plan.departure_dates[-1] == default_end - timedelta(days=5)
     assert plan.return_date(plan.departure_dates[0]) == default_start + timedelta(days=5)

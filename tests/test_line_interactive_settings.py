@@ -248,7 +248,7 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         await self.service.handle_inbound(self._line_event("/dates"))
         message = self._last_line_message()
-        self.assertIn("目前搜索日期：2027-02-01～2027-02-14", message.text)
+        self.assertIn("目前搜索日期：2027-01-02～2027-01-15", message.text)
         self.assertIn("YYYY-MM-DD", message.text)
         self.assertIsNone(message.reply_markup)
         start_action = self._picker_action(message)

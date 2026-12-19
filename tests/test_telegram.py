@@ -682,13 +682,13 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         await self.service.handle_inbound(self._tg_event("/dates"))
         first = self._last_telegram_message()
         self.assertIsInstance(first, StatusMessage)
-        self.assertIn("2027-02-01", first.text)
-        self.assertIn("2027-02-14", first.text)
+        self.assertIn("2027-01-02", first.text)
+        self.assertIn("2027-01-15", first.text)
         self.assertIn("YYYY-MM-DD", first.text)
         payload = message_payloads((first,))[0]
         self.assertTrue(payload["reply_markup"]["one_time_keyboard"])
         expected_start_buttons = [
-            (date(2027, 2, 1) + timedelta(days=offset)).isoformat()
+            (date(2027, 1, 2) + timedelta(days=offset)).isoformat()
             for offset in range(14)
         ]
         self.assertEqual(
