@@ -7,7 +7,6 @@ from pathlib import Path
 from tests.helpers import make_settings
 from travelbot.criteria import (
     SearchValidationError,
-    add_one_calendar_month,
     default_criteria,
     default_date_range,
     normalize_destination,
@@ -22,35 +21,33 @@ from travelbot.models import SearchCriteria, UserSearchSettings
 
 
 class DefaultDateRangeTests(unittest.TestCase):
-    def test_AC6_default_range_is_today_plus_one_month_for_14_days(
-        self,
-    ) -> None:
+    def test_AC1_default_range_is_tomorrow_for_14_days(self) -> None:
         self.assertEqual(
             default_date_range(date(2026, 12, 16)),
-            (date(2027, 1, 16), date(2027, 1, 29)),
+            (date(2026, 12, 17), date(2026, 12, 30)),
         )
         self.assertEqual(
             default_date_range(date(2026, 12, 14)),
-            (date(2027, 1, 14), date(2027, 1, 27)),
+            (date(2026, 12, 15), date(2026, 12, 28)),
         )
 
-    def test_month_end_is_clamped_including_leap_years(self) -> None:
-        self.assertEqual(
-            add_one_calendar_month(date(2027, 1, 31)), date(2027, 2, 28)
+    def test_AC2_month_end_year_end_and_leap_day_boundaries(self) -> None:
+        cases = (
+            (date(2027, 1, 31), date(2027, 2, 1), date(2027, 2, 14)),
+            (date(2026, 12, 31), date(2027, 1, 1), date(2027, 1, 14)),
+            (date(2027, 2, 28), date(2027, 3, 1), date(2027, 3, 14)),
+            (date(2028, 2, 28), date(2028, 2, 29), date(2028, 3, 13)),
+            (date(2028, 2, 29), date(2028, 3, 1), date(2028, 3, 14)),
         )
-        self.assertEqual(
-            add_one_calendar_month(date(2028, 1, 31)), date(2028, 2, 29)
-        )
-        self.assertEqual(
-            add_one_calendar_month(date(2027, 3, 31)), date(2027, 4, 30)
-        )
-        self.assertEqual(
-            add_one_calendar_month(date(2026, 12, 31)), date(2027, 1, 31)
-        )
-        self.assertEqual(
-            default_date_range(date(2027, 1, 31)),
-            (date(2027, 2, 28), date(2027, 3, 13)),
-        )
+        for today, expected_start, expected_end in cases:
+            with self.subTest(today=today):
+                self.assertEqual(
+                    default_date_range(today),
+                    (expected_start, expected_end),
+                )
+                self.assertEqual(
+                    (expected_end - expected_start).days + 1, 14
+                )
 
 
 class ParsingTests(unittest.TestCase):
@@ -172,8 +169,8 @@ class ResolveCriteriaTests(unittest.TestCase):
         self.assertEqual(criteria.origin, "TPE")
         self.assertEqual(criteria.destination, "FUK")
         self.assertEqual(criteria.trip_days, 6)
-        self.assertEqual(criteria.date_start, date(2027, 1, 16))
-        self.assertEqual(criteria.date_end, date(2027, 1, 29))
+        self.assertEqual(criteria.date_start, date(2026, 12, 17))
+        self.assertEqual(criteria.date_end, date(2026, 12, 30))
 
     def test_applies_per_field_overrides(self) -> None:
         settings = make_settings(Path("/tmp"))
@@ -202,8 +199,8 @@ class ResolveCriteriaTests(unittest.TestCase):
             today=date(2026, 12, 16),
         )
         self.assertEqual(criteria.destination, "KIX")
-        self.assertEqual(criteria.date_start, date(2027, 1, 16))
-        self.assertEqual(criteria.date_end, date(2027, 1, 29))
+        self.assertEqual(criteria.date_start, date(2026, 12, 17))
+        self.assertEqual(criteria.date_end, date(2026, 12, 30))
 
 
 class RecoveryCriteriaTests(unittest.TestCase):
@@ -217,8 +214,8 @@ class RecoveryCriteriaTests(unittest.TestCase):
             today=date(2026, 12, 16),
         )
         self.assertEqual(criteria.destination, "FUK")
-        self.assertEqual(criteria.date_start, date(2027, 1, 16))
-        self.assertEqual(criteria.date_end, date(2027, 1, 29))
+        self.assertEqual(criteria.date_start, date(2026, 12, 17))
+        self.assertEqual(criteria.date_end, date(2026, 12, 30))
         self.assertEqual(criteria.trip_days, 6)
 
     def test_preserves_explicit_dates_and_clamps_fallback_trip_days(
@@ -253,8 +250,8 @@ class RecoveryCriteriaTests(unittest.TestCase):
             today=date(2026, 12, 16),
         )
         self.assertEqual(criteria.trip_days, 8)
-        self.assertEqual(criteria.date_start, date(2027, 1, 16))
-        self.assertEqual(criteria.date_end, date(2027, 1, 29))
+        self.assertEqual(criteria.date_start, date(2026, 12, 17))
+        self.assertEqual(criteria.date_end, date(2026, 12, 30))
 
     def test_one_day_stored_dates_fall_back_to_dynamic_default(self) -> None:
         settings = make_settings(Path("/tmp"), trip_days=6)
@@ -266,8 +263,8 @@ class RecoveryCriteriaTests(unittest.TestCase):
             ),
             today=date(2026, 12, 16),
         )
-        self.assertEqual(criteria.date_start, date(2027, 1, 16))
-        self.assertEqual(criteria.date_end, date(2027, 1, 29))
+        self.assertEqual(criteria.date_start, date(2026, 12, 17))
+        self.assertEqual(criteria.date_end, date(2026, 12, 30))
         self.assertEqual(criteria.trip_days, 6)
 
     def test_repair_user_settings_returns_strictly_resolvable_baseline(

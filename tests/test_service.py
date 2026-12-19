@@ -1813,8 +1813,8 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         reset_text = line.reply_requests[6][1][0].text
         self.assertIn("FUK", reset_text)
         self.assertIn("6 天", reset_text)
-        self.assertIn("2027-01-14", reset_text)
-        self.assertIn("2027-01-27", reset_text)
+        self.assertIn("2026-12-15", reset_text)
+        self.assertIn("2026-12-28", reset_text)
         self.assertEqual(provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
 
@@ -1853,14 +1853,14 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         try:
             self.assertEqual(second_service.effective_criteria(line_recipient("U-a")).trip_days, 8)
             criteria = second_service.effective_criteria(line_recipient("U-a"))
-            self.assertEqual(criteria.date_start, date(2027, 1, 14))
-            self.assertEqual(criteria.date_end, date(2027, 1, 27))
+            self.assertEqual(criteria.date_start, date(2026, 12, 15))
+            self.assertEqual(criteria.date_end, date(2026, 12, 28))
             outcome = await second_service.search(manual=True, criteria=criteria)
             self.assertEqual(outcome.status, "results")
             self.assertEqual(provider.plans[-1].trip_days, 8)
             self.assertEqual(
-                provider.plans[-1].return_date(date(2027, 1, 14)),
-                date(2027, 1, 21),
+                provider.plans[-1].return_date(date(2026, 12, 15)),
+                date(2026, 12, 22),
             )
         finally:
             second_store.close()
@@ -1926,8 +1926,8 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         self.assertEqual(
             [(plan.destination, plan.departure_dates[0]) for plan in provider.plans],
             [
-                ("FUK", date(2027, 1, 14)),
-                ("KIX", date(2027, 1, 14)),
+                ("FUK", date(2026, 12, 15)),
+                ("KIX", date(2026, 12, 15)),
                 ("KIX", date(2027, 2, 8)),
             ],
         )
@@ -2057,12 +2057,54 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
             2026, 12, 16, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")
         )
         criteria = service.effective_criteria(line_recipient("U-a"))
-        self.assertEqual(criteria.date_start, date(2027, 1, 16))
-        self.assertEqual(criteria.date_end, date(2027, 1, 29))
+        self.assertEqual(criteria.date_start, date(2026, 12, 17))
+        self.assertEqual(criteria.date_end, date(2026, 12, 30))
         await self.send_slash(service, "r1", "U-a", "/dates 2027-02-08 2027-02-21")
         await self.send_slash(service, "r2", "U-a", "/reset")
-        self.assertIn("2027-01-16", line.reply_requests[-1][1][0].text)
-        self.assertIn("2027-01-29", line.reply_requests[-1][1][0].text)
+        self.assertIn("2026-12-17", line.reply_requests[-1][1][0].text)
+        self.assertIn("2026-12-30", line.reply_requests[-1][1][0].text)
+
+    async def test_AC3_daily_push_uses_tomorrow_window_without_personal_dates(
+        self,
+    ) -> None:
+        provider = PlanAwareProvider(results_for_plan)
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+        )
+        self.store.register_recipient(LINE_CHANNEL, "U-a", NOW)
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(len(provider.plans), 1)
+        plan = provider.plans[0]
+        expected_departures = tuple(
+            date(2026, 12, 15) + timedelta(days=offset) for offset in range(9)
+        )
+        self.assertEqual(plan.departure_dates, expected_departures)
+        self.assertEqual(
+            plan.return_date(expected_departures[0]), date(2026, 12, 20)
+        )
+        self.assertEqual(
+            plan.return_date(expected_departures[-1]), date(2026, 12, 28)
+        )
+        self.assertIn(
+            "回程 2026-12-20", message_text_content(line.push_requests[0][1][0])
+        )
+
+    async def test_AC4_personal_dates_win_across_days_until_reset(self) -> None:
+        service, provider, line = self.make_service()
+        await self.send_slash(service, "r1", "U-a", "/dates 2027-02-08 2027-02-21")
+        service._clock = lambda: datetime(
+            2027, 1, 2, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")
+        )
+        criteria = service.effective_criteria(line_recipient("U-a"))
+        self.assertEqual(criteria.date_start, date(2027, 2, 8))
+        self.assertEqual(criteria.date_end, date(2027, 2, 21))
+        await self.send_slash(service, "r2", "U-a", "/reset")
+        reset_text = line.reply_requests[-1][1][0].text
+        self.assertIn("2027-01-03", reset_text)
+        self.assertIn("2027-01-16", reset_text)
+        self.assertEqual(provider.plans, [])
+        self.assertEqual(self.store.search_count(NOW.date()), 0)
 
 
 class GroupedDailyRunTests(ServiceTestsBase):
@@ -2554,10 +2596,10 @@ class GroupedDailyRunTests(ServiceTestsBase):
         self.assertEqual(daily_result.status, "notified")
         self.assertEqual(len(provider.plans), 2)
         self.assertEqual(
-            provider.plans[1].departure_dates[0], date(2027, 1, 15)
+            provider.plans[1].departure_dates[0], date(2026, 12, 16)
         )
         self.assertEqual(
-            provider.plans[1].departure_dates[-1], date(2027, 1, 23)
+            provider.plans[1].departure_dates[-1], date(2026, 12, 24)
         )
         self.assertEqual(
             self.store.search_count(date(2026, 12, 14)), 1

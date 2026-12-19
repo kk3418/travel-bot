@@ -38,7 +38,7 @@ from travelbot.store import NotificationStore
 NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 TOKEN = "test-query-token-0123456789abcdef"
 QUERY_PATH = "/explore-flights-price"
-DEFAULT_START = date(2027, 1, 14)
+DEFAULT_START = date(2026, 12, 15)
 DEFAULT_DEPARTURES = tuple(
     DEFAULT_START + timedelta(days=i) for i in range(9)
 )
@@ -103,8 +103,8 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         first = payload["offers"][0]
         self.assertEqual(first["origin"], "TPE")
         self.assertEqual(first["destination"], "FUK")
-        self.assertEqual(first["departure_date"], "2027-01-14")
-        self.assertEqual(first["return_date"], "2027-01-19")
+        self.assertEqual(first["departure_date"], "2026-12-15")
+        self.assertEqual(first["return_date"], "2026-12-20")
         self.assertEqual(first["airline_code"], "IT")
         self.assertEqual(first["total_price_twd"], 16780)
         self.assertIn("booking_url", first)
@@ -191,7 +191,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan.destination, "FUK")
         self.assertEqual(plan.trip_days, 2)
         self.assertEqual(plan.departure_dates[0], DEFAULT_START)
-        self.assertEqual(plan.departure_dates[-1], date(2027, 1, 26))
+        self.assertEqual(plan.departure_dates[-1], date(2026, 12, 27))
 
     async def test_ac10_partial_date_params_fallback_then_validate(self) -> None:
         for params, field in (
@@ -731,10 +731,10 @@ class ExploreFlightsPriceCrossMidnightTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.json()["status"], "no_results")
                 self.assertEqual(len(provider.plans), 2)
                 self.assertEqual(
-                    provider.plans[1].departure_dates[0], date(2027, 1, 15)
+                    provider.plans[1].departure_dates[0], date(2026, 12, 16)
                 )
                 self.assertEqual(
-                    provider.plans[1].departure_dates[-1], date(2027, 1, 23)
+                    provider.plans[1].departure_dates[-1], date(2026, 12, 24)
                 )
                 self.assertEqual(store.search_count(date(2026, 12, 14)), 1)
                 self.assertEqual(store.search_count(date(2026, 12, 15)), 1)

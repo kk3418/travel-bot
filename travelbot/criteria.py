@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import calendar
 import re
 from datetime import date, timedelta
 
@@ -25,18 +24,9 @@ class SearchValidationError(ValueError):
         self.field = field
 
 
-def add_one_calendar_month(value: date) -> date:
-    """Add one calendar month, clamping the day to the target month's end."""
-    month_index = value.month  # 1-based; adding one yields 2..13
-    year = value.year + (month_index // 12)
-    month = (month_index % 12) + 1
-    last_day = calendar.monthrange(year, month)[1]
-    return date(year, month, min(value.day, last_day))
-
-
 def default_date_range(today: date) -> tuple[date, date]:
-    """Default travel window: today+1 month through +13 days (14 inclusive)."""
-    start = add_one_calendar_month(today)
+    """Default travel window: tomorrow through +13 days (14 days inclusive)."""
+    start = today + timedelta(days=1)
     end = start + timedelta(days=DEFAULT_SEARCH_RANGE_DAYS - 1)
     return start, end
 
