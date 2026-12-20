@@ -2074,7 +2074,7 @@ class TelegramAirlinesSettingTests(unittest.IsolatedAsyncioTestCase):
         await self.service.handle_inbound(self._tg_event("/airlines add"))
         await self.service.handle_inbound(self._tg_event(" ci "))
         menu = self._last_telegram_message()
-        self.assertIn("已新增航空公司 CI。", menu.text)
+        self.assertIn("航空公司 CI 已在清單中。", menu.text)
         self.assertIn("目前航空公司：9C、BR、CI、JL", menu.text)
         self.assertEqual(
             self.store.get_user_search_settings("telegram:123").airlines,

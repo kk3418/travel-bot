@@ -1278,7 +1278,9 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         await self.service.handle_inbound(self._line_event("/airlines add"))
         await self.service.handle_inbound(self._line_event(" ci "))
         self.assertTrue(
-            self._last_line_message().text.startswith("已新增航空公司 CI。")
+            self._last_line_message().text.startswith(
+                "航空公司 CI 已在清單中。"
+            )
         )
         settings = self.store.get_user_search_settings("line:U-1")
         self.assertEqual(settings.airlines.count("CI"), 1)

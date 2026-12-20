@@ -1361,7 +1361,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         await self._command(client, settings, line, "U-a", "/airlines add")
         await self._command(client, settings, line, "U-a", "CI")
         self.assertIn(
-            "已新增航空公司 CI。", line.reply_requests[-1][1][0].text
+            "航空公司 CI 已在清單中。", line.reply_requests[-1][1][0].text
         )
         toggle_texts = [text for _, text in self._line_menu_buttons(line)]
         self.assertEqual(toggle_texts.count("/airlines toggle CI"), 1)
@@ -1646,7 +1646,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         )
         await self._telegram_send(service, settings, telegram, 123, "BR")
         self.assertIn(
-            "已新增航空公司 BR。", telegram.replies[-1][1].text
+            "航空公司 BR 已在清單中。", telegram.replies[-1][1].text
         )
         self.assertEqual(
             store.get_user_search_settings("telegram:123").airlines,

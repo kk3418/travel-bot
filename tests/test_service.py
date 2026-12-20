@@ -3739,6 +3739,91 @@ class DefaultCriteriaAndValidationTests(ServiceTestsBase):
             reopened.close()
 
 
+    async def test_AC_A19_expired_dates_not_shifted_twice_across_midnight_lock(
+        self,
+    ) -> None:
+        class MidnightProvider:
+            configured = True
+
+            def __init__(self) -> None:
+                self.plans = []
+                self.started = asyncio.Event()
+                self.release = asyncio.Event()
+
+            async def search(self, plan, *, now):
+                self.plans.append(plan)
+                if len(self.plans) == 1:
+                    self.started.set()
+                    await self.release.wait()
+                return (
+                    make_date_result(
+                        plan.date_start,
+                        return_date=plan.date_end,
+                        offers=make_offers_for(
+                            1,
+                            departure_date=plan.date_start,
+                            return_date=plan.date_end,
+                        ),
+                    ),
+                )
+
+        provider = MidnightProvider()
+        clock = [
+            datetime(2026, 12, 21, 23, 59, 50, tzinfo=TAIPEI)
+        ]
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            line_user_ids=("U-a",),
+            clock=clock[0],
+        )
+        service._clock = lambda: clock[0]
+        self.store.save_user_search_settings(
+            "line:U-a",
+            UserSearchSettings(
+                date_start=date(2026, 11, 20),
+                date_end=date(2026, 11, 25),
+            ),
+            clock[0],
+        )
+        first = asyncio.create_task(
+            service.search(
+                criteria=make_criteria(
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 13),
+                )
+            )
+        )
+        await asyncio.wait_for(provider.started.wait(), timeout=1)
+        daily = asyncio.create_task(service.run_daily_search(clock[0]))
+        for _ in range(50):
+            if service._search_lock._waiters:
+                break
+            await asyncio.sleep(0)
+        self.assertTrue(service._search_lock._waiters)
+        clock[0] = datetime(
+            2026, 12, 22, 0, 0, 10, tzinfo=TAIPEI
+        )
+        provider.release.set()
+        await asyncio.wait_for(asyncio.gather(first, daily), timeout=2)
+        self.assertEqual(len(provider.plans), 2)
+        self.assertEqual(provider.plans[1].date_start, date(2026, 12, 22))
+        self.assertEqual(provider.plans[1].date_end, date(2026, 12, 27))
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-a"),
+            UserSearchSettings(
+                date_start=date(2026, 12, 22),
+                date_end=date(2026, 12, 27),
+            ),
+        )
+        self.assertTrue(
+            any(
+                "回程 2026-12-27" in message_text_content(message)
+                for _, messages in line.push_requests
+                for message in messages
+            )
+        )
+
+
 class DatesInteractiveAndCommandTests(ServiceTestsBase):
     CLOCK = datetime(2027, 1, 1, 9, 0, tzinfo=TAIPEI)
 
@@ -4773,13 +4858,35 @@ class AirlinesSettingsTests(ServiceTestsBase):
         # Duplicate additions do not duplicate the code or change the list.
         await line_reply("/airlines add")
         duplicate = await line_reply(" ci ")
-        self.assertEqual(
-            duplicate.line_menu.body.splitlines()[1],
-            "目前航空公司：9C、BR、CI、JL",
+        self.assertTrue(
+            duplicate.text.startswith(
+                "航空公司 CI 已在清單中。\n目前航空公司：9C、BR、CI、JL\n"
+            )
         )
         self.assertEqual(
             self.store.get_user_search_settings("line:shared").airlines,
             ("9C", "BR", "CI", "JL"),
+        )
+
+        # Adding an existing default code on a fresh user must not pin a
+        # personal override (so future config airline defaults still apply).
+        await line_reply("/airlines add", "fresh")
+        fresh_duplicate = await line_reply("ci", "fresh")
+        self.assertTrue(
+            fresh_duplicate.text.startswith("航空公司 CI 已在清單中。\n")
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:fresh"),
+            UserSearchSettings(),
+        )
+        await self._tg_send(service, "/airlines add", "fresh-tg")
+        await self._tg_send(service, "br", "fresh-tg")
+        self.assertTrue(
+            telegram.replies[-1][1].text.startswith("航空公司 BR 已在清單中。\n")
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:fresh-tg"),
+            UserSearchSettings(),
         )
 
         # Invalid codes reply with a readable error, clear pending, keep list.

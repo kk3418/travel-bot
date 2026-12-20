@@ -361,7 +361,7 @@ class TravelBotService:
     def format_push_messages(
         self, channel: str, outcome: SearchOutcome
     ) -> tuple[Message, ...]:
-        """One carousel of the cheapest dates, with a trailing failure page."""
+        """Up to 4 carousel pages of offers (no failure-annotation page)."""
         if outcome.status != "results":
             return ()
         # Daily pushes only send carousels; a warning-only result means the
@@ -857,6 +857,14 @@ class TravelBotService:
                 current_criteria = self.effective_criteria(
                     recipient, today=today
                 )
+                if code in current_criteria.airlines:
+                    await self._send_airlines_menu(
+                        target,
+                        recipient,
+                        current_criteria,
+                        prefix=f"航空公司 {code} 已在清單中。\n",
+                    )
+                    return
                 candidate = replace(
                     baseline,
                     airlines=normalize_airlines(
@@ -1033,6 +1041,14 @@ class TravelBotService:
                 current_criteria = self.effective_criteria(
                     recipient, today=today
                 )
+                if code in current_criteria.airlines:
+                    await self._send_airlines_menu(
+                        target,
+                        recipient,
+                        current_criteria,
+                        prefix=f"航空公司 {code} 已在清單中。\n",
+                    )
+                    return
                 candidate = replace(
                     baseline,
                     airlines=normalize_airlines(
@@ -1354,11 +1370,21 @@ class TravelBotService:
                 criteria = self._criteria_from_overrides(
                     overrides, today=local_date, user_id=recipient.key
                 )
+                # Use the normalized snapshot (e.g. expired dates shifted and
+                # persisted) so a lock wait across midnight does not shift the
+                # same stored range a second time.
+                normalized_overrides = self.store.get_user_search_settings(
+                    recipient.key
+                )
                 key = criteria.as_key()
                 if key in groups:
                     groups[key][2].append(recipient)
                 else:
-                    groups[key] = (criteria, overrides, [recipient])
+                    groups[key] = (
+                        criteria,
+                        normalized_overrides,
+                        [recipient],
+                    )
             if len(groups) > 1:
                 return await self._run_grouped_daily_search(
                     groups,
