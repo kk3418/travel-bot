@@ -798,12 +798,28 @@ class NotifySettingsStoreTests(unittest.TestCase):
                 "VALUES ('line:U-bad', 1, '9:00', '2026-12-21', ?)",
                 (self.now.isoformat(),),
             )
+            self.store._connection.execute(
+                "INSERT INTO user_notify_settings "
+                "(user_id, enabled, daily_time, start_date, updated_at) "
+                "VALUES ('line:U-bad-enabled', 'abc', '09:00', '2026-12-21', ?)",
+                (self.now.isoformat(),),
+            )
         with self.assertLogs("travelbot.store", level="WARNING") as logs:
             self.assertEqual(
                 self.store.get_notify_setting("line:U-bad"),
                 UserNotifySettings(),
             )
+            self.assertEqual(
+                self.store.get_notify_setting("line:U-bad-enabled"),
+                UserNotifySettings(),
+            )
         self.assertTrue(any("invalid stored notify" in line for line in logs.output))
+        self.assertTrue(
+            any(
+                "invalid stored notify enabled flag" in line
+                for line in logs.output
+            )
+        )
 
     def test_disable_clears_setting_but_keeps_daily_state(self) -> None:
         key = "line:U-1"
@@ -877,6 +893,51 @@ class NotifySettingsStoreTests(unittest.TestCase):
                 date(2026, 12, 22), "09:00", self.now
             ),
             ("line:U-a", "telegram:123", "line:U-future"),
+        )
+
+    def test_claim_due_notify_users_filters_allowed_channels(self) -> None:
+        day = date(2026, 12, 21)
+        self.store.register_recipient("line", "U-a", self.now)
+        self.store.register_recipient("telegram", "123", self.now)
+        self.store.save_notify_setting("line:U-a", "09:00", day, self.now)
+        self.store.save_notify_setting("telegram:123", "09:00", day, self.now)
+        self.assertEqual(
+            self.store.claim_due_notify_users(
+                day, "09:00", self.now, allowed_channels=("line",)
+            ),
+            ("line:U-a",),
+        )
+        self.assertEqual(
+            self.store.claim_due_notify_users(
+                day, "09:00", self.now, allowed_channels=()
+            ),
+            (),
+        )
+        self.assertEqual(
+            self.store.claim_due_notify_users(
+                day, "09:00", self.now, allowed_channels=("telegram",)
+            ),
+            ("telegram:123",),
+        )
+        self.assertEqual(
+            self.store.get_daily_push_state("line:U-a", day), "claimed"
+        )
+
+    def test_record_state_registration_and_daily_state_update(self) -> None:
+        day = date(2026, 12, 21)
+        self.assertFalse(self.store.is_recipient_registered("line", "U-a"))
+        self.store.register_recipient("line", "U-a", self.now)
+        self.assertTrue(self.store.is_recipient_registered("line", "U-a"))
+        self.assertFalse(self.store.is_recipient_registered("telegram", "U-a"))
+        self.store.record_daily_push_state("line:U-a", day, "notified", self.now)
+        self.assertEqual(
+            self.store.get_daily_push_state("line:U-a", day), "notified"
+        )
+        self.store.record_daily_push_state(
+            "line:U-a", day, "notified", self.now
+        )
+        self.assertEqual(
+            self.store.get_daily_push_state("line:U-a", day), "notified"
         )
 
     def test_daily_state_update_and_delete_if_claimed(self) -> None:

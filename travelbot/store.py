@@ -521,7 +521,19 @@ class NotificationStore:
                 """,
                 (user_id,),
             ).fetchone()
-        if row is None or int(row["enabled"]) != 1:
+        if row is None:
+            return UserNotifySettings()
+        raw_enabled = row["enabled"]
+        try:
+            enabled = int(raw_enabled)
+        except (TypeError, ValueError):
+            logger.warning(
+                "Ignoring invalid stored notify enabled flag for %s: %r",
+                _mask_user_id(user_id),
+                raw_enabled,
+            )
+            return UserNotifySettings()
+        if enabled != 1:
             return UserNotifySettings()
         raw_time = row["daily_time"]
         raw_start = row["start_date"]
@@ -628,15 +640,34 @@ class NotificationStore:
         local_date: date,
         hhmm: str,
         now: datetime,
+        *,
+        allowed_channels: Iterable[str] | None = None,
     ) -> tuple[str, ...]:
         """Atomically claim enabled, registered, due users for local_date/time."""
         if not isinstance(hhmm, str) or not _NOTIFY_TIME_PATTERN.fullmatch(hhmm):
             raise ValueError("hhmm must use strict HH:MM (24-hour).")
+        channels = (
+            None
+            if allowed_channels is None
+            else tuple(dict.fromkeys(allowed_channels))
+        )
+        if channels is not None and not channels:
+            return ()
+        channel_filter = ""
+        params: list[object] = [
+            hhmm,
+            local_date.isoformat(),
+            local_date.isoformat(),
+        ]
+        if channels is not None:
+            placeholders = ", ".join("?" for _ in channels)
+            channel_filter = f" AND r.channel IN ({placeholders})"
+            params.extend(channels)
         with self._lock:
             self._connection.execute("BEGIN IMMEDIATE")
             try:
                 rows = self._connection.execute(
-                    """
+                    f"""
                     SELECT n.user_id
                     FROM user_notify_settings n
                     JOIN registered_recipients r
@@ -649,10 +680,10 @@ class NotificationStore:
                           SELECT 1 FROM user_daily_push_state s
                           WHERE s.user_id = n.user_id
                             AND s.local_date = ?
-                      )
+                      ){channel_filter}
                     ORDER BY r.id
                     """,
-                    (hhmm, local_date.isoformat(), local_date.isoformat()),
+                    params,
                 ).fetchall()
                 claimed: list[str] = []
                 for row in rows:
@@ -703,6 +734,44 @@ class NotificationStore:
                 (status, now.isoformat(), user_id, local_date.isoformat()),
             )
             return cursor.rowcount == 1
+
+    def record_daily_push_state(
+        self,
+        user_id: str,
+        local_date: date,
+        status: str,
+        now: datetime,
+    ) -> None:
+        """Insert/update a state row (used for cross-midnight delivery dates)."""
+        with self._lock:
+            self._connection.execute(
+                """
+                INSERT INTO user_daily_push_state(
+                    user_id, local_date, status, updated_at
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id, local_date) DO UPDATE SET
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    user_id,
+                    local_date.isoformat(),
+                    status,
+                    now.isoformat(),
+                ),
+            )
+
+    def is_recipient_registered(self, channel: str, user_id: str) -> bool:
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT 1 FROM registered_recipients
+                WHERE channel = ? AND user_id = ?
+                LIMIT 1
+                """,
+                (channel, user_id),
+            ).fetchone()
+            return row is not None
 
     def delete_daily_push_state_if_claimed(
         self, user_id: str, local_date: date

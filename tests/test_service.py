@@ -1556,7 +1556,7 @@ class DailyRunTests(ServiceTestsBase):
         self.assertEqual(line.push_requests, [])
         self.assertIsNone(self.store.get_daily_push_state("line:U-a", NOW.date()))
 
-    async def test_unconfigured_provider_skips_before_search_and_marks_state(
+    async def test_unconfigured_provider_skips_before_search_without_claim(
         self,
     ) -> None:
         provider = FakeFlightProvider(configured=False)
@@ -1570,9 +1570,8 @@ class DailyRunTests(ServiceTestsBase):
         self.assertEqual(result.status, "source_unconfigured")
         self.assertEqual(provider.plans, [])
         self.assertEqual(line.push_requests, [])
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-allowed", NOW.date()),
-            "source_unconfigured",
+        self.assertIsNone(
+            self.store.get_daily_push_state("line:U-allowed", NOW.date())
         )
 
     async def test_AC7_immediate_query_acks_by_reply_then_pushes_result(self) -> None:
@@ -1840,7 +1839,9 @@ class DailyRunTests(ServiceTestsBase):
         with self.assertLogs("travelbot.service", level="WARNING"):
             await service.handle_follow(ReplyTarget("follow-reply"))
 
-    async def test_interrupted_schedule_is_not_reclaimed_same_day(self) -> None:
+    async def test_cancelled_before_push_clears_claim_and_can_retry_same_day(
+        self,
+    ) -> None:
         provider = SlowFakeFlightProvider(
             (
                 make_date_result(
@@ -1860,28 +1861,21 @@ class DailyRunTests(ServiceTestsBase):
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
-        # The claim happened before searching; an interrupted run is not
-        # retried on the same local day (at-most-once, no catch-up).
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-allowed", NOW.date()),
-            "claimed",
+        # Cancelled before any push attempt: the claim is cleared so a later
+        # run or changed time the same day can still deliver.
+        self.assertIsNone(
+            self.store.get_daily_push_state("line:U-allowed", NOW.date())
         )
         provider.release.set()
         result = await service.run_daily_search(NOW)
-        self.assertEqual(result.status, "no_due_users")
-        self.assertEqual(line.push_requests, [])
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(len(line.push_requests), 1)
         self.assertEqual(
             self.store.get_daily_push_state("line:U-allowed", NOW.date()),
-            "claimed",
-        )
-        next_day = datetime(2026, 12, 15, 9, 0, tzinfo=TAIPEI)
-        service._clock = lambda: next_day
-        result = await service.run_daily_search(next_day)
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-allowed", next_day.date()),
             "notified",
         )
+        again = await service.run_daily_search(NOW)
+        self.assertEqual(again.status, "no_due_users")
         self.assertEqual(len(line.push_requests), 1)
 
     async def test_cancel_after_store_close_does_not_mask_cancellation(self) -> None:
@@ -3196,10 +3190,11 @@ class GroupedDailyRunTests(ServiceTestsBase):
             ),
             "notified",
         )
-        self.assertIsNone(
+        self.assertEqual(
             self.store.get_daily_push_state(
                 "line:U-allowed", date(2026, 12, 15)
-            )
+            ),
+            "notified",
         )
         again = await service.run_daily_search(
             datetime(
@@ -3207,6 +3202,16 @@ class GroupedDailyRunTests(ServiceTestsBase):
             )
         )
         self.assertEqual(again.status, "no_due_users")
+        self.assertEqual(len(provider.plans), 2)
+        self.assertEqual(len(line.push_requests), 1)
+        # The push delivered after midnight counts as that local day's one
+        # push, so 23:59 on the new day must not push a second time.
+        next_day_slot = await service.run_daily_search(
+            datetime(
+                2026, 12, 15, 23, 59, tzinfo=ZoneInfo("Asia/Taipei")
+            )
+        )
+        self.assertEqual(next_day_slot.status, "no_due_users")
         self.assertEqual(len(provider.plans), 2)
         self.assertEqual(len(line.push_requests), 1)
 
@@ -3238,9 +3243,8 @@ class GroupedDailyRunTests(ServiceTestsBase):
         self.seed_notify("line:U-allowed")
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "source_unconfigured")
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-allowed", NOW.date()),
-            "source_unconfigured",
+        self.assertIsNone(
+            self.store.get_daily_push_state("line:U-allowed", NOW.date())
         )
         self.assertEqual(line.push_requests, [])
 
@@ -8156,14 +8160,52 @@ class NotifyScheduleTests(ServiceTestsBase):
         await service.close()
         self.assertTrue(task.cancelled())
         self.assertEqual(service._background_tasks, set())
+        self.assertEqual(service._active_claims, {})
         self.assertEqual(line.push_requests, [])
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-            "claimed",
+        self.assertIsNone(
+            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14))
         )
         closing = await service.tick_due_notifications(clock[0])
         self.assertEqual(closing.status, "closing")
         self.assertEqual(provider.calls, 1)
+
+
+    async def test_AC_B5_cancelled_background_task_then_changed_time_same_day_pushes(
+        self,
+    ) -> None:
+        clock = [datetime(2026, 12, 14, 8, 59, tzinfo=TAIPEI)]
+        provider = GatedPlanProvider(results_for_plan)
+        service, provider, line, _ = self._setup_service(clock, provider)
+        await self.send_command(
+            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
+        )
+        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
+        result = await service.tick_due_notifications(clock[0])
+        self.assertEqual(result.status, "claimed")
+        await asyncio.wait_for(provider.first_started.wait(), timeout=1)
+        await service.close()
+        self.assertIsNone(
+            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14))
+        )
+        # Restart-like fresh service on the same DB; user moves to 10:00.
+        provider.release_first.set()
+        fresh, fresh_provider, fresh_line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            line_user_ids=(),
+            clock=clock[0],
+        )
+        fresh._clock = lambda: clock[0]
+        await self.send_command(
+            fresh, fresh_line, LINE_CHANNEL, "U-a", "/notify 10:00"
+        )
+        clock[0] = datetime(2026, 12, 14, 10, 0, tzinfo=TAIPEI)
+        result = await fresh.run_daily_search(clock[0])
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(len(fresh_line.push_requests), 1)
+        self.assertEqual(
+            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
+            "notified",
+        )
 
 
 class CompatibilityAndCacheTests(ServiceTestsBase):

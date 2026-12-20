@@ -169,6 +169,9 @@ class TravelBotService:
         self._pending_telegram_settings: dict[str, _PendingTelegramSetting] = {}
         self._pending_line_settings: dict[str, _PendingLineSetting] = {}
         self._background_tasks: set[asyncio.Task[object]] = set()
+        self._active_claims: dict[
+            asyncio.Task[object], tuple[tuple[str, ...], date]
+        ] = {}
         self._closing = False
         # One-time migration of legacy allowlist env values into SQLite. The
         # import flag makes repeated service construction a no-op.
@@ -187,11 +190,20 @@ class TravelBotService:
     async def close(self) -> None:
         """Stop accepting scheduled work and cancel in-flight push tasks."""
         self._closing = True
-        tasks = tuple(self._background_tasks)
-        for task in tasks:
+        entries = [
+            (task, self._active_claims.get(task))
+            for task in tuple(self._background_tasks)
+        ]
+        for task, _ in entries:
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        if entries:
+            await asyncio.gather(
+                *(task for task, _ in entries), return_exceptions=True
+            )
+        for task, claim_info in entries:
+            self._active_claims.pop(task, None)
+            if claim_info is not None:
+                self._clear_claimed_rows(*claim_info)
         self._background_tasks.clear()
 
     def get_user_search_settings(self, recipient: Recipient) -> UserSearchSettings:
@@ -1359,18 +1371,57 @@ class TravelBotService:
         except Exception:
             logger.exception("Could not process inbound event.")
 
+    def _configured_channels(self) -> tuple[str, ...]:
+        return tuple(
+            channel
+            for channel in self.transport.channels
+            if self.transport.configured(channel)
+        )
+
+    def _task_done(self, task: asyncio.Task[object]) -> None:
+        self._background_tasks.discard(task)
+        self._active_claims.pop(task, None)
+
+    def _clear_claimed_rows(
+        self, claimed: tuple[str, ...], local_date: date
+    ) -> None:
+        try:
+            for key in claimed:
+                self.store.delete_daily_push_state_if_claimed(
+                    key, local_date
+                )
+        except Exception:
+            logger.warning(
+                "Could not clear cancelled daily-push claims.",
+                exc_info=True,
+            )
+
+    async def _claim_due_for(
+        self, current: datetime
+    ) -> tuple[tuple[str, ...], date, str]:
+        local_date = current.date()
+        hhmm = current.strftime("%H:%M")
+        channels = self._configured_channels()
+        if not channels:
+            return (), local_date, hhmm
+        claimed = self.store.claim_due_notify_users(
+            local_date,
+            hhmm,
+            current,
+            allowed_channels=channels,
+        )
+        return claimed, local_date, hhmm
+
     async def tick_due_notifications(
         self, now: datetime | None = None
     ) -> RunResult:
         """Lightweight per-minute tick: claim due users and schedule delivery."""
         if self._closing:
             return RunResult(status="closing")
+        if not self.provider.configured:
+            return RunResult(status="source_unconfigured")
         current = (now or self.now()).astimezone(self.settings.timezone)
-        local_date = current.date()
-        hhmm = current.strftime("%H:%M")
-        claimed = self.store.claim_due_notify_users(
-            local_date, hhmm, current
-        )
+        claimed, local_date, hhmm = await self._claim_due_for(current)
         if not claimed:
             return RunResult(status="no_due_users")
         task = asyncio.create_task(
@@ -1382,7 +1433,8 @@ class TravelBotService:
             )
         )
         self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        self._active_claims[task] = (claimed, local_date)
+        task.add_done_callback(self._task_done)
         return RunResult(status="claimed", matches=len(claimed))
 
     async def _deliver_claimed_users_safely(
@@ -1394,7 +1446,7 @@ class TravelBotService:
         current: datetime,
     ) -> None:
         try:
-            await self._deliver_claimed_users(
+            await self._deliver_with_cleanup(
                 claimed,
                 local_date=local_date,
                 hhmm=hhmm,
@@ -1406,19 +1458,36 @@ class TravelBotService:
             logger.exception("Daily notify delivery task failed.")
             self._finish_states_for(claimed, local_date, "failed")
 
+    async def _deliver_with_cleanup(
+        self,
+        claimed: tuple[str, ...],
+        *,
+        local_date: date,
+        hhmm: str,
+        current: datetime,
+    ) -> RunResult:
+        try:
+            return await self._deliver_claimed_users(
+                claimed,
+                local_date=local_date,
+                hhmm=hhmm,
+                current=current,
+            )
+        except asyncio.CancelledError:
+            self._clear_claimed_rows(claimed, local_date)
+            raise
+
     async def run_daily_search(
         self, now: datetime | None = None, *, scheduled: bool = True
     ) -> RunResult:
         """Synchronously deliver all users due at ``now`` (for manual/test use)."""
+        if not self.provider.configured:
+            return RunResult(status="source_unconfigured")
         current = (now or self.now()).astimezone(self.settings.timezone)
-        local_date = current.date()
-        hhmm = current.strftime("%H:%M")
-        claimed = self.store.claim_due_notify_users(
-            local_date, hhmm, current
-        )
+        claimed, local_date, hhmm = await self._claim_due_for(current)
         if not claimed:
             return RunResult(status="no_due_users")
-        return await self._deliver_claimed_users(
+        return await self._deliver_with_cleanup(
             claimed,
             local_date=local_date,
             hhmm=hhmm,
@@ -1569,10 +1638,9 @@ class TravelBotService:
                     state = self.store.get_daily_push_state(
                         recipient.key, local_date
                     )
-                    current_registered = (
-                        recipient.channel,
-                        recipient.user_id,
-                    ) in set(self.store.list_recipients())
+                    current_registered = self.store.is_recipient_registered(
+                        recipient.channel, recipient.user_id
+                    )
                     if not (
                         setting.enabled
                         and self.transport.configured(recipient.channel)
@@ -1586,6 +1654,11 @@ class TravelBotService:
                             recipient.key, local_date
                         )
                         continue
+                    push_now = self.now()
+                    if not self.store.update_daily_push_state(
+                        recipient.key, local_date, "pushing", push_now
+                    ):
+                        continue
                     try:
                         pushed = await self._push_message_batches(
                             recipient,
@@ -1596,28 +1669,42 @@ class TravelBotService:
                             ),
                         )
                     except asyncio.CancelledError:
+                        # State stays "pushing" so an uncertain in-flight
+                        # delivery is not repeated later the same day.
                         raise
                     except Exception:
                         logger.exception(
                             "%s push failed unexpectedly.", group_label
                         )
                         pushed = False
+                    finish_now = self.now()
                     if pushed:
                         group_delivered += 1
                         delivered_users += 1
-                        self.store.update_daily_push_state(
+                        updated = self.store.update_daily_push_state(
                             recipient.key,
                             local_date,
                             "notified",
-                            self.now(),
+                            finish_now,
                         )
+                        if updated:
+                            finish_date = finish_now.date()
+                            if finish_date != local_date:
+                                # A 23:59 push completing after midnight
+                                # counts as the new local day's one push too.
+                                self.store.record_daily_push_state(
+                                    recipient.key,
+                                    finish_date,
+                                    "notified",
+                                    finish_now,
+                                )
                     else:
                         failed_users += 1
                         self.store.update_daily_push_state(
                             recipient.key,
                             local_date,
                             "delivery_error",
-                            self.now(),
+                            finish_now,
                         )
             if group_delivered == 0 and any_messages:
                 failure_kinds.append("delivery_error")
