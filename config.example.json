@@ -5,7 +5,6 @@
   },
   "origin": "TPE",
   "destination": "FUK",
-  "trip_days": 6,
   "airlines": ["CI", "BR", "JL", "CX", "JX", "IT"],
   "daily_search_limit": 10,
   "rate_limit": {

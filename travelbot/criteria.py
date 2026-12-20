@@ -3,16 +3,12 @@ from __future__ import annotations
 import re
 from datetime import date, timedelta
 
-from .config import (
-    MAX_DATE_RANGE_DAYS,
-    MAX_TRIP_DAYS,
-    MIN_TRIP_DAYS,
-    Settings,
-)
+from .config import Settings
 from .models import SearchCriteria, UserSearchSettings
 
-DEFAULT_SEARCH_RANGE_DAYS = MAX_DATE_RANGE_DAYS
+DEFAULT_RETURN_OFFSET_DAYS = 7
 _AIRPORT_PATTERN = re.compile(r"^[A-Z]{3}$")
+_AIRLINE_PATTERN = re.compile(r"^[A-Z0-9]{2}$")
 _DATE_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 
@@ -25,9 +21,9 @@ class SearchValidationError(ValueError):
 
 
 def default_date_range(today: date) -> tuple[date, date]:
-    """Default travel window: tomorrow through +13 days (14 days inclusive)."""
+    """Default trip: depart tomorrow, return seven days later (8 days inclusive)."""
     start = today + timedelta(days=1)
-    end = start + timedelta(days=DEFAULT_SEARCH_RANGE_DAYS - 1)
+    end = start + timedelta(days=DEFAULT_RETURN_OFFSET_DAYS)
     return start, end
 
 
@@ -48,31 +44,56 @@ def normalize_destination(value: str, *, origin: str) -> str:
     return code
 
 
-def parse_trip_days_value(value: str, *, field: str = "trip_days") -> int:
+def normalize_airline_code(value: str, *, field: str = "airlines") -> str:
     if not isinstance(value, str):
         raise SearchValidationError(
-            f"旅遊天數需為 {MIN_TRIP_DAYS}～{MAX_TRIP_DAYS} 的整數。",
-            field=field,
+            "航空公司代碼需為 2 碼英數。", field=field
+        )
+    code = value.strip().upper()
+    if not _AIRLINE_PATTERN.fullmatch(code):
+        raise SearchValidationError(
+            "航空公司代碼需為 2 碼英數。", field=field
+        )
+    return code
+
+
+def normalize_airlines(
+    values: tuple[str, ...] | list[str], *, field: str = "airlines"
+) -> tuple[str, ...]:
+    """Validate, upper-case, dedupe and canonically sort an airline list."""
+    if not isinstance(values, (tuple, list)):
+        raise SearchValidationError(
+            "航空公司清單需為至少 1 家的 2 碼英數代碼。", field=field
+        )
+    codes: set[str] = set()
+    for value in values:
+        codes.add(normalize_airline_code(value, field=field))
+    if not codes:
+        raise SearchValidationError(
+            "航空公司清單至少需包含 1 家航空公司。", field=field
+        )
+    return tuple(sorted(codes))
+
+
+def parse_airlines_value(value: str, *, field: str = "airlines") -> tuple[str, ...]:
+    """Parse the comma-separated API airline list."""
+    if not isinstance(value, str):
+        raise SearchValidationError(
+            "航空公司代碼需為 2 碼英數。", field=field
         )
     raw = value.strip()
-    if not raw or not raw.isascii() or not raw.isdigit():
+    if not raw:
         raise SearchValidationError(
-            f"旅遊天數需為 {MIN_TRIP_DAYS}～{MAX_TRIP_DAYS} 的整數。",
-            field=field,
+            "航空公司清單至少需包含 1 家航空公司。", field=field
         )
-    digits = raw.lstrip("0") or "0"
-    if len(digits) > len(str(MAX_TRIP_DAYS)):
-        raise SearchValidationError(
-            f"旅遊天數需為 {MIN_TRIP_DAYS}～{MAX_TRIP_DAYS} 的整數。",
-            field=field,
-        )
-    parsed = int(digits)
-    if parsed < MIN_TRIP_DAYS or parsed > MAX_TRIP_DAYS:
-        raise SearchValidationError(
-            f"旅遊天數需為 {MIN_TRIP_DAYS}～{MAX_TRIP_DAYS} 的整數。",
-            field=field,
-        )
-    return parsed
+    codes: list[str] = []
+    for part in raw.split(","):
+        if not part.strip():
+            raise SearchValidationError(
+                "航空公司代碼需為 2 碼英數。", field=field
+            )
+        codes.append(normalize_airline_code(part, field=field))
+    return normalize_airlines(tuple(codes), field=field)
 
 
 def parse_date_value(value: str, *, field: str) -> date:
@@ -93,7 +114,9 @@ def parse_date_value(value: str, *, field: str) -> date:
         ) from error
 
 
-def validate_criteria(criteria: SearchCriteria) -> None:
+def validate_criteria(
+    criteria: SearchCriteria, *, today: date | None = None
+) -> None:
     if not isinstance(criteria.origin, str) or not _AIRPORT_PATTERN.fullmatch(
         criteria.origin
     ):
@@ -110,31 +133,99 @@ def validate_criteria(criteria: SearchCriteria) -> None:
         raise SearchValidationError(
             f"目的地不得與出發地相同（{criteria.origin}）。", field="destination"
         )
-    if criteria.date_start > criteria.date_end:
-        raise SearchValidationError(
-            "搜索日期開始日不得晚於結束日。", field="date_start"
-        )
-    search_days = criteria.search_days
-    if search_days > MAX_DATE_RANGE_DAYS:
-        raise SearchValidationError(
-            f"搜索日期範圍（含頭尾）不得超過 {MAX_DATE_RANGE_DAYS} 天。",
-            field="date_end",
-        )
-    if (
-        isinstance(criteria.trip_days, bool)
-        or not isinstance(criteria.trip_days, int)
-        or criteria.trip_days < MIN_TRIP_DAYS
-        or criteria.trip_days > MAX_TRIP_DAYS
+    if not isinstance(criteria.date_start, date) or not isinstance(
+        criteria.date_end, date
     ):
         raise SearchValidationError(
-            f"旅遊天數需為 {MIN_TRIP_DAYS}～{MAX_TRIP_DAYS} 的整數。",
-            field="trip_days",
+            "日期格式需為 YYYY-MM-DD。", field="date_start"
         )
-    if criteria.trip_days > search_days:
+    if criteria.date_start > criteria.date_end:
         raise SearchValidationError(
-            f"旅遊天數（{criteria.trip_days} 天）不得大於搜索天數（{search_days} 天）。",
-            field="trip_days",
+            "出發日不得晚於回程日。", field="date_start"
         )
+    if today is not None and criteria.date_start < today:
+        raise SearchValidationError(
+            "出發日不得早於今天。", field="date_start"
+        )
+    airlines = criteria.airlines
+    if not isinstance(airlines, (tuple, list)) or not airlines:
+        raise SearchValidationError(
+            "航空公司清單至少需包含 1 家航空公司。", field="airlines"
+        )
+    for code in airlines:
+        if not isinstance(code, str) or not _AIRLINE_PATTERN.fullmatch(code):
+            raise SearchValidationError(
+                "航空公司代碼需為 2 碼英數。", field="airlines"
+            )
+
+
+def shift_expired_date_range(
+    date_start: date, date_end: date, *, today: date
+) -> tuple[date | None, date | None]:
+    """Shift an expired stored range to start tomorrow, keeping its length.
+
+    Returns ``(None, None)`` when the shifted range cannot be represented
+    (e.g. it would overflow ``date.max``); callers then fall back to defaults.
+    """
+    days = (date_end - date_start).days + 1
+    if days <= 0:
+        return None, None
+    new_start = today + timedelta(days=1)
+    try:
+        new_end = new_start + timedelta(days=days - 1)
+    except (OverflowError, ValueError):
+        return None, None
+    if new_end > date.max or new_end < new_start:
+        return None, None
+    return new_start, new_end
+
+
+def normalize_stored_overrides(
+    overrides: UserSearchSettings, *, today: date
+) -> tuple[UserSearchSettings, bool]:
+    """Normalize stored overrides: shift expired dates and validate airlines.
+
+    Returns the normalized overrides and whether they changed (the caller
+    persists the change when it has a store available).
+    """
+    changed = False
+    date_start, date_end = overrides.date_start, overrides.date_end
+    if (date_start is None) != (date_end is None):
+        date_start = date_end = None
+        changed = True
+    elif date_start is not None and date_end is not None:
+        if date_start > date_end:
+            date_start = date_end = None
+            changed = True
+        elif date_start < today:
+            date_start, date_end = shift_expired_date_range(
+                date_start, date_end, today=today
+            )
+            changed = True
+    airlines = overrides.airlines
+    if airlines is not None:
+        try:
+            normalized_airlines = normalize_airlines(airlines)
+        except SearchValidationError:
+            normalized_airlines = None
+        if normalized_airlines != tuple(airlines):
+            changed = True
+        airlines = normalized_airlines
+    if (
+        date_start != overrides.date_start
+        or date_end != overrides.date_end
+        or airlines != overrides.airlines
+    ):
+        changed = True
+    return (
+        UserSearchSettings(
+            destination=overrides.destination,
+            date_start=date_start,
+            date_end=date_end,
+            airlines=airlines,
+        ),
+        changed,
+    )
 
 
 def resolve_criteria(
@@ -143,22 +234,27 @@ def resolve_criteria(
     *,
     today: date,
 ) -> SearchCriteria:
-    destination = overrides.destination or settings.destination
-    trip_days = (
-        settings.trip_days if overrides.trip_days is None else overrides.trip_days
+    destination = (
+        normalize_destination(overrides.destination, origin=settings.origin)
+        if overrides.destination is not None
+        else settings.destination
     )
-    if overrides.date_start is not None and overrides.date_end is not None:
-        date_start, date_end = overrides.date_start, overrides.date_end
-    else:
+    date_start, date_end = overrides.date_start, overrides.date_end
+    if date_start is None or date_end is None:
         date_start, date_end = default_date_range(today)
+    airlines = (
+        overrides.airlines
+        if overrides.airlines is not None
+        else settings.airlines
+    )
     criteria = SearchCriteria(
         origin=settings.origin,
         destination=destination,
         date_start=date_start,
         date_end=date_end,
-        trip_days=trip_days,
+        airlines=normalize_airlines(airlines),
     )
-    validate_criteria(criteria)
+    validate_criteria(criteria, today=today)
     return criteria
 
 
@@ -169,20 +265,14 @@ def default_criteria(settings: Settings, *, today: date) -> SearchCriteria:
 def recover_effective_criteria(
     settings: Settings, overrides: UserSearchSettings, *, today: date
 ) -> SearchCriteria:
-    """Recover a valid criteria from stored overrides after config changes.
+    """Recover a valid criteria from stored overrides after config/date changes.
 
-    Unlike ``resolve_criteria`` (which strictly rejects invalid new input),
-    this keeps every override that is still valid and only drops/adapts the
-    conflicting part:
-
-    - a destination equal to the current origin falls back to config;
-    - an invalid / impossible stored date range falls back to the dynamic
-      default window;
-    - if the user explicitly set a valid date range but the config default
-      trip_days now exceeds it, the explicit date range wins and trip_days is
-      clamped to the range length;
-    - if an explicit trip_days conflicts with explicit dates, the default
-      14-day window is used so the explicit trip_days is preserved.
+    - an invalid destination equal to the current origin falls back to config;
+    - an invalid or expired date range falls back to the dynamic default;
+    - an invalid airline override falls back to config airlines;
+    - an expired, structurally valid date range is shifted forward preserving
+      its inclusive length (see ADD-A2), or falls back to defaults if it
+      cannot be represented.
     """
     destination = overrides.destination
     if destination is not None:
@@ -194,51 +284,34 @@ def recover_effective_criteria(
             destination = None
 
     date_start, date_end = overrides.date_start, overrides.date_end
-    explicit_dates = date_start is not None and date_end is not None
-    if (
-        not explicit_dates
-        or date_start > date_end
-        or (date_end - date_start).days + 1 > MAX_DATE_RANGE_DAYS
-    ):
+    if date_start is None or date_end is None or date_start > date_end:
         date_start, date_end = default_date_range(today)
-        explicit_dates = False
-    search_days = (date_end - date_start).days + 1
-    if search_days < MIN_TRIP_DAYS:
-        date_start, date_end = default_date_range(today)
-        search_days = MAX_DATE_RANGE_DAYS
-        explicit_dates = False
-
-    trip_days = (
-        settings.trip_days if overrides.trip_days is None else overrides.trip_days
-    )
-    if (
-        isinstance(trip_days, bool)
-        or not isinstance(trip_days, int)
-        or trip_days < MIN_TRIP_DAYS
-        or trip_days > MAX_TRIP_DAYS
-    ):
-        trip_days = settings.trip_days
-    if trip_days > search_days:
-        if explicit_dates and overrides.trip_days is None:
-            # Preserve the user's explicit date range; adapt config fallback.
-            trip_days = search_days
-        else:
-            # Conflicting explicit overrides: keep explicit trip_days and
-            # fall back dates to the dynamic 14-day window.
+    elif date_start < today:
+        shifted_start, shifted_end = shift_expired_date_range(
+            date_start, date_end, today=today
+        )
+        if shifted_start is None or shifted_end is None:
             date_start, date_end = default_date_range(today)
-            search_days = MAX_DATE_RANGE_DAYS
-            if trip_days > search_days:
-                trip_days = search_days
+        else:
+            date_start, date_end = shifted_start, shifted_end
+
+    airlines = overrides.airlines
+    if airlines is None:
+        airlines = settings.airlines
+    try:
+        normalized_airlines = normalize_airlines(airlines)
+    except SearchValidationError:
+        normalized_airlines = normalize_airlines(settings.airlines)
 
     criteria = SearchCriteria(
         origin=settings.origin,
         destination=destination or settings.destination,
         date_start=date_start,
         date_end=date_end,
-        trip_days=trip_days,
+        airlines=normalized_airlines,
     )
     try:
-        validate_criteria(criteria)
+        validate_criteria(criteria, today=today)
     except SearchValidationError:
         return default_criteria(settings, today=today)
     return criteria
@@ -249,47 +322,48 @@ def repair_user_settings(
 ) -> UserSearchSettings:
     """Return a strictly resolvable baseline matching recovered criteria.
 
-    Used by setting commands after a config change made stored overrides
+    Used by setting commands after a config/date change made stored overrides
     conflict with the new config: display the recovered values and let a
     setting command persist a repaired baseline plus its new field.
     """
+    normalized, _ = normalize_stored_overrides(overrides, today=today)
     try:
-        resolve_criteria(settings, overrides, today=today)
-        return overrides
+        resolve_criteria(settings, normalized, today=today)
+        return normalized
     except SearchValidationError:
         pass
-    recovered = recover_effective_criteria(settings, overrides, today=today)
+    recovered = recover_effective_criteria(
+        settings, normalized, today=today
+    )
     destination = (
-        overrides.destination
-        if overrides.destination is not None
-        and overrides.destination == recovered.destination
+        normalized.destination
+        if normalized.destination is not None
+        and normalized.destination == recovered.destination
         else None
     )
     if (
-        overrides.date_start is not None
-        and overrides.date_end is not None
-        and overrides.date_start == recovered.date_start
-        and overrides.date_end == recovered.date_end
+        normalized.date_start is not None
+        and normalized.date_end is not None
+        and normalized.date_start == recovered.date_start
+        and normalized.date_end == recovered.date_end
     ):
-        date_start, date_end = overrides.date_start, overrides.date_end
+        date_start, date_end = normalized.date_start, normalized.date_end
     else:
         date_start = date_end = None
-    trip_days: int | None = None
+    airlines: tuple[str, ...] | None = None
     if (
-        overrides.trip_days is not None
-        and overrides.trip_days == recovered.trip_days
+        normalized.airlines is not None
+        and tuple(sorted(normalized.airlines)) == recovered.airlines
     ):
-        trip_days = overrides.trip_days
+        airlines = normalized.airlines
     elif (
-        overrides.trip_days is None
-        and recovered.trip_days != settings.trip_days
+        normalized.airlines is None
+        and recovered.airlines != tuple(sorted(settings.airlines))
     ):
-        # Recovery clamped the config fallback to fit an explicit date range;
-        # materialize that displayed value so the candidate stays valid.
-        trip_days = recovered.trip_days
+        airlines = recovered.airlines
     return UserSearchSettings(
         destination=destination,
-        trip_days=trip_days,
         date_start=date_start,
         date_end=date_end,
+        airlines=airlines,
     )

@@ -16,9 +16,6 @@ logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent.parent
 AIRLINE_CODE_PATTERN = re.compile(r"^[A-Z0-9]{2}$")
 AIRPORT_CODE_PATTERN = re.compile(r"^[A-Z]{3}$")
-MAX_DATE_RANGE_DAYS = 14
-MIN_TRIP_DAYS = 2
-MAX_TRIP_DAYS = 14
 REMOVED_CONFIG_KEYS = (
     "destinations_file",
     "origin_airports",
@@ -28,6 +25,7 @@ REMOVED_CONFIG_KEYS = (
     "monitors",
     "date_start",
     "date_end",
+    "trip_days",
 )
 
 
@@ -56,7 +54,6 @@ class Settings:
     daily_at: time
     origin: str
     destination: str
-    trip_days: int
     airlines: tuple[str, ...]
     daily_search_limit: int
     state_path: Path
@@ -113,9 +110,10 @@ def load_settings(
         raise ConfigurationError(
             "Config keys no longer supported: "
             + ", ".join(f"'{key}'" for key in removed_keys)
-            + ". Remove them from config.json; the bot now searches a single route "
-            "configured by origin, destination, trip_days and airlines, and "
-            "computes the default 14-day search window from today."
+            + ". Remove them from config.json; the bot now searches a single "
+            "round-trip date pair (departure date_start and return date_end) "
+            "configured by origin, destination and airlines, with dynamic "
+            "default dates computed from today."
         )
 
     root = path.parent
@@ -136,12 +134,6 @@ def load_settings(
             "'origin' and 'destination' must be different airports."
         )
 
-    trip_days = _int_in_range(
-        raw.get("trip_days"),
-        "trip_days",
-        minimum=MIN_TRIP_DAYS,
-        maximum=MAX_TRIP_DAYS,
-    )
     airlines = _airline_codes(raw.get("airlines"))
     daily_search_limit = _int_in_range(
         raw.get("daily_search_limit", 10),
@@ -170,7 +162,6 @@ def load_settings(
         daily_at=daily_at,
         origin=origin,
         destination=destination,
-        trip_days=trip_days,
         airlines=airlines,
         daily_search_limit=daily_search_limit,
         state_path=state_path,

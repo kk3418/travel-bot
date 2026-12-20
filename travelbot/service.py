@@ -19,22 +19,20 @@ from .bot.commands import CommandError, SlashCommand, parse_slash_command
 from .bot.message import (
     CarouselMessage,
     LineDatePickerAction,
+    LineMenu,
     Message,
     StatusMessage,
 )
-from .config import (
-    MAX_DATE_RANGE_DAYS,
-    MAX_TRIP_DAYS,
-    MIN_TRIP_DAYS,
-    Settings,
-)
+from .config import Settings
 from .criteria import (
     SearchValidationError,
     default_criteria,
     default_date_range,
+    normalize_airline_code,
+    normalize_airlines,
     normalize_destination,
+    normalize_stored_overrides,
     parse_date_value,
-    parse_trip_days_value,
     recover_effective_criteria,
     repair_user_settings,
     resolve_criteria,
@@ -46,7 +44,7 @@ from .models import (
     SearchOutcome,
     UserSearchSettings,
 )
-from .pricing import build_search_plan, select_outcome
+from .pricing import MAX_RESULT_OFFERS, build_search_plan, select_outcome
 from .provider import FlightProvider, FlightProviderError, FlightSourceNotConfigured
 from .store import NotificationStore
 
@@ -63,43 +61,34 @@ WELCOME_MESSAGE_TEMPLATE = (
     "可用指令：\n"
     "/query — 立即查詢目前設定\n"
     "/destination [3碼IATA] — 查看或設定目的地\n"
-    "/days [N] — 查看或設定旅遊天數\n"
-    "/dates [開始] [結束] — 查看或設定搜索日期區間\n"
+    "/airlines — 查看或設定航空公司清單\n"
+    "/dates [出發日] [回程日] — 查看或設定出發與回程日期\n"
     "/reset — 清除個人設定，回復預設"
 )
-TELEGRAM_WELCOME_MESSAGE_TEMPLATE = (
-    "歡迎使用機票提醒 bot！\n"
-    "目前航線：{origin} ⇄ {destination}\n"
-    "可用指令：\n"
-    "/query — 立即查詢目前設定\n"
-    "/destination [3碼IATA] — 查看或設定目的地\n"
-    "/days [N] — 查看或設定旅遊天數\n"
-    "/dates [開始] [結束] — 查看或設定搜索日期區間\n"
-    "/reset — 清除個人設定，回復預設"
-)
+TELEGRAM_WELCOME_MESSAGE_TEMPLATE = WELCOME_MESSAGE_TEMPLATE
 TELEGRAM_DESTINATION_PROMPT_TEMPLATE = (
     "目前旅遊目的地：{destination}（出發地：{origin}）。\n"
     "請回覆新的目的地（3 碼 IATA，例如 KIX）。"
 )
-TELEGRAM_TRIP_DAYS_PROMPT_TEMPLATE = (
-    "目前旅遊天數：{trip_days} 天（{trip_days} 天 {nights} 夜）。\n"
-    "請回覆新的旅遊天數（{min_days}～{max_days} 的整數）。"
-)
 TELEGRAM_DATES_START_PROMPT_TEMPLATE = (
-    "目前搜索日期：{date_start}～{date_end}（共 {search_days} 天）。\n"
-    "請選擇或回覆開始日期（YYYY-MM-DD）。"
+    "目前出發日期：{date_start}（回程日期：{date_end}）。\n"
+    "請選擇或回覆出發日期（YYYY-MM-DD）。"
 )
 TELEGRAM_DATES_END_PROMPT_TEMPLATE = (
-    "開始日期：{date_start}。\n"
-    "請選擇或回覆結束日期（YYYY-MM-DD，最多 {max_days} 天）。"
+    "出發日期：{date_start}。\n"
+    "請選擇或回覆回程日期（YYYY-MM-DD）。"
 )
+AIRLINES_ADD_PROMPT = "請回覆要新增的航空公司代碼（2 碼英數，例如 CI）。"
+AIRLINES_AT_LEAST_ONE_MESSAGE = "至少需保留 1 家航空公司。"
 _TELEGRAM_REMOVE_KEYBOARD: dict[str, object] = {"remove_keyboard": True}
 _LINE_INTERACTIVE_MIN_DATE = date(1900, 1, 1)
-_LINE_INTERACTIVE_MAX_START_DATE = date(2100, 12, 18)
+_LINE_INTERACTIVE_MAX_START_DATE = date(2100, 12, 30)
+_LINE_INTERACTIVE_MAX_END_DATE = date(2100, 12, 31)
 _LINE_DATES_START_PICKER_DATA = "line_settings:dates_start"
 _LINE_DATES_END_PICKER_DATA = "line_settings:dates_end"
-_LINE_DATES_START_PICKER_LABEL = "選擇開始日期"
-_LINE_DATES_END_PICKER_LABEL = "選擇結束日期"
+_LINE_DATES_START_PICKER_LABEL = "選擇出發日期"
+_LINE_DATES_END_PICKER_LABEL = "選擇回程日期"
+_TELEGRAM_DATE_BUTTON_DAYS = 14
 
 
 @dataclass(frozen=True)
@@ -122,11 +111,29 @@ def _force_reply_markup(placeholder: str) -> dict[str, object]:
 
 
 def _telegram_date_keyboard(start_date: date) -> dict[str, object]:
-    buttons = [
-        {"text": (start_date + timedelta(days=offset)).isoformat()}
-        for offset in range(MAX_DATE_RANGE_DAYS)
-    ]
+    buttons: list[dict[str, str]] = []
+    for offset in range(_TELEGRAM_DATE_BUTTON_DAYS):
+        try:
+            value = start_date + timedelta(days=offset)
+        except OverflowError:
+            break
+        buttons.append({"text": value.isoformat()})
     rows = [buttons[index : index + 4] for index in range(0, len(buttons), 4)]
+    return {
+        "keyboard": rows,
+        "one_time_keyboard": True,
+        "resize_keyboard": True,
+    }
+
+
+def _telegram_airline_keyboard(codes: tuple[str, ...]) -> dict[str, object]:
+    buttons = [
+        {"text": f"/airlines toggle {code}"} for code in codes
+    ] + [
+        {"text": "/airlines add"},
+        {"text": "/airlines reset"},
+    ]
+    rows = [buttons[index : index + 2] for index in range(0, len(buttons), 2)]
     return {
         "keyboard": rows,
         "one_time_keyboard": True,
@@ -183,6 +190,19 @@ class TravelBotService:
         today: date,
         user_id: str | None = None,
     ) -> SearchCriteria:
+        normalized, changed = normalize_stored_overrides(overrides, today=today)
+        if changed and user_id is not None:
+            try:
+                self.store.save_user_search_settings(
+                    user_id, normalized, self.now()
+                )
+            except ValueError:
+                logger.warning(
+                    "Could not persist normalized settings for %s.",
+                    _mask_user_id(user_id),
+                    exc_info=True,
+                )
+        overrides = normalized
         try:
             return resolve_criteria(self.settings, overrides, today=today)
         except SearchValidationError as error:
@@ -191,13 +211,13 @@ class TravelBotService:
             )
             logger.warning(
                 "Stored settings for %s conflict with current config (%s); "
-                "recovered criteria: destination=%s dates=%s..%s trip_days=%s.",
+                "recovered criteria: destination=%s dates=%s..%s airlines=%s.",
                 _mask_user_id(user_id) if user_id else "daily group",
                 error,
                 recovered.destination,
                 recovered.date_start.isoformat(),
                 recovered.date_end.isoformat(),
-                recovered.trip_days,
+                ",".join(recovered.airlines),
             )
             return recovered
 
@@ -238,7 +258,7 @@ class TravelBotService:
                 resolved = criteria
             else:
                 resolved = self.default_criteria_for_day(today=today)
-            validate_criteria(resolved)
+            validate_criteria(resolved, today=today)
             return resolved
 
         current = self.now()
@@ -310,7 +330,7 @@ class TravelBotService:
                     )
                 normalized.append(result)
             outcome = select_outcome(
-                tuple(normalized), max_offers=len(plan.departure_dates)
+                tuple(normalized), max_offers=MAX_RESULT_OFFERS
             )
             if outcome.status == "results":
                 self._cache[self._cache_key(local_date, effective)] = outcome
@@ -470,8 +490,8 @@ class TravelBotService:
                 context="immediate query fallback",
             )
             return
-        # A composed outcome is always a single message, so one reply carries
-        # the whole result and nothing remains to be pushed.
+        # A composed outcome is sent as a batch of 1-4 messages; one reply
+        # carries the whole result and nothing remains to be pushed.
 
     async def handle_search_command(
         self,
@@ -481,21 +501,26 @@ class TravelBotService:
     ) -> None:
         """Handle setting/display slash commands without searching."""
         action = command.action
-        if recipient.channel == TELEGRAM_CHANNEL and action in {
-            "get_destination",
-            "get_trip_days",
-            "get_dates",
-        }:
-            await self._start_telegram_setting_prompt(
-                target, recipient, action
-            )
-            return
-        if recipient.channel == LINE_CHANNEL and action in {
-            "get_destination",
-            "get_trip_days",
-            "get_dates",
-        }:
-            await self._start_line_setting_prompt(target, recipient, action)
+        if action in {"get_destination", "get_dates"}:
+            if recipient.channel == TELEGRAM_CHANNEL:
+                await self._start_telegram_setting_prompt(
+                    target, recipient, action
+                )
+                return
+            if recipient.channel == LINE_CHANNEL:
+                await self._start_line_setting_prompt(
+                    target, recipient, action
+                )
+                return
+        if action == "add_airlines":
+            if recipient.channel == TELEGRAM_CHANNEL:
+                await self._start_telegram_airline_add_prompt(target, recipient)
+                return
+            if recipient.channel == LINE_CHANNEL:
+                await self._start_line_airline_add_prompt(target, recipient)
+                return
+        if action in {"get_airlines", "toggle_airlines", "reset_airlines"}:
+            await self._handle_airlines_action(target, recipient, command)
             return
         try:
             today = self.now().date()
@@ -513,14 +538,13 @@ class TravelBotService:
                 message = (
                     "已重設個人設定。\n"
                     f"目的地：{criteria.destination}\n"
-                    f"旅遊天數：{criteria.trip_days} 天"
-                    f"（{criteria.trip_days} 天 {criteria.trip_days - 1} 夜）\n"
-                    f"搜索日期：{criteria.date_start.isoformat()}～"
-                    f"{criteria.date_end.isoformat()}"
-                    f"（共 {criteria.search_days} 天）"
+                    f"出發日期：{criteria.date_start.isoformat()}\n"
+                    f"回程日期：{criteria.date_end.isoformat()}"
                 )
             else:
-                current_settings = self.store.get_user_search_settings(recipient.key)
+                current_settings = self.store.get_user_search_settings(
+                    recipient.key
+                )
                 if action == "get_destination":
                     criteria = self.effective_criteria(
                         recipient, today=today
@@ -549,41 +573,13 @@ class TravelBotService:
                         f"已將旅遊目的地設為 {criteria.destination}"
                         f"（{criteria.origin} ⇄ {criteria.destination}）。"
                     )
-                elif action == "get_trip_days":
-                    criteria = self.effective_criteria(
-                        recipient, today=today
-                    )
-                    message = (
-                        f"目前旅遊天數：{criteria.trip_days} 天"
-                        f"（{criteria.trip_days} 天 {criteria.trip_days - 1} 夜）。"
-                    )
-                elif action == "set_trip_days":
-                    if command.trip_days is None:
-                        raise ValueError("Missing trip_days value.")
-                    baseline = repair_user_settings(
-                        self.settings, current_settings, today=today
-                    )
-                    candidate = replace(
-                        baseline, trip_days=command.trip_days
-                    )
-                    criteria = resolve_criteria(
-                        self.settings, candidate, today=today
-                    )
-                    self.store.save_user_search_settings(
-                        recipient.key, candidate, self.now()
-                    )
-                    message = (
-                        f"已將旅遊天數設為 {criteria.trip_days} 天"
-                        f"（{criteria.trip_days} 天 {criteria.trip_days - 1} 夜）。"
-                    )
                 elif action == "get_dates":
                     criteria = self.effective_criteria(
                         recipient, today=today
                     )
                     message = (
-                        f"目前搜索日期：{criteria.date_start.isoformat()}～"
-                        f"{criteria.date_end.isoformat()}"
-                        f"（共 {criteria.search_days} 天）。"
+                        f"目前出發日期：{criteria.date_start.isoformat()}"
+                        f"（回程日期：{criteria.date_end.isoformat()}）。"
                     )
                 elif action == "set_dates":
                     if command.date_start is None or command.date_end is None:
@@ -603,9 +599,8 @@ class TravelBotService:
                         recipient.key, candidate, self.now()
                     )
                     message = (
-                        f"已將搜索日期設為 {criteria.date_start.isoformat()}～"
-                        f"{criteria.date_end.isoformat()}"
-                        f"（共 {criteria.search_days} 天）。"
+                        f"已將出發日期設為 {criteria.date_start.isoformat()}、"
+                        f"回程日期設為 {criteria.date_end.isoformat()}。"
                     )
                 else:
                     raise ValueError(
@@ -617,6 +612,159 @@ class TravelBotService:
             await self.transport.reply(target, (StatusMessage(message),))
         except TransportError:
             logger.warning("Search command reply failed.", exc_info=True)
+
+    async def _handle_airlines_action(
+        self,
+        target: ReplyTarget,
+        recipient: Recipient,
+        command: SlashCommand,
+    ) -> None:
+        key = recipient.key
+        today = self.now().date()
+        try:
+            criteria = self.effective_criteria(recipient, today=today)
+            if command.action == "get_airlines":
+                await self._send_airlines_menu(target, recipient, criteria)
+                return
+            current_settings = self.store.get_user_search_settings(key)
+            baseline = repair_user_settings(
+                self.settings, current_settings, today=today
+            )
+            if command.action == "toggle_airlines":
+                if command.airline_code is None:
+                    raise ValueError("Missing airline code.")
+                code = normalize_airline_code(command.airline_code)
+                selected = set(criteria.airlines)
+                if code in selected:
+                    if len(selected) <= 1:
+                        raise SearchValidationError(
+                            AIRLINES_AT_LEAST_ONE_MESSAGE, field="airlines"
+                        )
+                    selected.remove(code)
+                else:
+                    selected.add(code)
+                candidate = replace(
+                    baseline,
+                    airlines=normalize_airlines(tuple(selected)),
+                )
+                new_criteria = resolve_criteria(
+                    self.settings, candidate, today=today
+                )
+                self.store.save_user_search_settings(
+                    key, candidate, self.now()
+                )
+                await self._send_airlines_menu(
+                    target, recipient, new_criteria
+                )
+            elif command.action == "reset_airlines":
+                candidate = replace(baseline, airlines=None)
+                new_criteria = resolve_criteria(
+                    self.settings, candidate, today=today
+                )
+                self.store.save_user_search_settings(
+                    key, candidate, self.now()
+                )
+                await self._send_airlines_menu(
+                    target,
+                    recipient,
+                    new_criteria,
+                    prefix="已將航空公司清單重設為預設。\n",
+                )
+            else:
+                raise ValueError(
+                    f"Unknown airlines action: {command.action}"
+                )
+        except SearchValidationError as error:
+            try:
+                await self.transport.reply(target, (StatusMessage(str(error)),))
+            except TransportError:
+                logger.warning("Airlines error reply failed.", exc_info=True)
+
+    def _airlines_menu_message(
+        self,
+        channel: str,
+        criteria: SearchCriteria,
+        *,
+        prefix: str = "",
+    ) -> StatusMessage:
+        current = tuple(sorted(criteria.airlines))
+        selected = set(current)
+        toggle_codes = tuple(
+            sorted(set(self.settings.airlines) | selected)
+        )
+        body = (
+            f"{prefix}目前航空公司：{'、'.join(current)}\n"
+            "點選按鈕可將航空公司加入或移除（至少保留 1 家）。"
+        )
+        if channel == TELEGRAM_CHANNEL:
+            return StatusMessage(
+                body,
+                reply_markup=_telegram_airline_keyboard(toggle_codes),
+            )
+        buttons = tuple(
+            (
+                (f"✅ {code}" if code in selected else f"⬜ {code}"),
+                f"/airlines toggle {code}",
+            )
+            for code in toggle_codes
+        ) + (("新增代碼", "/airlines add"), ("重設", "/airlines reset"))
+        return StatusMessage(
+            body,
+            line_menu=LineMenu(
+                title="航空公司設定",
+                body=body,
+                buttons=buttons,
+            ),
+        )
+
+    async def _send_airlines_menu(
+        self,
+        target: ReplyTarget,
+        recipient: Recipient,
+        criteria: SearchCriteria,
+        *,
+        prefix: str = "",
+    ) -> bool:
+        message = self._airlines_menu_message(
+            recipient.channel, criteria, prefix=prefix
+        )
+        try:
+            await self.transport.reply(target, (message,))
+            return True
+        except TransportError:
+            logger.warning("Airlines menu reply failed.", exc_info=True)
+            return False
+
+    async def _start_telegram_airline_add_prompt(
+        self,
+        target: ReplyTarget,
+        recipient: Recipient,
+    ) -> None:
+        key = recipient.key
+        pending = _PendingTelegramSetting("airline_add")
+        self._pending_telegram_settings[key] = pending
+        delivered = await self._reply_telegram_status(
+            target,
+            AIRLINES_ADD_PROMPT,
+            _force_reply_markup("2碼航空代碼，例如 CI"),
+        )
+        if (
+            not delivered
+            and self._pending_telegram_settings.get(key) is pending
+        ):
+            self._pending_telegram_settings.pop(key, None)
+
+    async def _start_line_airline_add_prompt(
+        self,
+        target: ReplyTarget,
+        recipient: Recipient,
+    ) -> None:
+        key = recipient.key
+        pending = _PendingLineSetting("airline_add")
+        self._pending_line_settings[key] = pending
+        delivered = await self._reply_line_status(target, AIRLINES_ADD_PROMPT)
+        if not delivered and self._pending_line_settings.get(key) is pending:
+            self._pending_line_settings.pop(key, None)
 
     async def _reply_telegram_status(
         self,
@@ -649,24 +797,11 @@ class TravelBotService:
                 origin=criteria.origin,
             )
             reply_markup = _force_reply_markup("3碼IATA，例如 KIX")
-        elif action == "get_trip_days":
-            pending = _PendingTelegramSetting("trip_days")
-            max_days = min(MAX_TRIP_DAYS, criteria.search_days)
-            message = TELEGRAM_TRIP_DAYS_PROMPT_TEMPLATE.format(
-                trip_days=criteria.trip_days,
-                nights=criteria.trip_days - 1,
-                min_days=MIN_TRIP_DAYS,
-                max_days=max_days,
-            )
-            reply_markup = _force_reply_markup(
-                f"{MIN_TRIP_DAYS}～{max_days} 的整數"
-            )
         elif action == "get_dates":
             pending = _PendingTelegramSetting("dates_start")
             message = TELEGRAM_DATES_START_PROMPT_TEMPLATE.format(
                 date_start=criteria.date_start.isoformat(),
                 date_end=criteria.date_end.isoformat(),
-                search_days=criteria.search_days,
             )
             default_start, _ = default_date_range(today)
             reply_markup = _telegram_date_keyboard(default_start)
@@ -712,29 +847,40 @@ class TravelBotService:
                     f"已將旅遊目的地設為 {criteria.destination}"
                     f"（{criteria.origin} ⇄ {criteria.destination}）。"
                 )
-            elif pending.action == "trip_days":
+            elif pending.action == "airline_add":
                 self._pending_telegram_settings.pop(key, None)
                 current_settings = self.store.get_user_search_settings(key)
                 baseline = repair_user_settings(
                     self.settings, current_settings, today=today
                 )
-                trip_days = parse_trip_days_value(text)
-                candidate = replace(baseline, trip_days=trip_days)
+                code = normalize_airline_code(text)
+                current_criteria = self.effective_criteria(
+                    recipient, today=today
+                )
+                candidate = replace(
+                    baseline,
+                    airlines=normalize_airlines(
+                        (*current_criteria.airlines, code)
+                    ),
+                )
                 criteria = resolve_criteria(
                     self.settings, candidate, today=today
                 )
                 self.store.save_user_search_settings(
                     key, candidate, self.now()
                 )
-                message = (
-                    f"已將旅遊天數設為 {criteria.trip_days} 天"
-                    f"（{criteria.trip_days} 天 {criteria.trip_days - 1} 夜）。"
+                await self._send_airlines_menu(
+                    target,
+                    recipient,
+                    criteria,
+                    prefix=f"已新增航空公司 {code}。\n",
                 )
+                return
             elif pending.action == "dates_start":
                 start = parse_date_value(text, field="date_start")
-                if start > date.max - timedelta(days=MAX_DATE_RANGE_DAYS - 1):
+                if start < today:
                     raise SearchValidationError(
-                        "日期超出可選範圍。", field="date_start"
+                        "出發日不得早於今天。", field="date_start"
                     )
                 next_pending = _PendingTelegramSetting(
                     "dates_end", date_start=start
@@ -742,7 +888,6 @@ class TravelBotService:
                 self._pending_telegram_settings[key] = next_pending
                 message = TELEGRAM_DATES_END_PROMPT_TEMPLATE.format(
                     date_start=start.isoformat(),
-                    max_days=MAX_DATE_RANGE_DAYS,
                 )
                 reply_markup = _telegram_date_keyboard(start)
                 delivered = await self._reply_telegram_status(
@@ -775,9 +920,8 @@ class TravelBotService:
                     key, candidate, self.now()
                 )
                 message = (
-                    f"已將搜索日期設為 {criteria.date_start.isoformat()}～"
-                    f"{criteria.date_end.isoformat()}"
-                    f"（共 {criteria.search_days} 天）。"
+                    f"已將出發日期設為 {criteria.date_start.isoformat()}、"
+                    f"回程日期設為 {criteria.date_end.isoformat()}。"
                 )
                 reply_markup = _TELEGRAM_REMOVE_KEYBOARD
             else:
@@ -827,25 +971,16 @@ class TravelBotService:
                 destination=criteria.destination,
                 origin=criteria.origin,
             )
-        elif action == "get_trip_days":
-            pending = _PendingLineSetting("trip_days")
-            max_days = min(MAX_TRIP_DAYS, criteria.search_days)
-            message = TELEGRAM_TRIP_DAYS_PROMPT_TEMPLATE.format(
-                trip_days=criteria.trip_days,
-                nights=criteria.trip_days - 1,
-                min_days=MIN_TRIP_DAYS,
-                max_days=max_days,
-            )
         elif action == "get_dates":
             pending = _PendingLineSetting("dates_start")
             message = TELEGRAM_DATES_START_PROMPT_TEMPLATE.format(
                 date_start=criteria.date_start.isoformat(),
                 date_end=criteria.date_end.isoformat(),
-                search_days=criteria.search_days,
             )
             line_date_picker = LineDatePickerAction(
                 label=_LINE_DATES_START_PICKER_LABEL,
                 data=_LINE_DATES_START_PICKER_DATA,
+                max_date=_LINE_INTERACTIVE_MAX_START_DATE,
             )
         else:
             raise ValueError(f"Unknown LINE setting action: {action}")
@@ -888,24 +1023,35 @@ class TravelBotService:
                     f"已將旅遊目的地設為 {criteria.destination}"
                     f"（{criteria.origin} ⇄ {criteria.destination}）。"
                 )
-            elif pending.action == "trip_days":
+            elif pending.action == "airline_add":
                 self._pending_line_settings.pop(key, None)
                 current_settings = self.store.get_user_search_settings(key)
                 baseline = repair_user_settings(
                     self.settings, current_settings, today=today
                 )
-                trip_days = parse_trip_days_value(text or "")
-                candidate = replace(baseline, trip_days=trip_days)
+                code = normalize_airline_code(text or "")
+                current_criteria = self.effective_criteria(
+                    recipient, today=today
+                )
+                candidate = replace(
+                    baseline,
+                    airlines=normalize_airlines(
+                        (*current_criteria.airlines, code)
+                    ),
+                )
                 criteria = resolve_criteria(
                     self.settings, candidate, today=today
                 )
                 self.store.save_user_search_settings(
                     key, candidate, self.now()
                 )
-                message = (
-                    f"已將旅遊天數設為 {criteria.trip_days} 天"
-                    f"（{criteria.trip_days} 天 {criteria.trip_days - 1} 夜）。"
+                await self._send_airlines_menu(
+                    target,
+                    recipient,
+                    criteria,
+                    prefix=f"已新增航空公司 {code}。\n",
                 )
+                return
             elif pending.action == "dates_start":
                 start = (
                     postback_date
@@ -920,21 +1066,23 @@ class TravelBotService:
                     raise SearchValidationError(
                         "日期超出可選範圍。", field="date_start"
                     )
+                if start < today:
+                    raise SearchValidationError(
+                        "出發日不得早於今天。", field="date_start"
+                    )
                 next_pending = _PendingLineSetting(
                     "dates_end", date_start=start
                 )
                 self._pending_line_settings[key] = next_pending
                 message = TELEGRAM_DATES_END_PROMPT_TEMPLATE.format(
                     date_start=start.isoformat(),
-                    max_days=MAX_DATE_RANGE_DAYS,
                 )
                 line_date_picker = LineDatePickerAction(
                     label=_LINE_DATES_END_PICKER_LABEL,
                     data=_LINE_DATES_END_PICKER_DATA,
                     initial=start,
                     min_date=start,
-                    max_date=start
-                    + timedelta(days=MAX_DATE_RANGE_DAYS - 1),
+                    max_date=_LINE_INTERACTIVE_MAX_END_DATE,
                 )
                 delivered = await self._reply_line_status(
                     target, message, line_date_picker
@@ -952,6 +1100,14 @@ class TravelBotService:
                     if postback_date is not None
                     else parse_date_value(text or "", field="date_end")
                 )
+                if not (
+                    _LINE_INTERACTIVE_MIN_DATE
+                    <= end
+                    <= _LINE_INTERACTIVE_MAX_END_DATE
+                ):
+                    raise SearchValidationError(
+                        "日期超出可選範圍。", field="date_end"
+                    )
                 if pending.date_start is None:
                     raise ValueError("Missing start date for pending dates.")
                 current_settings = self.store.get_user_search_settings(key)
@@ -970,9 +1126,8 @@ class TravelBotService:
                     key, candidate, self.now()
                 )
                 message = (
-                    f"已將搜索日期設為 {criteria.date_start.isoformat()}～"
-                    f"{criteria.date_end.isoformat()}"
-                    f"（共 {criteria.search_days} 天）。"
+                    f"已將出發日期設為 {criteria.date_start.isoformat()}、"
+                    f"回程日期設為 {criteria.date_end.isoformat()}。"
                 )
             else:
                 raise ValueError(
@@ -1191,7 +1346,7 @@ class TravelBotService:
 
         try:
             groups: dict[
-                tuple[str, str, date, date, int],
+                tuple[object, ...],
                 tuple[SearchCriteria, UserSearchSettings, list[Recipient]],
             ] = {}
             for recipient in active_recipients:
@@ -1296,7 +1451,7 @@ class TravelBotService:
     async def _run_grouped_daily_search(
         self,
         groups: dict[
-            tuple[str, str, date, date, int],
+            tuple[object, ...],
             tuple[SearchCriteria, UserSearchSettings, list[Recipient]],
         ],
         *,
@@ -1314,7 +1469,7 @@ class TravelBotService:
             group_label = (
                 f"{label} {criteria.destination} "
                 f"{criteria.date_start.isoformat()}..{criteria.date_end.isoformat()} "
-                f"trip_days={criteria.trip_days}"
+                f"airlines={','.join(criteria.airlines)}"
             )
             try:
                 outcome = await self.search(
