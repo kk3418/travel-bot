@@ -53,7 +53,6 @@ TAIPEI = ZoneInfo("Asia/Taipei")
 NOW = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
 BASE_CONFIG = {
     "timezone": "Asia/Taipei",
-    "schedule": {"daily_at": "09:00"},
     "origin": "TPE",
     "destination": "FUK",
     "airlines": ["CI", "BR", "JL", "CX", "JX", "IT"],
@@ -158,6 +157,8 @@ async def run_daily_live() -> bool:
             clock=lambda: NOW,
         )
         try:
+            store.save_notify_setting("line:U-a", "09:00", NOW.date(), NOW)
+            store.save_notify_setting("line:U-b", "09:00", NOW.date(), NOW)
             result = await service.run_daily_search(NOW)
         finally:
             store.close()
@@ -314,6 +315,9 @@ async def run_past_dates_live() -> bool:
             clock=lambda: NOW,
         )
         try:
+            store.save_notify_setting(
+                "line:U-test", "09:00", NOW.date(), NOW
+            )
             result = await service.run_daily_search(NOW)
             stored = store.get_user_search_settings("line:U-test")
         finally:
@@ -337,6 +341,8 @@ def run_invalid_config() -> bool:
         root = Path(temp_dir)
         for overrides in (
             {"trip_days": 6},
+            {"schedule": {"daily_at": "09:00"}},
+            {"daily_at": "09:00"},
             {"airlines": ["CI", "CAL"]},
             {"airlines": []},
             {"daily_search_limit": 0},
