@@ -6,13 +6,13 @@ Flights endpoint. Run it from the repo root after installing dependencies:
 
     .venv/bin/python scripts/live_behavior_check.py
 
-It creates a temp config and SQLite database, runs one full-travel-window
-daily search (default 14-day window, 9 departure dates for trip_days=6),
-checks the recorded LINE payloads for two registered users (seeded through the
-one-time legacy env import), and verifies the
-same-day cache without sending a real LINE message. The query-endpoint check
-serves GET /explore-flights-price over a real HTTP socket with the real
-provider.
+It creates a temp config and SQLite database, runs one daily search for the
+dynamic default single round-trip date pair (tomorrow departure, +7 days
+return), checks the recorded LINE payloads (up to 4 messages of up to 5
+offers each, max 20 offers) for two registered users (seeded through the
+one-time legacy env import), and verifies the same-day cache without sending a
+real LINE message. The query-endpoint check serves GET /explore-flights-price
+over a real HTTP socket with the real provider.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import asyncio
 import json
 import tempfile
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -56,7 +56,6 @@ BASE_CONFIG = {
     "schedule": {"daily_at": "09:00"},
     "origin": "TPE",
     "destination": "FUK",
-    "trip_days": 6,
     "airlines": ["CI", "BR", "JL", "CX", "JX", "IT"],
     "state_file": "data/behavior-check.sqlite3",
 }
@@ -174,30 +173,40 @@ async def run_daily_live() -> bool:
     plan = provider.plans[0]
     default_start, default_end = default_date_range(NOW.date())
     assert default_start == date(2026, 12, 15)
-    assert default_end == date(2026, 12, 28)
-    assert plan.departure_dates[0] == default_start
-    assert plan.departure_dates[-1] == default_end - timedelta(days=5)
-    assert plan.return_date(plan.departure_dates[0]) == default_start + timedelta(days=5)
-    assert plan.return_date(plan.departure_dates[-1]) == default_end
+    assert default_end == date(2026, 12, 22)
+    assert plan.departure_dates == (default_start,)
+    assert plan.return_date(default_start) == default_end
     if result.status not in {"notified", "notified_partial"}:
         return False
-    assert len(line.pushes) == 2
-    assert [recipient for recipient, _ in line.pushes] == ["U-a", "U-b"]
-    assert line.pushes[0][1] == line.pushes[1][1]
-    message = line.pushes[0][1]
-    assert message.offers
-    assert len(message.offers) <= 8
-    assert len({offer.departure_date for offer in message.offers}) == len(
-        message.offers
-    )
-    assert all(offer.airline_code in plan.airlines for offer in message.offers)
-    prices = [offer.total_price_twd for offer in message.offers]
+    pushes_by_user: dict[str, list[Message]] = {}
+    for recipient, message in line.pushes:
+        pushes_by_user.setdefault(recipient, []).append(message)
+    assert set(pushes_by_user) == {"U-a", "U-b"}
+    assert pushes_by_user["U-a"] == pushes_by_user["U-b"]
+    messages = pushes_by_user["U-a"]
+    assert 1 <= len(messages) <= 4
+    all_offers = []
+    for message in messages:
+        assert isinstance(message, CarouselMessage)
+        assert 1 <= len(message.offers) <= 5
+        all_offers.extend(message.offers)
+    assert 1 <= len(all_offers) <= 20
+    assert {
+        (offer.departure_date, offer.return_date) for offer in all_offers
+    } == {(default_start, default_end)}
+    assert all(offer.airline_code in plan.airlines for offer in all_offers)
+    prices = [offer.total_price_twd for offer in all_offers]
     assert prices == sorted(prices)
-    text = message_text(message)
-    for expected in ("TPE ⇄ FUK", "去程", "回程", "來回總價", "查看 Google Flights"):
-        assert expected in text, expected
-    print(f"carousel: {len(message.offers)} offers, prices={prices}")
-    print(text[:500])
+    for message in messages:
+        text = message_text(message)
+        for expected in ("TPE ⇄ FUK", "去程", "回程", "來回總價", "查看 Google Flights"):
+            assert expected in text, expected
+        assert "部分日期查價失敗" not in text
+    print(
+        f"carousel: {len(messages)} message(s), {len(all_offers)} offers, "
+        f"prices={prices}"
+    )
+    print(message_text(messages[0])[:500])
     return True
 
 
@@ -247,12 +256,36 @@ async def run_immediate_live() -> bool:
         message for _, message in line.pushes if isinstance(message, CarouselMessage)
     ]
     assert delivered, "immediate query did not push a result"
-    assert any("TPE ⇄ FUK" in message_text(message) for message in delivered)
+    assert all("TPE ⇄ FUK" in message_text(message) for message in delivered)
+    assert 1 <= len(delivered) <= 4
     assert second.status == "results"
     assert third.status == "results"
     assert fourth.status == "results"
     assert len(provider.plans) == 1
     return True
+
+
+class PlanOnlyProvider:
+    configured = True
+
+    def __init__(self) -> None:
+        self.plans: list[SearchPlan] = []
+
+    async def search(
+        self, plan: SearchPlan, *, now: datetime
+    ) -> tuple[DateSearchResult, ...]:
+        self.plans.append(plan)
+        return tuple(
+            DateSearchResult(
+                departure_date=departure_date,
+                return_date=plan.return_date(departure_date),
+                status="no_results",
+            )
+            for departure_date in plan.departure_dates
+        )
+
+    async def close(self) -> None:
+        return None
 
 
 async def run_past_dates_live() -> bool:
@@ -271,9 +304,7 @@ async def run_past_dates_live() -> bool:
             ),
             NOW,
         )
-        provider = RecordingProvider(
-            FastFlightsProvider(request_interval_seconds=0, retry_delay_seconds=0)
-        )
+        provider = PlanOnlyProvider()
         line = RecordingLine()
         service = TravelBotService(
             settings,
@@ -284,11 +315,19 @@ async def run_past_dates_live() -> bool:
         )
         try:
             result = await service.run_daily_search(NOW)
+            stored = store.get_user_search_settings("line:U-test")
         finally:
             store.close()
-    print(f"past-dates result: {result.status}, provider_calls={len(provider.plans)}")
+    print(
+        f"past-dates result: {result.status}, provider_calls={len(provider.plans)}, "
+        f"shifted={stored.date_start}..{stored.date_end}"
+    )
     assert result.status == "no_matches"
-    assert provider.plans == []
+    assert len(provider.plans) == 1
+    assert provider.plans[0].date_start == date(2026, 12, 15)
+    assert provider.plans[0].date_end == date(2026, 12, 28)
+    assert stored.date_start == date(2026, 12, 15)
+    assert stored.date_end == date(2026, 12, 28)
     assert line.pushes == []
     return True
 
@@ -297,8 +336,9 @@ def run_invalid_config() -> bool:
     with tempfile.TemporaryDirectory() as temp_dir:
         root = Path(temp_dir)
         for overrides in (
-            {"trip_days": 1, "airlines": ["CI", "CAL"]},
-            {"trip_days": 15},
+            {"trip_days": 6},
+            {"airlines": ["CI", "CAL"]},
+            {"airlines": []},
             {"daily_search_limit": 0},
             {"date_start": "2027-02-08", "date_end": "2027-02-22"},
         ):
@@ -365,12 +405,16 @@ async def run_query_live() -> bool:
                 rejected = await client.get(query_path)
                 invalid = await client.get(
                     query_path,
-                    params={"trip_days": "abc"},
+                    params={"airlines": "C1X"},
                     headers=auth_headers,
                 )
                 old_endpoint = await client.get("/query", headers=auth_headers)
                 started = time.perf_counter()
-                first = await client.get(query_path, headers=auth_headers)
+                first = await client.get(
+                    query_path,
+                    params={"trip_days": "6"},
+                    headers=auth_headers,
+                )
                 cold_seconds = time.perf_counter() - started
                 second = await client.get(query_path, headers=auth_headers)
         finally:
@@ -381,7 +425,7 @@ async def run_query_live() -> bool:
     assert rejected.status_code == 401, rejected.status_code
     assert invalid.status_code == 400, invalid.status_code
     assert invalid.json()["error"] == "invalid_query_parameters"
-    assert invalid.json()["field"] == "trip_days"
+    assert invalid.json()["field"] == "airlines"
     assert old_endpoint.status_code == 404, old_endpoint.status_code
     assert first.status_code == 200, first.status_code
     assert second.status_code == 200, second.status_code
@@ -398,9 +442,11 @@ async def run_query_live() -> bool:
     assert len(provider.plans) == 1, "second query should hit the cache"
     assert line.replies == [] and line.pushes == []
     offers = payload["offers"]
+    assert len(offers) <= 20
+    default_start, default_end = default_date_range(NOW.date())
     for offer in offers:
-        date.fromisoformat(offer["departure_date"])
-        date.fromisoformat(offer["return_date"])
+        assert offer["departure_date"] == default_start.isoformat()
+        assert offer["return_date"] == default_end.isoformat()
         assert isinstance(offer["total_price_twd"], int)
         assert offer["airline_code"]
     print(
