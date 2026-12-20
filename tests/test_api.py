@@ -25,6 +25,7 @@ from tests.helpers import (
 from travelbot.api import _handle_event, create_app
 from travelbot.config import load_settings
 from travelbot.fast_flights_provider import FastFlightsProvider
+from travelbot.bot.commands import NOTIFY_USAGE_MESSAGE
 from travelbot.bot.line import _message_objects
 from travelbot.bot.message import CarouselMessage
 from travelbot.models import UserSearchSettings
@@ -98,6 +99,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(settings.origin, "TPE")
             self.assertEqual(settings.destination, "FUK")
             self.assertEqual(settings.daily_search_limit, 10)
+            self.assertFalse(hasattr(settings, "daily_at"))
         finally:
             store.close()
 
@@ -362,8 +364,17 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         message = self.line.reply_requests[0][1][0]
         self.assertIn("歡迎", message.text)
         self.assertIn("TPE ⇄ FUK", message.text)
-        for command in ("/query", "/destination", "/airlines", "/dates", "/reset"):
+        for command in (
+            "/query",
+            "/destination",
+            "/airlines",
+            "/dates",
+            "/notify",
+            "/reset",
+        ):
             self.assertIn(command, message.text)
+        self.assertIn("HH:MM", message.text)
+        self.assertIn("off", message.text)
         self.assertNotIn("/days", message.text)
         for chinese in ("/查詢", "/目的地", "/天數", "/日期", "/重設"):
             self.assertNotIn(chinese, message.text)
@@ -624,7 +635,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         await self._send_command("dates-start", "U-allowed", "/dates")
         self.assertEqual(len(self.line.reply_requests), 1)
         prompt = _message_objects(self.line.reply_requests[0][1])[0]
-        start_action = prompt["quickReply"]["items"][6]["action"]
+        start_action = prompt["quickReply"]["items"][7]["action"]
         self.assertEqual(start_action["type"], "datetimepicker")
         self.assertEqual(start_action["mode"], "date")
 
@@ -643,7 +654,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         await self._wait_for_replies(2)
         self.assertEqual(self.line.reply_requests[1][0], "pb-start-reply")
         end_prompt = _message_objects(self.line.reply_requests[1][1])[0]
-        end_action = end_prompt["quickReply"]["items"][6]["action"]
+        end_action = end_prompt["quickReply"]["items"][7]["action"]
         self.assertEqual(end_action["data"], "line_settings:dates_end")
         self.assertEqual(end_action["min"], "2027-02-08")
         self.assertEqual(end_action["max"], "2100-12-31")
@@ -737,6 +748,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("FUK", reset_text)
         self.assertIn("2026-12-15", reset_text)
         self.assertIn("2026-12-22", reset_text)
+        self.assertIn("每日推播：已關閉", reset_text)
         self.assertNotIn("天", reset_text)
         self.assertEqual(provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
@@ -764,6 +776,10 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             NOW,
         )
         baseline = self.store.get_user_search_settings("line:U-allowed")
+        self.store.save_notify_setting(
+            "line:U-allowed", "21:30", date(2026, 12, 22), NOW
+        )
+        notify_baseline = self.store.get_notify_setting("line:U-allowed")
         invalid_cases = (
             ("/reset 8", "請直接傳送「/reset」，即可清除個人設定。"),
             ("/destination TPE", "目的地不得與出發地相同（TPE）。"),
@@ -791,12 +807,19 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                 "/airlines add、/airlines reset。",
             ),
             ("/query abc", "請直接傳送「/query」執行立即查詢。"),
+            ("/notify 9:00", NOTIFY_USAGE_MESSAGE),
+            ("/notify on", NOTIFY_USAGE_MESSAGE),
+            ("/notify off extra", NOTIFY_USAGE_MESSAGE),
         )
         for index, (text, expected) in enumerate(invalid_cases):
             with self.subTest(text=text):
                 await self._send_command(f"invalid-{index}", "U-allowed", text)
                 self.assertEqual(
                     self.store.get_user_search_settings("line:U-allowed"), baseline
+                )
+                self.assertEqual(
+                    self.store.get_notify_setting("line:U-allowed"),
+                    notify_baseline,
                 )
                 self.assertEqual(
                     self.line.reply_requests[index][1][0].text,
@@ -868,8 +891,17 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         message = self.line.reply_requests[0][1][0]
         self.assertIn("歡迎", message.text)
         self.assertIn("TPE ⇄ FUK", message.text)
-        for command in ("/query", "/destination", "/airlines", "/dates", "/reset"):
+        for command in (
+            "/query",
+            "/destination",
+            "/airlines",
+            "/dates",
+            "/notify",
+            "/reset",
+        ):
             self.assertIn(command, message.text)
+        self.assertIn("HH:MM", message.text)
+        self.assertIn("off", message.text)
         self.assertNotIn("/days", message.text)
         payload = _message_objects(self.line.reply_requests[0][1])[0]
         self.assertEqual(
@@ -914,6 +946,98 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.line.replies[0][0], "reply-malformed")
         self.assertIn("/query", self.line.replies[0][1].text)
         self.assertEqual(provider.plans, [])
+
+
+    async def test_AC_B2_query_unaffected_by_notify_switch(self) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2026, 12, 15),
+                    return_date=date(2026, 12, 22),
+                    offers=(
+                        make_offer(
+                            departure_date=date(2026, 12, 15),
+                            return_date=date(2026, 12, 22),
+                        ),
+                    ),
+                ),
+            )
+        )
+        self.app.state.service.provider = provider
+        self.store.save_notify_setting(
+            "line:U-allowed", "09:00", NOW.date(), NOW
+        )
+        await self._send_command("query-notify-on", "U-allowed", "/query")
+        self.assertEqual(
+            self.line.reply_requests[-1][1][0].text,
+            "查詢中，完成後會再傳送結果。",
+        )
+        self.assertEqual(len(self.line.push_requests), 1)
+        self.assertIsInstance(
+            self.line.push_requests[0][1][0], CarouselMessage
+        )
+        self.assertEqual(len(provider.plans), 1)
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+
+        self.store.disable_notify("line:U-allowed", NOW)
+        await self._send_command("query-notify-off", "U-allowed", "/query")
+        self.assertEqual(len(self.line.reply_requests), 2)
+        self.assertIsInstance(
+            self.line.reply_requests[-1][1][0], CarouselMessage
+        )
+        self.assertEqual(len(self.line.push_requests), 1)
+        self.assertEqual(len(provider.plans), 1)
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertFalse(
+            self.store.get_notify_setting("line:U-allowed").enabled
+        )
+
+    async def test_shutdown_cancels_inflight_notify_delivery_task(
+        self,
+    ) -> None:
+        class BlockingProvider:
+            configured = True
+
+            def __init__(self) -> None:
+                self.started = asyncio.Event()
+                self.cancelled = asyncio.Event()
+                self._never = asyncio.Event()
+
+            async def search(self, plan, *, now):
+                self.started.set()
+                try:
+                    await self._never.wait()
+                except asyncio.CancelledError:
+                    self.cancelled.set()
+                    raise
+
+        root = Path(self.temp_dir.name) / "shutdown"
+        root.mkdir()
+        settings = make_settings(root)
+        provider = BlockingProvider()
+        line = FakeLineClient()
+        app = create_app(
+            settings,
+            provider=provider,
+            transport=line,
+            start_scheduler=False,
+            clock=lambda: NOW,
+        )
+        app.state.store.register_recipient("line", "U-a", NOW)
+        app.state.store.save_notify_setting(
+            "line:U-a", "09:00", NOW.date(), NOW
+        )
+        async with app.router.lifespan_context(app):
+            result = await app.state.service.tick_due_notifications(NOW)
+            self.assertEqual(result.status, "claimed")
+            await asyncio.wait_for(provider.started.wait(), timeout=2)
+            self.assertEqual(
+                len(app.state.service._background_tasks), 1
+            )
+        self.assertTrue(app.state.service._closing)
+        self.assertTrue(provider.cancelled.is_set())
+        self.assertEqual(app.state.service._background_tasks, set())
+        self.assertEqual(line.push_requests, [])
 
 
 if __name__ == "__main__":

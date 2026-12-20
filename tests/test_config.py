@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
-from datetime import date, time
+from datetime import date
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -17,7 +17,6 @@ from travelbot.config import (
 ROOT = Path(__file__).resolve().parents[1]
 BASE_CONFIG = {
     "timezone": "Asia/Taipei",
-    "schedule": {"daily_at": "09:00"},
     "origin": "TPE",
     "destination": "FUK",
     "airlines": ["CI", "BR", "JL", "CX", "JX", "IT"],
@@ -39,6 +38,8 @@ class SettingsTests(unittest.TestCase):
         self.assertNotIn("date_start", raw)
         self.assertNotIn("date_end", raw)
         self.assertNotIn("trip_days", raw)
+        self.assertNotIn("schedule", raw)
+        self.assertNotIn("daily_at", raw)
         settings = load_settings(ROOT / "config.example.json", environ={})
         self.assertEqual(settings.origin, "TPE")
         self.assertEqual(settings.destination, "FUK")
@@ -47,7 +48,7 @@ class SettingsTests(unittest.TestCase):
             settings.airlines, ("CI", "BR", "JL", "CX", "JX", "IT")
         )
         self.assertEqual(settings.timezone, ZoneInfo("Asia/Taipei"))
-        self.assertEqual(settings.daily_at, time(9, 0))
+        self.assertFalse(hasattr(settings, "daily_at"))
         self.assertEqual(settings.daily_search_limit, 10)
         self.assertEqual(settings.rate_limit, RateLimitSettings(10, 60))
         self.assertEqual(raw["rate_limit"]["max_queries"], 10)
@@ -94,6 +95,8 @@ class SettingsTests(unittest.TestCase):
                 "date_start",
                 "date_end",
                 "trip_days",
+                "schedule",
+                "daily_at",
             ):
                 with self.subTest(legacy=legacy):
                     config = dict(BASE_CONFIG)
@@ -154,12 +157,22 @@ class SettingsTests(unittest.TestCase):
                             write_config(Path(temp_dir), config), environ={}
                         )
 
-    def test_rejects_timezone_offset_in_daily_clock_setting(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            config = dict(BASE_CONFIG)
-            config["schedule"] = {"daily_at": "09:00+08:00"}
-            with self.assertRaises(ConfigurationError):
-                load_settings(write_config(Path(temp_dir), config), environ={})
+    def test_rejects_removed_schedule_and_daily_at_config(self) -> None:
+        for extra in (
+            {"schedule": {"daily_at": "09:00"}},
+            {"schedule": {}},
+            {"daily_at": "09:00"},
+        ):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as temp_dir:
+                config = dict(BASE_CONFIG)
+                config.update(extra)
+                with self.assertRaises(ConfigurationError) as raised:
+                    load_settings(
+                        write_config(Path(temp_dir), config), environ={}
+                    )
+                message = str(raised.exception)
+                self.assertIn("no longer supported", message)
+                self.assertIn("/notify", message)
 
     def test_daily_search_limit_defaults_to_ten_and_accepts_bounds(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

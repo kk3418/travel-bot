@@ -492,7 +492,8 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
             "已重設個人設定。\n"
             "目的地：FUK\n"
             "出發日期：2026-12-15\n"
-            "回程日期：2026-12-22",
+            "回程日期：2026-12-22\n"
+            "每日推播：已關閉",
         )
         self.assertNotIn("天", reset_text)
         self.assertNotIn("trip", reset_text)
@@ -1270,7 +1271,15 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         names = [command["command"] for command in commands]
         self.assertEqual(
             names,
-            ["start", "query", "destination", "airlines", "dates", "reset"],
+            [
+                "start",
+                "query",
+                "destination",
+                "airlines",
+                "dates",
+                "notify",
+                "reset",
+            ],
         )
         self.assertNotIn("days", names)
         descriptions = {
@@ -1280,6 +1289,8 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("出發", descriptions["dates"])
         self.assertIn("回程", descriptions["dates"])
         self.assertIn("航空公司", descriptions["airlines"])
+        self.assertIn("推播", descriptions["notify"])
+        self.assertIn("HH:MM", descriptions["notify"])
         self.assertNotIn("天數", descriptions["dates"])
 
     async def test_AC_A7_A8_A9_A20_line_airlines_menu_toggle_add_remove_reset(
@@ -1556,7 +1567,8 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
             "已重設個人設定。\n"
             "目的地：FUK\n"
             "出發日期：2026-12-15\n"
-            "回程日期：2026-12-22",
+            "回程日期：2026-12-22\n"
+            "每日推播：已關閉",
         )
         self.assertNotIn("天", reset_text)
         self.assertEqual(
@@ -1807,6 +1819,10 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         await self._command(
             client, settings, line, "U-c", "/airlines toggle BR"
         )
+        for user_id in ("U-a", "U-b", "U-c"):
+            app.state.store.save_notify_setting(
+                f"line:{user_id}", "09:00", NOW.date(), NOW
+            )
 
         result = await app.state.service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified")
@@ -1857,6 +1873,10 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
             "U-a",
             "/destination kix",
         )
+        for user_id in ("U-a", "U-b"):
+            app2.state.store.save_notify_setting(
+                f"line:{user_id}", "09:00", NOW.date(), NOW
+            )
         result2 = await app2.state.service.run_daily_search(NOW)
         self.assertEqual(result2.status, "notified_partial")
         self.assertEqual(len(failing_provider.plans), 2)
@@ -1889,6 +1909,10 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
             "U-b",
             "/dates 2027-02-08 2027-03-01",
         )
+        for user_id in ("U-a", "U-b", "U-c"):
+            app.state.store.save_notify_setting(
+                f"line:{user_id}", "09:00", NOW.date(), NOW
+            )
         result = await app.state.service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified")
         self.assertEqual(len(provider.plans), 2)
@@ -2065,6 +2089,158 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(
             "回程 2026-12-22",
             message_text_content(failure_line.push_requests[-1][1][0]),
+        )
+
+
+    async def test_AC_B2_B3_B6_B10_notify_http_telegram_pending_and_restart(
+        self,
+    ) -> None:
+        settings = make_settings(self.root)
+        provider = SearchSettingsProvider()
+        line = FakeLineClient()
+        app, client = await self._launch(settings, provider, line)
+
+        await self._command(client, settings, line, "U-a", "/help")
+        help_text = line.reply_requests[-1][1][0].text
+        self.assertIn("/notify", help_text)
+        self.assertIn("HH:MM", help_text)
+        self.assertIn("off", help_text)
+        self.assertNotIn("/days", help_text)
+        self.assertEqual(
+            self._line_quick_reply_items(line),
+            expected_line_command_quick_reply_items(),
+        )
+
+        await self._command(client, settings, line, "U-a", "/notify")
+        self.assertEqual(
+            line.reply_requests[-1][1][0].text, "目前每日推播：關閉"
+        )
+        self.assertEqual(
+            self._line_quick_reply_items(line),
+            expected_line_command_quick_reply_items(),
+        )
+        self.assertEqual(provider.plans, [])
+        self.assertEqual(app.state.store.search_count(NOW.date()), 0)
+
+        await self._command(client, settings, line, "U-a", "/notify 24:00")
+        self.assertIn("用法：/notify", line.reply_requests[-1][1][0].text)
+        self.assertFalse(
+            app.state.store.get_notify_setting("line:U-a").enabled
+        )
+
+        await self._command(client, settings, line, "U-a", "/notify 21:30")
+        self.assertEqual(
+            line.reply_requests[-1][1][0].text,
+            "已開啟每日推播：每日 21:30。",
+        )
+        saved = app.state.store.get_notify_setting("line:U-a")
+        self.assertTrue(saved.enabled)
+        self.assertEqual(saved.daily_time, "21:30")
+        self.assertEqual(saved.start_date, NOW.date())
+
+        await self._command(client, settings, line, "U-a", "/notify")
+        self.assertEqual(
+            line.reply_requests[-1][1][0].text,
+            "目前每日推播：開啟（每日 21:30）",
+        )
+
+        # /notify cancels a pending airline add without consuming it.
+        await self._command(client, settings, line, "U-a", "/airlines add")
+        await self._command(client, settings, line, "U-a", "/notify")
+        self.assertEqual(
+            line.reply_requests[-1][1][0].text,
+            "目前每日推播：開啟（每日 21:30）",
+        )
+        await self._silent_event(client, settings, line, "U-a", "CX")
+        self.assertIsNone(
+            app.state.store.get_user_search_settings("line:U-a").airlines
+        )
+
+        # /reset clears both search and notify settings.
+        await self._command(client, settings, line, "U-a", "/destination kix")
+        await self._command(client, settings, line, "U-a", "/dates 2027-02-08 2027-02-14")
+        await self._command(client, settings, line, "U-a", "/reset")
+        reset_text = line.reply_requests[-1][1][0].text
+        self.assertIn("每日推播：已關閉", reset_text)
+        self.assertNotIn("天", reset_text)
+        self.assertEqual(
+            app.state.store.get_user_search_settings("line:U-a"),
+            UserSearchSettings(),
+        )
+        self.assertFalse(
+            app.state.store.get_notify_setting("line:U-a").enabled
+        )
+        await self._command(client, settings, line, "U-a", "/notify")
+        self.assertEqual(
+            line.reply_requests[-1][1][0].text, "目前每日推播：關閉"
+        )
+        self.assertEqual(provider.plans, [])
+        self.assertEqual(app.state.store.search_count(NOW.date()), 0)
+
+        await self._command(client, settings, line, "U-a", "/notify 21:30")
+        await self._stop_server(*self._servers.pop())
+        provider2 = SearchSettingsProvider()
+        line2 = FakeLineClient()
+        app2, client2 = await self._launch(settings, provider2, line2)
+        await self._command(client2, settings, line2, "U-a", "/notify")
+        self.assertEqual(
+            line2.reply_requests[-1][1][0].text,
+            "目前每日推播：開啟（每日 21:30）",
+        )
+        await self._stop_server(*self._servers.pop())
+
+        # Telegram /start welcome and /notify with @botname; LINE and
+        # Telegram keep independent settings even with the same raw id.
+        tg_root = self.root / "telegram-notify"
+        tg_root.mkdir()
+        tg_settings = make_settings(tg_root)
+        service, store, line_t, telegram_t = self._new_line_service(
+            tg_settings, SearchSettingsProvider()
+        )
+        await self._telegram_send(service, tg_settings, telegram_t, 123, "/start")
+        welcome = telegram_t.replies[-1][1]
+        self.assertIn("歡迎", welcome.text)
+        self.assertIn("/notify", welcome.text)
+        self.assertIn("HH:MM", welcome.text)
+        self.assertIn("off", welcome.text)
+        self.assertNotIn("/days", welcome.text)
+
+        await self._telegram_send(service, tg_settings, telegram_t, 123, "/notify")
+        self.assertEqual(telegram_t.replies[-1][1].text, "目前每日推播：關閉")
+        await self._telegram_send(
+            service, tg_settings, telegram_t, 123, "/notify@mybot 21:30"
+        )
+        self.assertEqual(
+            telegram_t.replies[-1][1].text,
+            "已開啟每日推播：每日 21:30。",
+        )
+        await self._telegram_send(
+            service, tg_settings, telegram_t, 123, "/notify OFF"
+        )
+        self.assertIn(
+            "用法：/notify", telegram_t.replies[-1][1].text
+        )
+        self.assertEqual(
+            store.get_notify_setting("telegram:123").daily_time, "21:30"
+        )
+
+        await self._post_line_service_event(
+            service, tg_settings, line_t, "123", "/notify 09:00"
+        )
+        self.assertEqual(
+            store.get_notify_setting("line:123").daily_time, "09:00"
+        )
+        self.assertEqual(
+            store.get_notify_setting("telegram:123").daily_time, "21:30"
+        )
+        await self._telegram_send(
+            service, tg_settings, telegram_t, 123, "/notify off"
+        )
+        self.assertFalse(
+            store.get_notify_setting("telegram:123").enabled
+        )
+        self.assertEqual(
+            store.get_notify_setting("line:123").daily_time, "09:00"
         )
 
 

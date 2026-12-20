@@ -30,8 +30,8 @@ from travelbot.bot.base import (
 )
 from travelbot.bot.message import CarouselMessage
 from travelbot.bot.telegram import normalize_update
-from travelbot.config import load_settings
-from travelbot.models import UserSearchSettings
+from travelbot.config import ConfigurationError, load_settings
+from travelbot.models import UserNotifySettings, UserSearchSettings
 from travelbot.service import (
     GLOBAL_ERROR_MESSAGE,
     QUOTA_EXHAUSTED_MESSAGE,
@@ -46,7 +46,6 @@ TOKEN = "behavior-query-token-0123456789abcdef"
 QUERY_PATH = "/explore-flights-price"
 BASE_CONFIG = {
     "timezone": "Asia/Taipei",
-    "schedule": {"daily_at": "09:00"},
     "origin": "TPE",
     "destination": "FUK",
     "airlines": ["CI", "BR", "JL", "CX", "JX", "IT"],
@@ -693,11 +692,23 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                     ("BR", "CI", "IT", "JL", "JX"),
                 )
 
+                # Daily push requires opt-in /notify (default disabled).
+                self.assertFalse(
+                    app.state.store.get_notify_setting("line:U-a").enabled
+                )
+                self.assertFalse(
+                    app.state.store.get_notify_setting("line:U-c").enabled
+                )
+                for key in ("line:U-a", "line:U-c"):
+                    app.state.store.save_notify_setting(
+                        key, "09:00", NOW.date(), NOW
+                    )
+
                 # Daily push is not blocked by the short limit but still
                 # records a provider search event. U-a and U-b have cached
                 # groups (U-b is not registered yet? use U-c's uncached NRT).
                 result = await app.state.service.run_daily_search(NOW)
-                self.assertIn(result.status, {"notified", "notified_partial"})
+                self.assertEqual(result.status, "notified")
                 self.assertEqual(len(provider.plans), 3)
                 self.assertEqual(app.state.store.search_count(NOW.date()), 3)
                 self.assertEqual(
@@ -705,6 +716,12 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 )
                 # U-a received the LINE daily push for its cached FUK group
                 # and U-c's NRT group was searched and pushed.
+                self.assertTrue(
+                    any(
+                        recipient == "U-a"
+                        for recipient, _ in line.push_requests
+                    )
+                )
                 self.assertTrue(
                     any(
                         recipient == "U-c"
@@ -878,6 +895,8 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
             await service.handle_inbound(private_start)
             self.assertIn("歡迎", telegram.replies[-1][1].text)
             self.assertIn("/airlines", telegram.replies[-1][1].text)
+            self.assertIn("/notify", telegram.replies[-1][1].text)
+            self.assertIn("HH:MM", telegram.replies[-1][1].text)
             self.assertNotIn("/days", telegram.replies[-1][1].text)
             self.assertNotIn("天數", telegram.replies[-1][1].text)
 
@@ -1187,6 +1206,16 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 ("line", "U-old"), app.state.store.list_recipients()
             )
             self.assertEqual(app.state.store.search_count(NOW.date()), 1)
+            # Upgraded v3 users keep data but daily push defaults to off.
+            self.assertEqual(
+                app.state.store.get_notify_setting("line:U-old"),
+                UserNotifySettings(),
+            )
+            daily = await app.state.service.run_daily_search(NOW)
+            self.assertEqual(daily.status, "no_due_users")
+            self.assertEqual(line.push_requests, [])
+            self.assertEqual(provider.plans, [])
+            self.assertEqual(app.state.store.search_count(NOW.date()), 1)
 
             async with httpx.AsyncClient(
                 base_url=f"http://127.0.0.1:{port}"
@@ -1411,6 +1440,52 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(body["failed_dates"], ["2026-12-15"])
         finally:
             await _stop_server(failure_server, failure_task)
+
+
+    async def test_AC_B11_removed_schedule_config_fails_without_side_effects(
+        self,
+    ) -> None:
+        for legacy_key in (
+            {"schedule": {"daily_at": "09:00"}},
+            {"daily_at": "09:00"},
+        ):
+            with self.subTest(legacy_key=legacy_key):
+                config_path = write_config(self.root, **legacy_key)
+                with self.assertRaises(ConfigurationError) as raised:
+                    load_settings(
+                        config_path,
+                        environ={"LINE_CHANNEL_SECRET": "channel-secret"},
+                    )
+                self.assertIn("no longer supported", str(raised.exception))
+                for key in legacy_key:
+                    self.assertIn(key, str(raised.exception))
+                self.assertEqual(
+                    list(self.root.glob("data/*.sqlite3")), []
+                )
+
+        config_path = write_config(self.root)
+        settings = load_settings(
+            config_path,
+            environ={"LINE_CHANNEL_SECRET": "channel-secret"},
+        )
+        self.assertFalse(hasattr(settings, "daily_at"))
+        provider = BehaviorProvider()
+        line = FakeLineClient()
+        app = create_app(
+            settings,
+            provider=provider,
+            transport=line,
+            start_scheduler=False,
+            clock=lambda: NOW,
+        )
+        try:
+            self.assertFalse(hasattr(app.state.settings, "daily_at"))
+            self.assertEqual(
+                app.state.store.get_notify_setting("line:U-a"),
+                UserNotifySettings(),
+            )
+        finally:
+            app.state.store.close()
 
 
 if __name__ == "__main__":
