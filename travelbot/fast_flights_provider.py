@@ -70,15 +70,11 @@ class FastFlightsProvider:
         now: datetime,
     ) -> tuple[DateSearchResult, ...]:
         results: list[DateSearchResult] = []
-        for index, departure_date in enumerate(plan.departure_dates):
-            if index and self._request_interval_seconds > 0:
-                await asyncio.sleep(
-                    self._wait_seconds(self._request_interval_seconds)
-                )
+        for departure_date in plan.departure_dates:
             results.append(await self._search_date(plan, departure_date, now))
         statuses = [result.status for result in results]
         logger.info(
-            "fast-flights search %s->%s: %d dates, %d ok, %d no_results, %d errors",
+            "fast-flights search %s->%s: %d date(s), %d ok, %d no_results, %d errors",
             plan.origin,
             plan.destination,
             len(results),
@@ -214,21 +210,95 @@ class FastFlightsProvider:
             if isinstance(price, bool) or not isinstance(price, int) or price <= 0:
                 continue
             segments = getattr(item, "flights", None)
-            if not isinstance(segments, list) or len(segments) != 1:
+            if not isinstance(segments, list) or not (1 <= len(segments) <= 2):
                 continue
-            segment = segments[0]
-            from_code = str(segment.from_airport.code).upper()
-            to_code = str(segment.to_airport.code).upper()
-            if from_code != plan.origin or to_code != plan.destination:
+            segment_details: list[dict[str, object]] = []
+            valid = True
+            total_duration = 0
+            previous_arrival: datetime | None = None
+            for index, segment in enumerate(segments):
+                from_code = str(
+                    getattr(getattr(segment, "from_airport", None), "code", "")
+                ).upper()
+                to_code = str(
+                    getattr(getattr(segment, "to_airport", None), "code", "")
+                ).upper()
+                if not from_code or not to_code:
+                    valid = False
+                    break
+                departure = getattr(segment, "departure", None)
+                arrival = getattr(segment, "arrival", None)
+                departure_date_value = _date_from_tuple(
+                    getattr(departure, "date", None)
+                )
+                departure_time = _time_from_tuple(
+                    getattr(departure, "time", None)
+                )
+                arrival_date_value = _date_from_tuple(
+                    getattr(arrival, "date", None)
+                )
+                arrival_time = _time_from_tuple(
+                    getattr(arrival, "time", None)
+                )
+                duration = getattr(segment, "duration", None)
+                if (
+                    departure_date_value is None
+                    or arrival_date_value is None
+                    or departure_time is None
+                    or arrival_time is None
+                    or isinstance(duration, bool)
+                    or not isinstance(duration, int)
+                    or duration <= 0
+                ):
+                    valid = False
+                    break
+                if index == 0:
+                    if (
+                        from_code != plan.origin
+                        or departure_date_value != departure_date
+                    ):
+                        valid = False
+                        break
+                else:
+                    previous = segment_details[-1]
+                    if previous["to_code"] != from_code or previous_arrival is None:
+                        valid = False
+                        break
+                    departure_dt = datetime.combine(
+                        departure_date_value, departure_time
+                    )
+                    if departure_dt < previous_arrival:
+                        valid = False
+                        break
+                    layover_minutes = int(
+                        (departure_dt - previous_arrival).total_seconds() // 60
+                    )
+                    if layover_minutes < 0:
+                        valid = False
+                        break
+                    total_duration += layover_minutes
+                total_duration += duration
+                previous_arrival = datetime.combine(
+                    arrival_date_value, arrival_time
+                )
+                segment_details.append(
+                    {
+                        "from_code": from_code,
+                        "to_code": to_code,
+                        "departure_time": departure_time,
+                        "arrival_time": arrival_time,
+                        "duration": duration,
+                    }
+                )
+            if not valid or not segment_details:
                 continue
-            if _date_from_tuple(segment.departure.date) != departure_date:
+            if segment_details[-1]["to_code"] != plan.destination:
                 continue
-            departure_time = _time_from_tuple(segment.departure.time)
-            arrival_time = _time_from_tuple(segment.arrival.time)
-            if departure_time is None or arrival_time is None:
-                continue
-            duration = getattr(segment, "duration", None)
-            if isinstance(duration, bool) or not isinstance(duration, int) or duration <= 0:
+            departure_time = segment_details[0]["departure_time"]
+            arrival_time = segment_details[-1]["arrival_time"]
+            if not isinstance(departure_time, time) or not isinstance(
+                arrival_time, time
+            ):
                 continue
             visible_codes = self._visible_airline_codes(item, name_to_code)
             if visible_codes is None:
@@ -266,7 +336,7 @@ class FastFlightsProvider:
                     airline_code=airline_code,
                     departure_time=departure_time,
                     arrival_time=arrival_time,
-                    duration_minutes=duration,
+                    duration_minutes=total_duration,
                     total_price_twd=price,
                     booking_url=booking_url,
                     source=SOURCE,
@@ -315,14 +385,14 @@ def build_query(plan: SearchPlan, departure_date: date, return_date: date) -> Qu
                 date=departure_date.isoformat(),
                 from_airport=plan.origin,
                 to_airport=plan.destination,
-                max_stops=0,
+                max_stops=1,
                 airlines=list(plan.airlines),
             ),
             FlightQuery(
                 date=return_date.isoformat(),
                 from_airport=plan.destination,
                 to_airport=plan.origin,
-                max_stops=0,
+                max_stops=1,
                 airlines=list(plan.airlines),
             ),
         ],
@@ -331,7 +401,7 @@ def build_query(plan: SearchPlan, departure_date: date, return_date: date) -> Qu
         passengers=Passengers(adults=1),
         language="zh-TW",
         currency="TWD",
-        max_stops=0,
+        max_stops=1,
     )
 
 

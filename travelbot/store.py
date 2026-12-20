@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sqlite3
@@ -8,7 +9,6 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Iterable, Literal
 
-from .config import MAX_DATE_RANGE_DAYS, MAX_TRIP_DAYS, MIN_TRIP_DAYS
 from .models import UserSearchSettings
 
 logger = logging.getLogger(__name__)
@@ -34,6 +34,7 @@ _KNOWN_TABLES = (
     "registered_recipients",
     "search_events",
     "app_metadata",
+    "user_airline_settings",
 )
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schedule_runs (
@@ -80,8 +81,14 @@ CREATE TABLE IF NOT EXISTS app_metadata (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS user_airline_settings (
+    user_id TEXT PRIMARY KEY,
+    airlines TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 _AIRPORT_PATTERN = re.compile(r"^[A-Z]{3}$")
+_AIRLINE_PATTERN = re.compile(r"^[A-Z0-9]{2}$")
 _DATE_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _TELEGRAM_OFFSET_KEY = "offset"
 _LEGACY_IMPORT_KEY = "legacy_allowlist_imported"
@@ -367,15 +374,19 @@ class NotificationStore:
         with self._lock:
             row = self._connection.execute(
                 """
-                SELECT destination, trip_days, date_start, date_end
+                SELECT destination, date_start, date_end
                 FROM user_search_settings WHERE user_id = ?
                 """,
                 (user_id,),
             ).fetchone()
-        if row is None:
+            airlines_row = self._connection.execute(
+                "SELECT airlines FROM user_airline_settings WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        if row is None and airlines_row is None:
             return UserSearchSettings()
 
-        destination = row["destination"]
+        destination = row["destination"] if row is not None else None
         if destination is not None:
             if not isinstance(destination, str) or not _AIRPORT_PATTERN.fullmatch(
                 destination
@@ -387,35 +398,22 @@ class NotificationStore:
                 )
                 destination = None
 
-        raw_trip_days = row["trip_days"]
-        trip_days: int | None = None
-        if raw_trip_days is not None:
-            try:
-                parsed_days = int(raw_trip_days)
-            except (TypeError, ValueError):
-                parsed_days = None
-            if (
-                parsed_days is None
-                or raw_trip_days != parsed_days
-                or parsed_days < MIN_TRIP_DAYS
-                or parsed_days > MAX_TRIP_DAYS
-            ):
-                logger.warning(
-                    "Ignoring invalid stored trip_days for %s: %r",
-                    _mask_user_id(user_id),
-                    raw_trip_days,
-                )
-            else:
-                trip_days = parsed_days
-
-        date_start, date_end = _parse_stored_date_range(
-            user_id, row["date_start"], row["date_end"]
+        if row is None:
+            date_start, date_end = None, None
+        else:
+            date_start, date_end = _parse_stored_date_range(
+                user_id, row["date_start"], row["date_end"]
+            )
+        airlines = (
+            None
+            if airlines_row is None
+            else _parse_stored_airlines(user_id, airlines_row["airlines"])
         )
         return UserSearchSettings(
             destination=destination,
-            trip_days=trip_days,
             date_start=date_start,
             date_end=date_end,
+            airlines=airlines,
         )
 
     def save_user_search_settings(
@@ -427,55 +425,74 @@ class NotificationStore:
             or not _AIRPORT_PATTERN.fullmatch(destination)
         ):
             raise ValueError("destination must be a 3-letter uppercase IATA code.")
-        trip_days = settings.trip_days
-        if trip_days is not None and (
-            isinstance(trip_days, bool)
-            or not isinstance(trip_days, int)
-            or trip_days < MIN_TRIP_DAYS
-            or trip_days > MAX_TRIP_DAYS
-        ):
-            raise ValueError(
-                f"trip_days must be an integer between {MIN_TRIP_DAYS} and {MAX_TRIP_DAYS}."
-            )
         date_start, date_end = settings.date_start, settings.date_end
         if (date_start is None) != (date_end is None):
             raise ValueError("date_start and date_end must be set together.")
         if date_start is not None and date_end is not None:
             if date_start > date_end:
                 raise ValueError("date_start must not be after date_end.")
-            if (date_end - date_start).days + 1 > MAX_DATE_RANGE_DAYS:
-                raise ValueError(
-                    f"date range must be at most {MAX_DATE_RANGE_DAYS} days (inclusive)."
-                )
+        airlines = _normalize_stored_airlines(settings.airlines)
         with self._lock:
-            self._connection.execute(
-                """
-                INSERT INTO user_search_settings(
-                    user_id, destination, trip_days, date_start, date_end, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    destination = excluded.destination,
-                    trip_days = excluded.trip_days,
-                    date_start = excluded.date_start,
-                    date_end = excluded.date_end,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    user_id,
-                    destination,
-                    trip_days,
-                    date_start.isoformat() if date_start is not None else None,
-                    date_end.isoformat() if date_end is not None else None,
-                    now.isoformat(),
-                ),
-            )
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._connection.execute(
+                    """
+                    INSERT INTO user_search_settings(
+                        user_id, destination, trip_days, date_start, date_end, updated_at
+                    ) VALUES (?, ?, NULL, ?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        destination = excluded.destination,
+                        trip_days = NULL,
+                        date_start = excluded.date_start,
+                        date_end = excluded.date_end,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        user_id,
+                        destination,
+                        date_start.isoformat() if date_start is not None else None,
+                        date_end.isoformat() if date_end is not None else None,
+                        now.isoformat(),
+                    ),
+                )
+                if airlines is not None:
+                    self._connection.execute(
+                        """
+                        INSERT INTO user_airline_settings(
+                            user_id, airlines, updated_at
+                        ) VALUES (?, ?, ?)
+                        ON CONFLICT(user_id) DO UPDATE SET
+                            airlines = excluded.airlines,
+                            updated_at = excluded.updated_at
+                        """,
+                        (user_id, json.dumps(list(airlines)), now.isoformat()),
+                    )
+                else:
+                    self._connection.execute(
+                        "DELETE FROM user_airline_settings WHERE user_id = ?",
+                        (user_id,),
+                    )
+                self._connection.execute("COMMIT")
+            except Exception:
+                self._connection.execute("ROLLBACK")
+                raise
 
     def clear_user_search_settings(self, user_id: str) -> None:
         with self._lock:
-            self._connection.execute(
-                "DELETE FROM user_search_settings WHERE user_id = ?",
-                (user_id,),
-            )
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._connection.execute(
+                    "DELETE FROM user_search_settings WHERE user_id = ?",
+                    (user_id,),
+                )
+                self._connection.execute(
+                    "DELETE FROM user_airline_settings WHERE user_id = ?",
+                    (user_id,),
+                )
+                self._connection.execute("COMMIT")
+            except Exception:
+                self._connection.execute("ROLLBACK")
+                raise
 
     def claim_webhook_event(self, event_id: str, now: datetime) -> bool:
         with self._lock:
@@ -550,7 +567,7 @@ def _parse_stored_date_range(
             raw_end,
         )
         return None, None
-    if start > end or (end - start).days + 1 > MAX_DATE_RANGE_DAYS:
+    if start > end:
         logger.warning(
             "Ignoring invalid stored date range for %s: %r..%r",
             _mask_user_id(user_id),
@@ -559,6 +576,61 @@ def _parse_stored_date_range(
         )
         return None, None
     return start, end
+
+
+def _normalize_stored_airlines(
+    value: tuple[str, ...] | list[str] | None,
+) -> tuple[str, ...] | None:
+    if value is None:
+        return None
+    if not isinstance(value, (tuple, list)):
+        raise ValueError(
+            "airlines must be a non-empty list of 2-character IATA airline codes."
+        )
+    codes: set[str] = set()
+    for item in value:
+        if not isinstance(item, str) or not _AIRLINE_PATTERN.fullmatch(item):
+            raise ValueError(
+                "airlines must contain only 2-character uppercase airline codes."
+            )
+        codes.add(item)
+    if not codes:
+        raise ValueError("airlines must contain at least one airline.")
+    return tuple(sorted(codes))
+
+
+def _parse_stored_airlines(
+    user_id: str, raw: object
+) -> tuple[str, ...] | None:
+    if not isinstance(raw, str) or not raw.strip():
+        logger.warning(
+            "Ignoring invalid stored airlines for %s: %r",
+            _mask_user_id(user_id),
+            raw,
+        )
+        return None
+    try:
+        decoded = json.loads(raw)
+    except (TypeError, ValueError):
+        decoded = None
+    if not isinstance(decoded, list) or not decoded:
+        logger.warning(
+            "Ignoring invalid stored airlines for %s: %r",
+            _mask_user_id(user_id),
+            raw,
+        )
+        return None
+    codes: set[str] = set()
+    for item in decoded:
+        if not isinstance(item, str) or not _AIRLINE_PATTERN.fullmatch(item):
+            logger.warning(
+                "Ignoring invalid stored airlines for %s: %r",
+                _mask_user_id(user_id),
+                raw,
+            )
+            return None
+        codes.add(item)
+    return tuple(sorted(codes))
 
 
 def _mask_user_id(user_id: str) -> str:

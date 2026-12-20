@@ -24,7 +24,6 @@ def make_settings(
     *,
     origin: str = "TPE",
     destination: str = "FUK",
-    trip_days: int = 6,
     airlines: tuple[str, ...] = ("CI", "BR", "JL", "CX", "JX", "IT"),
     daily_search_limit: int = 10,
     telegram_bot_token: str = "",
@@ -40,7 +39,6 @@ def make_settings(
         daily_at=time(9, 0),
         origin=origin,
         destination=destination,
-        trip_days=trip_days,
         airlines=airlines,
         daily_search_limit=daily_search_limit,
         state_path=root / "state.sqlite3",
@@ -85,15 +83,15 @@ def make_criteria(
     origin: str = "TPE",
     destination: str = "FUK",
     date_start: date = date(2027, 2, 8),
-    date_end: date = date(2027, 2, 21),
-    trip_days: int = 6,
+    date_end: date = date(2027, 2, 13),
+    airlines: tuple[str, ...] = ("BR", "CI", "CX", "IT", "JL", "JX"),
 ) -> SearchCriteria:
     return SearchCriteria(
         origin=origin,
         destination=destination,
         date_start=date_start,
         date_end=date_end,
-        trip_days=trip_days,
+        airlines=airlines,
     )
 
 
@@ -275,7 +273,7 @@ def expected_line_command_quick_reply_items() -> list[dict[str, object]]:
         for label, text in (
             ("立即查詢", "/query"),
             ("目的地", "/destination"),
-            ("天數", "/days"),
+            ("航空", "/airlines"),
             ("日期", "/dates"),
             ("重設", "/reset"),
             ("指令說明", "/help"),

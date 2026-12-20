@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date
 
 from .config import Settings
 from .criteria import validate_criteria
@@ -12,6 +12,8 @@ from .models import (
     SearchPlan,
 )
 
+MAX_RESULT_OFFERS = 20
+
 
 def build_search_plan(
     settings: Settings,
@@ -19,38 +21,24 @@ def build_search_plan(
     *,
     today: date | None = None,
 ) -> SearchPlan:
-    """Build the single-route plan with both legs inside the travel window.
-
-    Only departure dates whose return (`departure + trip_days - 1`) is still
-    within `criteria.date_end` are searched; dates before today are skipped.
-    """
-    validate_criteria(criteria)
-    local_today = today or date.today()
-    last_departure = criteria.date_end - timedelta(days=criteria.trip_days - 1)
-    start = max(criteria.date_start, local_today)
-    if start > last_departure:
-        departure_dates: tuple[date, ...] = ()
-    else:
-        count = (last_departure - start).days + 1
-        departure_dates = tuple(
-            start + timedelta(days=offset) for offset in range(count)
-        )
+    """Build the single round-trip plan for one departure/return date pair."""
+    validate_criteria(criteria, today=today)
     return SearchPlan(
         origin=criteria.origin,
         destination=criteria.destination,
-        departure_dates=departure_dates,
-        trip_days=criteria.trip_days,
-        airlines=settings.airlines,
+        date_start=criteria.date_start,
+        date_end=criteria.date_end,
+        airlines=criteria.airlines,
     )
 
 
 def select_outcome(
     results: tuple[DateSearchResult, ...],
     *,
-    max_offers: int = 8,
+    max_offers: int = MAX_RESULT_OFFERS,
 ) -> SearchOutcome:
-    """Pick the cheapest offer per departure date, then the cheapest dates."""
-    daily_best: dict[date, FlightOffer] = {}
+    """Collect all qualifying offers, sort by price and keep the cheapest."""
+    offers: list[FlightOffer] = []
     failed_dates: list[date] = []
     for result in results:
         if result.status == "error":
@@ -58,13 +46,12 @@ def select_outcome(
             continue
         if result.status != "ok" or not result.offers:
             continue
-        cheapest = min(result.offers, key=offer_sort_key)
-        daily_best[result.departure_date] = cheapest
+        offers.extend(result.offers)
 
-    offers = tuple(
-        sorted(daily_best.values(), key=offer_sort_key)[: max(0, max_offers)]
+    selected = tuple(
+        sorted(offers, key=offer_sort_key)[: max(0, max_offers)]
     )
-    if offers:
+    if selected:
         status = "results"
     elif failed_dates:
         status = "error"
@@ -72,7 +59,7 @@ def select_outcome(
         status = "no_results"
     return SearchOutcome(
         status=status,
-        offers=offers,
+        offers=selected,
         failed_dates=tuple(sorted(failed_dates)),
     )
 

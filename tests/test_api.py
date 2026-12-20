@@ -362,8 +362,9 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         message = self.line.reply_requests[0][1][0]
         self.assertIn("歡迎", message.text)
         self.assertIn("TPE ⇄ FUK", message.text)
-        for command in ("/query", "/destination", "/days", "/dates", "/reset"):
+        for command in ("/query", "/destination", "/airlines", "/dates", "/reset"):
             self.assertIn(command, message.text)
+        self.assertNotIn("/days", message.text)
         for chinese in ("/查詢", "/目的地", "/天數", "/日期", "/重設"):
             self.assertNotIn(chinese, message.text)
         objects = _message_objects(self.line.reply_requests[0][1])
@@ -645,7 +646,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         end_action = end_prompt["quickReply"]["items"][6]["action"]
         self.assertEqual(end_action["data"], "line_settings:dates_end")
         self.assertEqual(end_action["min"], "2027-02-08")
-        self.assertEqual(end_action["max"], "2027-02-21")
+        self.assertEqual(end_action["max"], "2100-12-31")
         self.assertEqual(
             self.store.get_user_search_settings("line:U-allowed"),
             UserSearchSettings(),
@@ -672,7 +673,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             self.line.reply_requests[2][1][0].text,
-            "已將搜索日期設為 2027-02-08～2027-02-21（共 14 天）。",
+            "已將出發日期設為 2027-02-08、回程日期設為 2027-02-21。",
         )
 
         response = await self._post_signed_events([end_event])
@@ -707,27 +708,25 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             self.store.get_user_search_settings("line:U-allowed").destination, "KIX"
         )
         self.assertIn("KIX", self.line.reply_requests[0][1][0].text)
-        await self._send_command("days-set", "U-allowed", "/days 8")
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-allowed").trip_days, 8
-        )
-        self.assertIn("8 天", self.line.reply_requests[1][1][0].text)
-        await self._send_command(
-            "dates-set", "U-allowed", "/dates 2027-02-08 2027-02-21"
-        )
+        await self._send_command("dates-set", "U-allowed", "/dates 2027-02-08 2027-03-21")
         settings = self.store.get_user_search_settings("line:U-allowed")
         self.assertEqual(
             (settings.date_start, settings.date_end),
-            (date(2027, 2, 8), date(2027, 2, 21)),
+            (date(2027, 2, 8), date(2027, 3, 21)),
         )
-        self.assertIn("14 天", self.line.reply_requests[2][1][0].text)
+        self.assertIn("2027-02-08", self.line.reply_requests[1][1][0].text)
+        self.assertIn("2027-03-21", self.line.reply_requests[1][1][0].text)
+        await self._send_command("airlines-toggle", "U-allowed", "/airlines toggle ci")
+        settings = self.store.get_user_search_settings("line:U-allowed")
+        self.assertNotIn("CI", settings.airlines or ())
+        self.assertIn("目前航空公司", self.line.reply_requests[2][1][0].text)
 
         await self._send_command("dest-get", "U-allowed", "/destination")
         self.assertIn("KIX", self.line.reply_requests[3][1][0].text)
-        await self._send_command("days-get", "U-allowed", "/days")
-        self.assertIn("8 天", self.line.reply_requests[4][1][0].text)
         await self._send_command("dates-get", "U-allowed", "/dates")
-        self.assertIn("2027-02-08", self.line.reply_requests[5][1][0].text)
+        self.assertIn("2027-02-08", self.line.reply_requests[4][1][0].text)
+        await self._send_command("airlines-get", "U-allowed", "/airlines")
+        self.assertIn("目前航空公司", self.line.reply_requests[5][1][0].text)
 
         await self._send_command("reset", "U-allowed", "/reset")
         self.assertEqual(
@@ -736,9 +735,9 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         )
         reset_text = self.line.reply_requests[6][1][0].text
         self.assertIn("FUK", reset_text)
-        self.assertIn("6 天", reset_text)
         self.assertIn("2026-12-15", reset_text)
-        self.assertIn("2026-12-28", reset_text)
+        self.assertIn("2026-12-22", reset_text)
+        self.assertNotIn("天", reset_text)
         self.assertEqual(provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
         for reply_index in (0, 1, 2):
@@ -758,33 +757,38 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.store.save_user_search_settings("line:U-allowed",
             UserSearchSettings(
                 destination="KIX",
-                trip_days=10,
                 date_start=date(2027, 2, 8),
                 date_end=date(2027, 2, 21),
+                airlines=("CI",),
             ),
             NOW,
         )
         baseline = self.store.get_user_search_settings("line:U-allowed")
         invalid_cases = (
-            ("/days 1", "天數需為 2～14 的整數，例如：/days 6。"),
-            ("/days 15", "天數需為 2～14 的整數，例如：/days 6。"),
-            ("/days abc", "天數需為 2～14 的整數，例如：/days 6。"),
-            ("/days 8 9", "天數需為 2～14 的整數，例如：/days 6。"),
             ("/reset 8", "請直接傳送「/reset」，即可清除個人設定。"),
             ("/destination TPE", "目的地不得與出發地相同（TPE）。"),
             ("/destination ab1", "目的地需為 3 碼 IATA 機場代碼。"),
             (
-                "/dates 2027-02-08 2027-02-22",
-                "搜索日期範圍（含頭尾）不得超過 14 天。",
+                "/dates 2026-12-13 2026-12-20",
+                "出發日不得早於今天。",
+            ),
+            (
+                "/dates 2027-02-09 2027-02-08",
+                "出發日不得晚於回程日。",
             ),
             (
                 "/dates 2027-02-08",
-                "用法：/dates <YYYY-MM-DD> <YYYY-MM-DD>，"
-                "例如：/dates 2027-02-08 2027-02-21。",
+                "用法：/dates <出發日> <回程日>，"
+                "例如：/dates 2027-02-08 2027-02-15。",
             ),
             (
-                "/dates 2027-02-08 2027-02-14",
-                "旅遊天數（10 天）不得大於搜索天數（7 天）。",
+                "/airlines toggle C",
+                "航空公司代碼需為 2 碼英數，例如：/airlines toggle CI。",
+            ),
+            (
+                "/airlines add CI",
+                "用法：/airlines 查看清單，或 /airlines toggle <2碼代碼>、"
+                "/airlines add、/airlines reset。",
             ),
             ("/query abc", "請直接傳送「/query」執行立即查詢。"),
         )
@@ -805,11 +809,15 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_AC1b_any_user_slash_command_is_accepted(self) -> None:
         provider = FakeFlightProvider()
         self.app.state.service.provider = provider
-        await self._send_command("days-other", "U-other", "/days 8")
+        await self._send_command(
+            "dates-other", "U-other", "/dates 2027-02-08 2027-02-15"
+        )
         self.assertEqual(len(self.line.reply_requests), 1)
-        self.assertIn("8 天", self.line.reply_requests[0][1][0].text)
+        self.assertIn("2027-02-08", self.line.reply_requests[0][1][0].text)
+        settings = self.store.get_user_search_settings("line:U-other")
         self.assertEqual(
-            self.store.get_user_search_settings("line:U-other").trip_days, 8
+            (settings.date_start, settings.date_end),
+            (date(2027, 2, 8), date(2027, 2, 15)),
         )
         self.assertEqual(
             self.store.list_recipients(), (("line", "U-other"),)
@@ -849,7 +857,6 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.app.state.service.provider = provider
         saved_settings = UserSearchSettings(
             destination="KIX",
-            trip_days=8,
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 21),
         )
@@ -861,8 +868,9 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         message = self.line.reply_requests[0][1][0]
         self.assertIn("歡迎", message.text)
         self.assertIn("TPE ⇄ FUK", message.text)
-        for command in ("/query", "/destination", "/days", "/dates", "/reset"):
+        for command in ("/query", "/destination", "/airlines", "/dates", "/reset"):
             self.assertIn(command, message.text)
+        self.assertNotIn("/days", message.text)
         payload = _message_objects(self.line.reply_requests[0][1])[0]
         self.assertEqual(
             payload["quickReply"]["items"],

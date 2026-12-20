@@ -15,9 +15,10 @@ from .config import Settings
 from .criteria import (
     SearchValidationError,
     default_date_range,
+    normalize_airlines,
     normalize_destination,
+    parse_airlines_value,
     parse_date_value,
-    parse_trip_days_value,
     validate_criteria,
 )
 from .fast_flights_provider import FastFlightsProvider
@@ -184,9 +185,9 @@ def create_app(
     async def explore_flights_price(
         authorization: str | None = Header(default=None),
         destination: str | None = None,
-        trip_days: str | None = None,
         date_start: str | None = None,
         date_end: str | None = None,
+        airlines: str | None = None,
     ) -> JSONResponse:
         """JSON query endpoint for non-LINE clients (Apple Shortcuts et al.).
 
@@ -213,9 +214,9 @@ def create_app(
                 settings,
                 today=service.now().date(),
                 destination=destination,
-                trip_days=trip_days,
                 date_start=date_start,
                 date_end=date_end,
+                airlines=airlines,
             )
         except SearchValidationError as error:
             return _invalid_query_parameters_response(error)
@@ -225,9 +226,9 @@ def create_app(
                 settings,
                 today=day,
                 destination=destination,
-                trip_days=trip_days,
                 date_start=date_start,
                 date_end=date_end,
+                airlines=airlines,
             )
 
         try:
@@ -268,19 +269,19 @@ def _parse_api_criteria(
     *,
     today: date,
     destination: str | None,
-    trip_days: str | None,
     date_start: str | None,
     date_end: str | None,
+    airlines: str | None,
 ) -> SearchCriteria:
     merged_destination = (
         settings.destination
         if destination is None
         else normalize_destination(destination, origin=settings.origin)
     )
-    merged_trip_days = (
-        settings.trip_days
-        if trip_days is None
-        else parse_trip_days_value(trip_days)
+    merged_airlines = (
+        normalize_airlines(settings.airlines)
+        if airlines is None
+        else parse_airlines_value(airlines)
     )
     default_start, default_end = default_date_range(today)
     merged_start = (
@@ -298,9 +299,9 @@ def _parse_api_criteria(
         destination=merged_destination,
         date_start=merged_start,
         date_end=merged_end,
-        trip_days=merged_trip_days,
+        airlines=merged_airlines,
     )
-    validate_criteria(criteria)
+    validate_criteria(criteria, today=today)
     return criteria
 
 

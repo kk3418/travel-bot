@@ -4,16 +4,18 @@ import unittest
 from datetime import date
 
 from travelbot.bot.commands import (
+    AIRLINES_USAGE_MESSAGE,
     DATE_USAGE_MESSAGE,
     DESTINATION_USAGE_MESSAGE,
     HELP_USAGE_MESSAGE,
+    INVALID_AIRLINE_MESSAGE,
     INVALID_DATE_MESSAGE,
-    INVALID_TRIP_DAYS_MESSAGE,
     QUERY_USAGE_MESSAGE,
     RESET_USAGE_MESSAGE,
+    TELEGRAM_AIRLINES_USAGE_MESSAGE,
     TELEGRAM_DATE_USAGE_MESSAGE,
     TELEGRAM_DESTINATION_USAGE_MESSAGE,
-    TELEGRAM_INVALID_TRIP_DAYS_MESSAGE,
+    TELEGRAM_INVALID_AIRLINE_MESSAGE,
     TELEGRAM_QUERY_USAGE_MESSAGE,
     TELEGRAM_RESET_USAGE_MESSAGE,
     CommandError,
@@ -46,21 +48,28 @@ class SlashCommandTests(unittest.TestCase):
             SlashCommand("set_destination", destination="fuk"),
         )
 
-    def test_trip_days_get_and_set_commands(self) -> None:
+    def test_airlines_get_toggle_add_reset_commands(self) -> None:
         self.assertEqual(
-            parse_slash_command("/days"), SlashCommand("get_trip_days")
+            parse_slash_command("/airlines"), SlashCommand("get_airlines")
         )
         self.assertEqual(
-            parse_slash_command("/days 8"),
-            SlashCommand("set_trip_days", trip_days=8),
+            parse_slash_command("  /airlines  "),
+            SlashCommand("get_airlines"),
         )
         self.assertEqual(
-            parse_slash_command("   /days   2  "),
-            SlashCommand("set_trip_days", trip_days=2),
+            parse_slash_command("/airlines toggle ci"),
+            SlashCommand("toggle_airlines", airline_code="CI"),
         )
         self.assertEqual(
-            parse_slash_command("/days 14"),
-            SlashCommand("set_trip_days", trip_days=14),
+            parse_slash_command("/airlines toggle 9c"),
+            SlashCommand("toggle_airlines", airline_code="9C"),
+        )
+        self.assertEqual(
+            parse_slash_command("/airlines add"), SlashCommand("add_airlines")
+        )
+        self.assertEqual(
+            parse_slash_command("/airlines reset"),
+            SlashCommand("reset_airlines"),
         )
 
     def test_date_get_and_set_commands(self) -> None:
@@ -74,7 +83,7 @@ class SlashCommandTests(unittest.TestCase):
             ),
         )
 
-    def test_old_chinese_commands_and_unknown_slash_are_ignored(self) -> None:
+    def test_days_command_is_removed_and_old_chinese_commands_ignored(self) -> None:
         for text in (
             "",
             "   ",
@@ -84,6 +93,9 @@ class SlashCommandTests(unittest.TestCase):
             "天數 8",
             "天數",
             "重設天數",
+            "/days",
+            "/days 6",
+            "/days 8 9",
             "/foo",
             "/查詢嗎",
             "/查詢",
@@ -104,6 +116,11 @@ class SlashCommandTests(unittest.TestCase):
             ("/destination FUK extra", DESTINATION_USAGE_MESSAGE),
             ("/dates 2027-02-08", DATE_USAGE_MESSAGE),
             ("/dates 2027-02-08 2027-02-21 extra", DATE_USAGE_MESSAGE),
+            ("/airlines toggle", AIRLINES_USAGE_MESSAGE),
+            ("/airlines toggle CI extra", AIRLINES_USAGE_MESSAGE),
+            ("/airlines add CI", AIRLINES_USAGE_MESSAGE),
+            ("/airlines reset now", AIRLINES_USAGE_MESSAGE),
+            ("/airlines unknown", AIRLINES_USAGE_MESSAGE),
             ("/help extra", HELP_USAGE_MESSAGE),
         )
         for text, expected in cases:
@@ -111,6 +128,21 @@ class SlashCommandTests(unittest.TestCase):
                 with self.assertRaises(CommandError) as raised:
                     parse_slash_command(text)
                 self.assertEqual(str(raised.exception), expected)
+
+    def test_rejects_invalid_airline_toggle_codes(self) -> None:
+        for text in (
+            "/airlines toggle C",
+            "/airlines toggle CAL",
+            "/airlines toggle C1X",
+            "/airlines toggle !!",
+            "/airlines toggle ９C",
+        ):
+            with self.subTest(text=text):
+                with self.assertRaises(CommandError) as raised:
+                    parse_slash_command(text)
+                self.assertEqual(
+                    str(raised.exception), INVALID_AIRLINE_MESSAGE
+                )
 
     def test_line_usage_examples_use_english_command_tokens(self) -> None:
         self.assertEqual(
@@ -121,13 +153,14 @@ class SlashCommandTests(unittest.TestCase):
             "用法：/destination <3碼IATA>，例如：/destination FUK。",
         )
         self.assertEqual(
-            INVALID_TRIP_DAYS_MESSAGE,
-            "天數需為 2～14 的整數，例如：/days 6。",
+            DATE_USAGE_MESSAGE,
+            "用法：/dates <出發日> <回程日>，"
+            "例如：/dates 2027-02-08 2027-02-15。",
         )
         self.assertEqual(
-            DATE_USAGE_MESSAGE,
-            "用法：/dates <YYYY-MM-DD> <YYYY-MM-DD>，"
-            "例如：/dates 2027-02-08 2027-02-21。",
+            AIRLINES_USAGE_MESSAGE,
+            "用法：/airlines 查看清單，或 /airlines toggle <2碼代碼>、"
+            "/airlines add、/airlines reset。",
         )
         self.assertEqual(
             RESET_USAGE_MESSAGE,
@@ -137,25 +170,6 @@ class SlashCommandTests(unittest.TestCase):
             HELP_USAGE_MESSAGE,
             "請直接傳送「/help」查看指令說明。",
         )
-
-    def test_rejects_invalid_trip_days_arguments(self) -> None:
-        for text in (
-            "/days 1",
-            "/days 15",
-            "/days 0",
-            "/days abc",
-            "/days 8.0",
-            "/days +8",
-            "/days 8 9",
-            "/days ８",
-            f"/days {'9' * 5000}",
-        ):
-            with self.subTest(text=text[:30]):
-                with self.assertRaises(CommandError) as raised:
-                    parse_slash_command(text)
-                self.assertEqual(
-                    str(raised.exception), INVALID_TRIP_DAYS_MESSAGE
-                )
 
     def test_rejects_invalid_date_arguments(self) -> None:
         for text in (
@@ -192,12 +206,26 @@ class TelegramSlashCommandTests(unittest.TestCase):
             SlashCommand("set_destination", destination="fuk"),
         )
         self.assertEqual(
-            parse_slash_command("/days", channel=TELEGRAM_CHANNEL),
-            SlashCommand("get_trip_days"),
+            parse_slash_command("/airlines", channel=TELEGRAM_CHANNEL),
+            SlashCommand("get_airlines"),
         )
         self.assertEqual(
-            parse_slash_command("/days 8", channel=TELEGRAM_CHANNEL),
-            SlashCommand("set_trip_days", trip_days=8),
+            parse_slash_command(
+                "/airlines toggle ci", channel=TELEGRAM_CHANNEL
+            ),
+            SlashCommand("toggle_airlines", airline_code="CI"),
+        )
+        self.assertEqual(
+            parse_slash_command(
+                "/airlines add", channel=TELEGRAM_CHANNEL
+            ),
+            SlashCommand("add_airlines"),
+        )
+        self.assertEqual(
+            parse_slash_command(
+                "/airlines reset", channel=TELEGRAM_CHANNEL
+            ),
+            SlashCommand("reset_airlines"),
         )
         self.assertEqual(
             parse_slash_command("/dates", channel=TELEGRAM_CHANNEL),
@@ -217,6 +245,9 @@ class TelegramSlashCommandTests(unittest.TestCase):
             parse_slash_command("/reset", channel=TELEGRAM_CHANNEL),
             SlashCommand("reset"),
         )
+        self.assertIsNone(
+            parse_slash_command("/days 6", channel=TELEGRAM_CHANNEL)
+        )
 
     def test_AC1_telegram_group_bot_suffix_is_stripped(self) -> None:
         self.assertEqual(
@@ -230,8 +261,10 @@ class TelegramSlashCommandTests(unittest.TestCase):
             SlashCommand("set_destination", destination="fuk"),
         )
         self.assertEqual(
-            parse_slash_command("/days@mybot 8", channel=TELEGRAM_CHANNEL),
-            SlashCommand("set_trip_days", trip_days=8),
+            parse_slash_command(
+                "/airlines@mybot toggle ci", channel=TELEGRAM_CHANNEL
+            ),
+            SlashCommand("toggle_airlines", airline_code="CI"),
         )
         self.assertEqual(
             parse_slash_command("/reset@mybot", channel=TELEGRAM_CHANNEL),
@@ -249,6 +282,7 @@ class TelegramSlashCommandTests(unittest.TestCase):
             "/destination@mybot fuk",
             "/days@mybot 8",
             "/dates@mybot 2027-02-08 2027-02-21",
+            "/airlines@mybot toggle ci",
             "/reset@mybot",
         ):
             with self.subTest(channel="line", text=text):
@@ -277,6 +311,7 @@ class TelegramSlashCommandTests(unittest.TestCase):
                 "/dates 2027-02-08 2027-02-21 extra",
                 TELEGRAM_DATE_USAGE_MESSAGE,
             ),
+            ("/airlines unknown", TELEGRAM_AIRLINES_USAGE_MESSAGE),
         )
         for text, expected in cases:
             with self.subTest(text=text):
@@ -284,13 +319,13 @@ class TelegramSlashCommandTests(unittest.TestCase):
                     parse_slash_command(text, channel=TELEGRAM_CHANNEL)
                 self.assertEqual(str(raised.exception), expected)
 
-    def test_AC5_telegram_invalid_days_and_dates(self) -> None:
-        for text in ("/days 1", "/days 15", "/days abc", "/days 8 9", "/days ８"):
+    def test_AC5_telegram_invalid_airline_and_dates(self) -> None:
+        for text in ("/airlines toggle C", "/airlines toggle C1X"):
             with self.subTest(text=text):
                 with self.assertRaises(CommandError) as raised:
                     parse_slash_command(text, channel=TELEGRAM_CHANNEL)
                 self.assertEqual(
-                    str(raised.exception), TELEGRAM_INVALID_TRIP_DAYS_MESSAGE
+                    str(raised.exception), TELEGRAM_INVALID_AIRLINE_MESSAGE
                 )
         for text in ("/dates 2027-2-8 2027-02-21", "/dates 2027-02-30 2027-03-01"):
             with self.subTest(text=text):

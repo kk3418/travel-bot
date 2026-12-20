@@ -15,6 +15,7 @@ from .commands import LINE_COMMAND_BUTTONS
 from .message import (
     CarouselMessage,
     LineDatePickerAction,
+    LineMenu,
     Message,
     StatusMessage,
 )
@@ -33,12 +34,12 @@ LINE_DATEPICKER_MAX_LABEL_UNITS = 20
 LINE_DATEPICKER_MAX_DATA_CHARS = 300
 LINE_DATEPICKER_MIN_DATE = date(1900, 1, 1)
 LINE_DATEPICKER_MAX_DATE = date(2100, 12, 31)
-# A single carousel carries at most this many ticket pages. A destination
-# with more deliverable combinations shows only its cheapest pages up to
-# this cap; the rest are not displayed.
-CAROUSEL_MAX_PAGES = 8
+# One search result is split into at most this many LINE flex messages, each
+# with at most this many offer bubbles (5 * 4 = 20 offers total).
+CAROUSEL_OFFERS_PER_MESSAGE = 5
+CAROUSEL_MAX_MESSAGES = 4
+CAROUSEL_MAX_OFFERS = CAROUSEL_OFFERS_PER_MESSAGE * CAROUSEL_MAX_MESSAGES
 
-FAILURE_ANNOTATION_PREFIX = "⚠️ 部分日期查價失敗"
 OVERSIZED_OFFER_WARNING = (
     "{count} 筆機票因訂票連結超過 LINE 長度限制，已略過。"
 )
@@ -224,22 +225,39 @@ def build_offer_bubble(offer: FlightOffer) -> dict[str, object]:
     }
 
 
-def build_status_bubble(text: str) -> dict[str, object]:
-    """Non-ticket trailing bubble for partial-date failures."""
+def build_offer_carousel(
+    bubbles: tuple[dict[str, object], ...],
+) -> dict[str, object]:
+    return {"type": "carousel", "contents": list(bubbles)}
+
+
+def build_line_menu_bubble(menu: LineMenu) -> dict[str, object]:
+    """A Flex bubble with a title, body text and one button per menu action."""
+    contents: list[dict[str, object]] = [
+        _bubble_text(menu.title, weight="bold", size="lg"),
+        _bubble_text(menu.body),
+    ]
+    for label, command in menu.buttons:
+        contents.append(
+            {
+                "type": "button",
+                "style": "secondary",
+                "action": {
+                    "type": "message",
+                    "label": label,
+                    "text": command,
+                },
+            }
+        )
     return {
         "type": "bubble",
         "body": {
             "type": "box",
             "layout": "vertical",
-            "contents": [_bubble_text(text, size="xs", color="#999999")],
+            "spacing": "sm",
+            "contents": contents,
         },
     }
-
-
-def build_offer_carousel(
-    bubbles: tuple[dict[str, object], ...],
-) -> dict[str, object]:
-    return {"type": "carousel", "contents": list(bubbles)}
 
 
 def carousel_alt_text(offers: tuple[FlightOffer, ...]) -> str:
@@ -250,7 +268,7 @@ def carousel_alt_text(offers: tuple[FlightOffer, ...]) -> str:
     lowest = min(offer.total_price_twd for offer in offers)
     return (
         f"{first.origin} ⇄ {first.destination} 低價機票提醒："
-        f"{len(offers)} 天，最低 NT${lowest:,}"
+        f"{len(offers)} 筆，最低 NT${lowest:,}"
     )
 
 
@@ -356,19 +374,24 @@ def _quick_reply(
 
 
 def _render_carousel(message: CarouselMessage) -> dict[str, object]:
-    bubbles = [build_offer_bubble(offer) for offer in message.offers]
-    status_bubble: tuple[dict[str, object], ...] = ()
-    if message.failed_dates:
-        status_bubble = (
-            build_status_bubble(
-                f"{FAILURE_ANNOTATION_PREFIX}（{len(message.failed_dates)} 天）"
-            ),
-        )
-    return build_offer_carousel(tuple(bubbles) + status_bubble)
+    bubbles = tuple(build_offer_bubble(offer) for offer in message.offers)
+    return build_offer_carousel(bubbles)
 
 
 def _message_object(message: Message) -> dict[str, object]:
     if isinstance(message, StatusMessage):
+        if message.line_menu is not None:
+            bubble = build_line_menu_bubble(message.line_menu)
+            if not flex_payload_fits(bubble):
+                raise LineApiError(
+                    "LINE flex message exceeds the 50 KB JSON limit."
+                )
+            return {
+                "type": "flex",
+                "altText": _line_alt_text(message.text),
+                "contents": bubble,
+                "quickReply": _quick_reply(),
+            }
         return {
             "type": "text",
             "text": _line_text(message.text),
@@ -403,11 +426,12 @@ def _message_objects(messages: tuple[Message, ...]) -> list[dict[str, object]]:
 
 
 def compose_carousel(outcome: SearchOutcome) -> tuple[Message, ...]:
-    """Compose channel-neutral messages from a results outcome.
+    """Compose neutral messages from a results outcome.
 
-    Applies the LINE URI-length and flex-size limits so the pipeline never
-    produces content LINE would reject. Returns a single ``CarouselMessage``,
-    or a ``StatusMessage`` warning when every offer is dropped.
+    Applies LINE URI-length, Flex-size, per-message offer and message count
+    limits so the pipeline never produces content LINE would reject. Returns
+    1-4 ``CarouselMessage`` pages (at most 5 offers each), or an oversized
+    warning ``StatusMessage`` when every offer is dropped.
     """
     deliverable = [
         offer
@@ -415,7 +439,7 @@ def compose_carousel(outcome: SearchOutcome) -> tuple[Message, ...]:
         if len(offer.booking_url) <= LINE_MAX_URI_CHARS
     ]
     dropped = len(outcome.offers) - len(deliverable)
-    top = tuple(deliverable[:CAROUSEL_MAX_PAGES])
+    top = tuple(deliverable[:CAROUSEL_MAX_OFFERS])
     if not top:
         return (
             StatusMessage(
@@ -423,36 +447,52 @@ def compose_carousel(outcome: SearchOutcome) -> tuple[Message, ...]:
             ),
         )
 
-    status_bubble: tuple[dict[str, object], ...] = ()
-    if outcome.failed_dates:
-        status_bubble = (
-            build_status_bubble(
-                f"{FAILURE_ANNOTATION_PREFIX}（{len(outcome.failed_dates)} 天）"
-            ),
-        )
-    bubbles = [build_offer_bubble(offer) for offer in top]
-    while bubbles and not flex_payload_fits(
-        build_offer_carousel(tuple(bubbles) + status_bubble)
-    ):
-        bubbles.pop()
-    if not bubbles:
+    selected: list[FlightOffer] = []
+    for start in range(0, len(top), CAROUSEL_OFFERS_PER_MESSAGE):
+        if len(selected) >= CAROUSEL_MAX_OFFERS:
+            break
+        original = list(top[start : start + CAROUSEL_OFFERS_PER_MESSAGE])
+        chunk = list(original)
+        while chunk and not flex_payload_fits(
+            build_offer_carousel(
+                tuple(build_offer_bubble(offer) for offer in chunk)
+            )
+        ):
+            chunk.pop()
+            dropped += 1
+        if len(chunk) < len(original):
+            # Tail degradation: stop once a page has to drop offers so the
+            # result remains a cheapest-first prefix.
+            dropped += max(
+                0, len(top) - (start + len(original))
+            )
+            if chunk:
+                selected.extend(chunk)
+            break
+        selected.extend(chunk)
+
+    if not selected:
         return (
             StatusMessage(
-                OVERSIZED_OFFER_WARNING.format(count=dropped + len(top))
+                OVERSIZED_OFFER_WARNING.format(
+                    count=dropped or len(outcome.offers)
+                )
             ),
-        )
-    if len(bubbles) < len(top):
-        dropped += len(top) - len(bubbles)
-        logger.warning(
-            "Dropped %s offer(s) to fit the LINE flex limit.",
-            len(top) - len(bubbles),
         )
     if dropped:
         logger.warning(
             "Skipped %s offers that did not fit the LINE message limits.",
             dropped,
         )
-    pages = top[: len(bubbles)]
-    return (
-        CarouselMessage(offers=pages, failed_dates=outcome.failed_dates),
-    )
+    pages: list[CarouselMessage] = []
+    for start in range(0, len(selected), CAROUSEL_OFFERS_PER_MESSAGE):
+        chunk_offers = tuple(selected[start : start + CAROUSEL_OFFERS_PER_MESSAGE])
+        if not chunk_offers:
+            continue
+        pages.append(
+            CarouselMessage(
+                offers=chunk_offers,
+                failed_dates=outcome.failed_dates,
+            )
+        )
+    return tuple(pages)

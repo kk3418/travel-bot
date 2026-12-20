@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
-from datetime import date, datetime
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -28,8 +28,10 @@ logger = logging.getLogger(__name__)
 
 # Telegram Bot API limits.
 TELEGRAM_MAX_TEXT_CHARS = 4096
-# Mirror LINE's carousel page cap so both channels show the same top offers.
-TELEGRAM_MAX_OFFERS = 8
+# One search result is split into at most 4 messages of at most 5 offers each.
+TELEGRAM_OFFERS_PER_MESSAGE = 5
+TELEGRAM_MAX_MESSAGES = 4
+TELEGRAM_MAX_OFFERS = TELEGRAM_OFFERS_PER_MESSAGE * TELEGRAM_MAX_MESSAGES
 TELEGRAM_OVERSIZED_WARNING = (
     "{count} 筆機票因訊息超過 Telegram 字數限制，已略過。"
 )
@@ -88,11 +90,8 @@ def offer_text(offer: FlightOffer) -> str:
 
 
 def carousel_text(message: CarouselMessage) -> str:
-    """All offer blocks plus an optional failure annotation as one HTML body."""
-    blocks = [offer_text(offer) for offer in message.offers]
-    if message.failed_dates:
-        blocks.append(f"⚠️ 部分日期查價失敗（{len(message.failed_dates)} 天）")
-    return "\n\n".join(blocks)
+    """All offer blocks rendered as one HTML body."""
+    return "\n\n".join(offer_text(offer) for offer in message.offers)
 
 
 def _message_payload(message: Message) -> dict[str, object]:
@@ -136,24 +135,13 @@ def message_payloads(messages: tuple[Message, ...]) -> list[dict[str, object]]:
 # --- Composition (applying Telegram limits to a search outcome) ---
 
 
-def _carousel_fit_length(
-    offers: tuple[FlightOffer, ...],
-    failed_dates: tuple[date, ...],
-) -> int:
-    """Telegram's rendered HTML length, including inline booking links."""
-    message = CarouselMessage(offers=offers, failed_dates=failed_dates)
-    return len(carousel_text(message))
-
-
 def compose_telegram(outcome: SearchOutcome) -> tuple[Message, ...]:
     """Compose neutral messages from a results outcome for Telegram.
 
-    Caps offers at ``TELEGRAM_MAX_OFFERS`` and drops offers that would exceed
-    Telegram's 4096-character budget (rendered HTML including inline booking
-    links, either individually or in aggregate), so the pipeline never
-    produces content Telegram would reject. When every offer is dropped,
-    returns a warning ``StatusMessage`` (mirroring LINE's oversized-offer
-    warning) so the user is not left with silence.
+    Caps offers at 20 total across at most 4 messages with at most 5 offers
+    per message. Each message is filtered and trimmed so its rendered HTML
+    stays within Telegram's 4096-character budget. When every offer is
+    dropped, returns a warning ``StatusMessage``.
     """
     if outcome.status != "results":
         return ()
@@ -166,14 +154,27 @@ def compose_telegram(outcome: SearchOutcome) -> tuple[Message, ...]:
         if len(offer_text(offer)) <= TELEGRAM_MAX_TEXT_CHARS
     )
     dropped = len(top) - len(deliverable)
-    fitted = deliverable
-    while fitted and (
-        _carousel_fit_length(fitted, outcome.failed_dates)
-        > TELEGRAM_MAX_TEXT_CHARS
-    ):
-        fitted = fitted[:-1]
-        dropped += 1
-    if not fitted:
+    pages: list[tuple[FlightOffer, ...]] = []
+    for start in range(0, len(deliverable), TELEGRAM_OFFERS_PER_MESSAGE):
+        if len(pages) >= TELEGRAM_MAX_MESSAGES:
+            break
+        original = list(
+            deliverable[start : start + TELEGRAM_OFFERS_PER_MESSAGE]
+        )
+        fitted = list(original)
+        while fitted and (
+            len(carousel_text(CarouselMessage(offers=tuple(fitted))))
+            > TELEGRAM_MAX_TEXT_CHARS
+        ):
+            fitted.pop()
+            dropped += 1
+        if len(fitted) < len(original):
+            dropped += max(0, len(deliverable) - (start + len(original)))
+            if fitted:
+                pages.append(tuple(fitted))
+            break
+        pages.append(tuple(fitted))
+    if not pages:
         return (
             StatusMessage(
                 TELEGRAM_OVERSIZED_WARNING.format(
@@ -186,7 +187,10 @@ def compose_telegram(outcome: SearchOutcome) -> tuple[Message, ...]:
             "Skipped %s offers that did not fit the Telegram text limit.",
             dropped,
         )
-    return (CarouselMessage(offers=fitted, failed_dates=outcome.failed_dates),)
+    return tuple(
+        CarouselMessage(offers=page, failed_dates=outcome.failed_dates)
+        for page in pages
+    )
 
 
 class HttpTelegramClient:
