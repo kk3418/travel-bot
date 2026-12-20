@@ -13,12 +13,14 @@ from tests.helpers import (
 from travelbot.bot.line import (
     build_offer_bubble,
     build_offer_carousel,
-    build_status_bubble,
     carousel_alt_text,
+    flex_payload_fits,
     format_offer_text,
 )
+from travelbot.bot.telegram import compose_telegram
+from travelbot.bot.message import CarouselMessage
 from travelbot.criteria import SearchValidationError
-from travelbot.models import DateSearchResult
+from travelbot.models import SearchOutcome
 from travelbot.pricing import (
     build_search_plan,
     select_outcome,
@@ -26,106 +28,95 @@ from travelbot.pricing import (
 
 
 class SearchPlanTests(unittest.TestCase):
-    def test_AC7_builds_only_round_trips_inside_range_and_skips_past(self) -> None:
+    def test_AC1_plan_contains_only_the_single_round_trip_pair(self) -> None:
         settings = make_settings(Path("/tmp"))
-        criteria = make_criteria()
-        plan = build_search_plan(settings, criteria, today=date(2027, 2, 10))
+        criteria = make_criteria(
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 3, 1),
+        )
+        plan = build_search_plan(settings, criteria, today=date(2027, 2, 1))
         self.assertEqual(plan.origin, "TPE")
         self.assertEqual(plan.destination, "FUK")
-        self.assertEqual(plan.trip_days, 6)
-        self.assertEqual(plan.airlines, ("CI", "BR", "JL", "CX", "JX", "IT"))
-        self.assertEqual(plan.departure_dates[0], date(2027, 2, 10))
-        self.assertEqual(plan.departure_dates[-1], date(2027, 2, 16))
-        self.assertEqual(len(plan.departure_dates), 7)
-        self.assertEqual(plan.return_date(date(2027, 2, 8)), date(2027, 2, 13))
-
-    def test_AC7_builds_all_departure_dates_inside_full_travel_window(self) -> None:
-        settings = make_settings(Path("/tmp"))
-        plan = build_search_plan(
-            settings, make_criteria(), today=date(2026, 12, 14)
+        self.assertEqual(plan.airlines, ("BR", "CI", "CX", "IT", "JL", "JX"))
+        self.assertEqual(plan.departure_dates, (date(2027, 2, 8),))
+        self.assertEqual(plan.date_start, date(2027, 2, 8))
+        self.assertEqual(plan.date_end, date(2027, 3, 1))
+        self.assertEqual(
+            plan.return_date(date(2027, 2, 8)), date(2027, 3, 1)
         )
-        self.assertEqual(len(plan.departure_dates), 9)
-        self.assertEqual(plan.departure_dates[0], date(2027, 2, 8))
-        self.assertEqual(plan.departure_dates[-1], date(2027, 2, 16))
-        self.assertEqual(plan.return_date(date(2027, 2, 8)), date(2027, 2, 13))
-        self.assertEqual(plan.return_date(date(2027, 2, 16)), date(2027, 2, 21))
 
-    def test_all_dates_past_produces_empty_plan(self) -> None:
+    def test_AC3_rejects_past_start_and_reversed_dates(self) -> None:
         settings = make_settings(Path("/tmp"))
-        plan = build_search_plan(
-            settings, make_criteria(), today=date(2027, 2, 17)
-        )
-        self.assertEqual(plan.departure_dates, ())
+        with self.assertRaises(SearchValidationError) as raised:
+            build_search_plan(
+                settings,
+                make_criteria(
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 7),
+                ),
+                today=date(2027, 2, 1),
+            )
+        self.assertEqual(raised.exception.field, "date_start")
+        with self.assertRaises(SearchValidationError) as raised:
+            build_search_plan(
+                settings,
+                make_criteria(
+                    date_start=date(2027, 1, 31),
+                    date_end=date(2027, 2, 7),
+                ),
+                today=date(2027, 2, 1),
+            )
+        self.assertEqual(raised.exception.field, "date_start")
 
-    def test_trip_days_changes_return_date_and_last_departure(self) -> None:
-        settings = make_settings(Path("/tmp"), trip_days=6)
+    def test_AC2_accepts_departure_today_and_same_day_return(self) -> None:
+        settings = make_settings(Path("/tmp"))
         plan = build_search_plan(
             settings,
-            make_criteria(trip_days=8),
-            today=date(2026, 12, 14),
+            make_criteria(
+                date_start=date(2027, 2, 1),
+                date_end=date(2027, 2, 1),
+            ),
+            today=date(2027, 2, 1),
         )
-        self.assertEqual(plan.trip_days, 8)
-        self.assertEqual(plan.departure_dates[-1], date(2027, 2, 14))
-        self.assertEqual(
-            plan.return_date(date(2027, 2, 8)), date(2027, 2, 15)
-        )
-        default_plan = build_search_plan(
-            settings, make_criteria(), today=date(2026, 12, 14)
-        )
-        self.assertEqual(default_plan.trip_days, 6)
-
-    def test_rejects_invalid_criteria(self) -> None:
-        settings = make_settings(Path("/tmp"))
-        with self.assertRaises(SearchValidationError):
-            build_search_plan(
-                settings,
-                make_criteria(
-                    date_start=date(2027, 2, 8),
-                    date_end=date(2027, 2, 22),
-                ),
-            )
-        with self.assertRaises(SearchValidationError):
-            build_search_plan(
-                settings,
-                make_criteria(
-                    date_start=date(2027, 2, 8),
-                    date_end=date(2027, 2, 12),
-                    trip_days=6,
-                ),
-                today=date(2026, 12, 14),
-            )
+        self.assertEqual(plan.departure_dates, (date(2027, 2, 1),))
+        self.assertEqual(plan.date_end, date(2027, 2, 1))
 
 
 class SelectOutcomeTests(unittest.TestCase):
-    def test_picks_cheapest_per_date_then_top_eight_by_price(self) -> None:
-        results = []
-        for offset in range(10):
-            departure = date(2027, 2, 8 + offset)
-            cheap = make_offer(
+    def test_AC11_returns_all_offers_sorted_and_capped_at_twenty(self) -> None:
+        departure = date(2027, 2, 8)
+        offers = tuple(
+            make_offer(
                 departure_date=departure,
-                return_date=date(2027, 2, 13 + offset),
-                total_price_twd=10000 + offset,
+                return_date=date(2027, 3, 1),
+                airline=f"Air {index}",
+                airline_code="CI",
+                departure_time=time(index % 24, 0),
+                total_price_twd=20000 - index,
             )
-            expensive = make_offer(
-                departure_date=departure,
-                return_date=date(2027, 2, 13 + offset),
-                total_price_twd=20000 + offset,
-            )
-            results.append(
-                make_date_result(
-                    departure,
-                    return_date=date(2027, 2, 13 + offset),
-                    offers=(expensive, cheap),
-                )
-            )
-        outcome = select_outcome(tuple(results), max_offers=8)
-        self.assertEqual(outcome.status, "results")
-        self.assertEqual(len(outcome.offers), 8)
-        self.assertEqual(
-            [offer.total_price_twd for offer in outcome.offers],
-            list(range(10000, 10008)),
+            for index in range(23)
         )
+        outcome = select_outcome(
+            (make_date_result(departure, offers=offers),)
+        )
+        self.assertEqual(outcome.status, "results")
+        self.assertEqual(len(outcome.offers), 20)
+        prices = [offer.total_price_twd for offer in outcome.offers]
+        self.assertEqual(prices, sorted(prices))
+        self.assertEqual(prices[0], 19978)
+        self.assertEqual(prices[-1], 19997)
         self.assertEqual(outcome.failed_dates, ())
+
+    def test_AC11_default_limit_is_twenty_not_eight(self) -> None:
+        departure = date(2027, 2, 8)
+        offers = tuple(
+            make_offer(total_price_twd=16000 + index)
+            for index in range(8)
+        )
+        outcome = select_outcome(
+            (make_date_result(departure, offers=offers),)
+        )
+        self.assertEqual(len(outcome.offers), 8)
 
     def test_tie_break_uses_departure_time_then_airline(self) -> None:
         departure = date(2027, 2, 8)
@@ -146,22 +137,10 @@ class SelectOutcomeTests(unittest.TestCase):
             ),
         )
         outcome = select_outcome(
-            (make_date_result(departure, offers=offers),),
-            max_offers=8,
+            (make_date_result(departure, offers=offers),)
         )
         self.assertEqual(outcome.offers[0].airline_code, "CI")
         self.assertEqual(outcome.offers[0].departure_time, time(8, 0))
-
-    def test_fewer_than_eight_dates_are_all_shown(self) -> None:
-        results = tuple(
-            make_date_result(
-                date(2027, 2, 8 + offset),
-                offers=(make_offer(departure_date=date(2027, 2, 8 + offset)),),
-            )
-            for offset in range(3)
-        )
-        outcome = select_outcome(results, max_offers=8)
-        self.assertEqual(len(outcome.offers), 3)
 
     def test_partial_error_keeps_successful_offers_and_failed_dates(self) -> None:
         results = (
@@ -174,9 +153,8 @@ class SelectOutcomeTests(unittest.TestCase):
                 status="error",
                 error_message="blocked",
             ),
-            make_date_result(date(2027, 2, 10), status="no_results"),
         )
-        outcome = select_outcome(results, max_offers=8)
+        outcome = select_outcome(results)
         self.assertEqual(outcome.status, "results")
         self.assertEqual(len(outcome.offers), 1)
         self.assertEqual(outcome.failed_dates, (date(2027, 2, 9),))
@@ -184,28 +162,18 @@ class SelectOutcomeTests(unittest.TestCase):
     def test_all_no_results_is_no_results(self) -> None:
         results = (
             make_date_result(date(2027, 2, 8), status="no_results"),
-            make_date_result(date(2027, 2, 9), status="no_results"),
         )
-        outcome = select_outcome(results, max_offers=8)
+        outcome = select_outcome(results)
         self.assertEqual(outcome.status, "no_results")
         self.assertEqual(outcome.offers, ())
 
-    def test_partial_error_with_no_offers_is_error(self) -> None:
+    def test_error_without_offers_is_error(self) -> None:
         results = (
             make_date_result(date(2027, 2, 8), status="error"),
-            make_date_result(date(2027, 2, 9), status="no_results"),
         )
-        outcome = select_outcome(results, max_offers=8)
+        outcome = select_outcome(results)
         self.assertEqual(outcome.status, "error")
         self.assertEqual(outcome.failed_dates, (date(2027, 2, 8),))
-
-    def test_all_error_is_error(self) -> None:
-        results = (
-            make_date_result(date(2027, 2, 8), status="error"),
-            make_date_result(date(2027, 2, 9), status="error"),
-        )
-        outcome = select_outcome(results, max_offers=8)
-        self.assertEqual(outcome.status, "error")
 
 
 class OfferFormattingTests(unittest.TestCase):
@@ -235,37 +203,40 @@ class OfferFormattingTests(unittest.TestCase):
         self.assertNotIn("去程 NT$", str(body))
         self.assertNotIn("回程 NT$", str(body))
 
-    def test_carousel_alt_text_uses_lowest_price(self) -> None:
+    def test_AC21_carousel_alt_text_uses_offer_count_and_lowest_price(self) -> None:
         offers = (
             make_offer(total_price_twd=18000),
             make_offer(total_price_twd=16000),
         )
         text = carousel_alt_text(offers)
-        self.assertEqual(text, "TPE ⇄ FUK 低價機票提醒：2 天，最低 NT$16,000")
-
-    def test_status_bubble(self) -> None:
-        bubble = build_status_bubble("⚠️ 部分日期查價失敗（2 天）")
         self.assertEqual(
-            bubble["body"]["contents"][0]["text"],  # type: ignore[index]
-            "⚠️ 部分日期查價失敗（2 天）",
+            text, "TPE ⇄ FUK 低價機票提醒：2 筆，最低 NT$16,000"
         )
 
-    def test_eight_offers_plus_status_fit_line_carousel(self) -> None:
-        from travelbot.bot.line import flex_payload_fits
-
+    def test_AC12_five_offer_carousel_fits_line_limit_without_status_bubble(self) -> None:
         offers = tuple(
-            make_offer(
-                departure_date=date(2027, 2, 8 + offset),
-                total_price_twd=16000 + offset,
-            )
-            for offset in range(8)
+            make_offer(total_price_twd=16000 + offset)
+            for offset in range(5)
         )
         carousel = build_offer_carousel(
             tuple(build_offer_bubble(offer) for offer in offers)
-            + (build_status_bubble("⚠️ 部分日期查價失敗（1 天）"),)
         )
-        self.assertEqual(len(carousel["contents"]), 9)  # type: ignore[arg-type]
+        self.assertEqual(len(carousel["contents"]), 5)  # type: ignore[arg-type]
         self.assertTrue(flex_payload_fits(carousel))
+
+    def test_AC13_telegram_text_omits_failed_dates_annotation(self) -> None:
+        offer = make_offer()
+        outcome = SearchOutcome(
+            status="results",
+            offers=(offer,),
+            failed_dates=(date(2027, 2, 8),),
+        )
+        messages = compose_telegram(outcome)
+        self.assertEqual(len(messages), 1)
+        self.assertIsInstance(messages[0], CarouselMessage)
+        text = compose_telegram(outcome)[0]
+        self.assertNotIn("部分日期查價失敗", str(text))
+        self.assertNotIn("⚠️", str(text))
 
 
 if __name__ == "__main__":

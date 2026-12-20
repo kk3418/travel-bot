@@ -9,44 +9,47 @@ from travelbot.criteria import (
     SearchValidationError,
     default_criteria,
     default_date_range,
+    normalize_airline_code,
+    normalize_airlines,
     normalize_destination,
+    normalize_stored_overrides,
+    parse_airlines_value,
     parse_date_value,
-    parse_trip_days_value,
     recover_effective_criteria,
     repair_user_settings,
     resolve_criteria,
+    shift_expired_date_range,
     validate_criteria,
 )
 from travelbot.models import SearchCriteria, UserSearchSettings
 
 
 class DefaultDateRangeTests(unittest.TestCase):
-    def test_AC1_default_range_is_tomorrow_for_14_days(self) -> None:
+    def test_AC1_default_range_is_tomorrow_plus_seven_days(self) -> None:
         self.assertEqual(
-            default_date_range(date(2026, 12, 16)),
-            (date(2026, 12, 17), date(2026, 12, 30)),
+            default_date_range(date(2026, 12, 21)),
+            (date(2026, 12, 22), date(2026, 12, 29)),
         )
         self.assertEqual(
             default_date_range(date(2026, 12, 14)),
-            (date(2026, 12, 15), date(2026, 12, 28)),
+            (date(2026, 12, 15), date(2026, 12, 22)),
         )
+        start, end = default_date_range(date(2026, 12, 21))
+        self.assertEqual((end - start).days + 1, 8)
 
     def test_AC2_month_end_year_end_and_leap_day_boundaries(self) -> None:
         cases = (
-            (date(2027, 1, 31), date(2027, 2, 1), date(2027, 2, 14)),
-            (date(2026, 12, 31), date(2027, 1, 1), date(2027, 1, 14)),
-            (date(2027, 2, 28), date(2027, 3, 1), date(2027, 3, 14)),
-            (date(2028, 2, 28), date(2028, 2, 29), date(2028, 3, 13)),
-            (date(2028, 2, 29), date(2028, 3, 1), date(2028, 3, 14)),
+            (date(2027, 1, 31), date(2027, 2, 1), date(2027, 2, 8)),
+            (date(2026, 12, 31), date(2027, 1, 1), date(2027, 1, 8)),
+            (date(2027, 2, 28), date(2027, 3, 1), date(2027, 3, 8)),
+            (date(2028, 2, 28), date(2028, 2, 29), date(2028, 3, 7)),
+            (date(2028, 2, 29), date(2028, 3, 1), date(2028, 3, 8)),
         )
         for today, expected_start, expected_end in cases:
             with self.subTest(today=today):
                 self.assertEqual(
                     default_date_range(today),
                     (expected_start, expected_end),
-                )
-                self.assertEqual(
-                    (expected_end - expected_start).days + 1, 14
                 )
 
 
@@ -62,15 +65,21 @@ class ParsingTests(unittest.TestCase):
             normalize_destination("tpe", origin="TPE")
         self.assertEqual(raised.exception.field, "destination")
 
-    def test_trip_days_accepts_ascii_digits_within_bounds(self) -> None:
-        self.assertEqual(parse_trip_days_value("2"), 2)
-        self.assertEqual(parse_trip_days_value(" 14 "), 14)
-        self.assertEqual(parse_trip_days_value("06"), 6)
-        for value in ("", "1", "15", "abc", "6.0", "+6", "-6", "６", "9" * 5000):
-            with self.subTest(value=value[:20]):
+    def test_airline_normalization_and_api_list_parsing(self) -> None:
+        self.assertEqual(normalize_airline_code(" ci "), "CI")
+        self.assertEqual(normalize_airline_code("9c"), "9C")
+        self.assertEqual(
+            normalize_airlines(("ci", "BR", "CI")), ("BR", "CI")
+        )
+        self.assertEqual(parse_airlines_value("ci, BR,jl"), ("BR", "CI", "JL"))
+        for value in ("", "  ", "C", "CAL", "CI,,BR", "C1X", "１２"):
+            with self.subTest(value=value):
                 with self.assertRaises(SearchValidationError) as raised:
-                    parse_trip_days_value(value)
-                self.assertEqual(raised.exception.field, "trip_days")
+                    parse_airlines_value(value)
+                self.assertEqual(raised.exception.field, "airlines")
+        with self.assertRaises(SearchValidationError) as raised:
+            normalize_airlines(())
+        self.assertEqual(raised.exception.field, "airlines")
 
     def test_date_requires_strict_iso_format(self) -> None:
         self.assertEqual(
@@ -92,71 +101,70 @@ class ParsingTests(unittest.TestCase):
 
 
 class CriteriaValidationTests(unittest.TestCase):
-    def test_accepts_boundary_rules(self) -> None:
+    def test_accepts_same_day_long_range_and_airlines(self) -> None:
         validate_criteria(
             SearchCriteria(
                 origin="TPE",
                 destination="FUK",
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 21),
-                trip_days=14,
-            )
+                date_start=date(2027, 1, 1),
+                date_end=date(2027, 3, 1),
+                airlines=("BR", "CI"),
+            ),
+            today=date(2026, 12, 21),
         )
         validate_criteria(
             SearchCriteria(
                 origin="TPE",
                 destination="FUK",
                 date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 9),
-                trip_days=2,
-            )
+                date_end=date(2027, 2, 8),
+                airlines=("CI",),
+            ),
+            today=date(2026, 12, 21),
         )
 
-    def test_rejects_range_over_14_days_reversed_dates_and_days_over_range(
-        self,
-    ) -> None:
+    def test_rejects_reversed_past_empty_and_invalid_airlines(self) -> None:
         cases = (
             (
                 SearchCriteria(
-                    "TPE", "FUK", date(2027, 2, 8), date(2027, 2, 22), 6
+                    "TPE", "FUK", date(2027, 2, 9), date(2027, 2, 8), ("CI",)
                 ),
-                "date_end",
-            ),
-            (
-                SearchCriteria(
-                    "TPE", "FUK", date(2027, 2, 9), date(2027, 2, 8), 2
-                ),
+                None,
                 "date_start",
             ),
             (
                 SearchCriteria(
-                    "TPE", "FUK", date(2027, 2, 8), date(2027, 2, 13), 7
+                    "TPE", "FUK", date(2026, 12, 20), date(2026, 12, 27), ("CI",)
                 ),
-                "trip_days",
+                date(2026, 12, 21),
+                "date_start",
             ),
             (
                 SearchCriteria(
-                    "TPE", "FUK", date(2027, 2, 8), date(2027, 2, 8), 2
+                    "TPE", "FUK", date(2027, 2, 8), date(2027, 2, 13), ()
                 ),
-                "trip_days",
+                None,
+                "airlines",
             ),
             (
                 SearchCriteria(
-                    "TPE", "FUK", date(2027, 2, 8), date(2027, 2, 21), 1
+                    "TPE", "FUK", date(2027, 2, 8), date(2027, 2, 13), ("CAL",)
                 ),
-                "trip_days",
+                None,
+                "airlines",
             ),
             (
                 SearchCriteria(
-                    "TPE", "TPE", date(2027, 2, 8), date(2027, 2, 21), 6
+                    "TPE", "TPE", date(2027, 2, 8), date(2027, 2, 13), ("CI",)
                 ),
+                None,
                 "destination",
             ),
         )
-        for criteria, field in cases:
+        for criteria, today, field in cases:
             with self.subTest(criteria=criteria):
                 with self.assertRaises(SearchValidationError) as raised:
-                    validate_criteria(criteria)
+                    validate_criteria(criteria, today=today)
                 self.assertEqual(raised.exception.field, field)
 
 
@@ -164,30 +172,32 @@ class ResolveCriteriaTests(unittest.TestCase):
     def test_resolves_config_defaults_and_dynamic_dates(self) -> None:
         settings = make_settings(Path("/tmp"))
         criteria = default_criteria(
-            settings, today=date(2026, 12, 16)
+            settings, today=date(2026, 12, 21)
         )
         self.assertEqual(criteria.origin, "TPE")
         self.assertEqual(criteria.destination, "FUK")
-        self.assertEqual(criteria.trip_days, 6)
-        self.assertEqual(criteria.date_start, date(2026, 12, 17))
-        self.assertEqual(criteria.date_end, date(2026, 12, 30))
+        self.assertEqual(criteria.date_start, date(2026, 12, 22))
+        self.assertEqual(criteria.date_end, date(2026, 12, 29))
+        self.assertEqual(
+            criteria.airlines, ("BR", "CI", "CX", "IT", "JL", "JX")
+        )
 
-    def test_applies_per_field_overrides(self) -> None:
+    def test_applies_per_field_overrides_and_canonical_airlines(self) -> None:
         settings = make_settings(Path("/tmp"))
         criteria = resolve_criteria(
             settings,
             UserSearchSettings(
-                destination="KIX",
-                trip_days=8,
+                destination="kix",
                 date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 21),
+                date_end=date(2027, 5, 1),
+                airlines=("jl", "CI", "jl"),
             ),
-            today=date(2026, 12, 16),
+            today=date(2026, 12, 21),
         )
         self.assertEqual(criteria.destination, "KIX")
-        self.assertEqual(criteria.trip_days, 8)
         self.assertEqual(criteria.date_start, date(2027, 2, 8))
-        self.assertEqual(criteria.date_end, date(2027, 2, 21))
+        self.assertEqual(criteria.date_end, date(2027, 5, 1))
+        self.assertEqual(criteria.airlines, ("CI", "JL"))
 
     def test_unset_date_override_uses_dynamic_default_not_partial_pair(
         self,
@@ -196,96 +206,174 @@ class ResolveCriteriaTests(unittest.TestCase):
         criteria = resolve_criteria(
             settings,
             UserSearchSettings(destination="KIX", date_start=date(2027, 2, 8)),
-            today=date(2026, 12, 16),
+            today=date(2026, 12, 21),
         )
         self.assertEqual(criteria.destination, "KIX")
-        self.assertEqual(criteria.date_start, date(2026, 12, 17))
-        self.assertEqual(criteria.date_end, date(2026, 12, 30))
+        self.assertEqual(criteria.date_start, date(2026, 12, 22))
+        self.assertEqual(criteria.date_end, date(2026, 12, 29))
+
+    def test_rejects_past_date_on_resolution(self) -> None:
+        settings = make_settings(Path("/tmp"))
+        with self.assertRaises(SearchValidationError) as raised:
+            resolve_criteria(
+                settings,
+                UserSearchSettings(
+                    date_start=date(2026, 12, 20),
+                    date_end=date(2026, 12, 27),
+                ),
+                today=date(2026, 12, 21),
+            )
+        self.assertEqual(raised.exception.field, "date_start")
+
+
+class ExpiredDateShiftingTests(unittest.TestCase):
+    def test_AC19_expired_dates_shift_to_tomorrow_preserving_days(self) -> None:
+        self.assertEqual(
+            shift_expired_date_range(
+                date(2026, 11, 20),
+                date(2026, 11, 25),
+                today=date(2026, 12, 21),
+            ),
+            (date(2026, 12, 22), date(2026, 12, 27)),
+        )
+        normalized, changed = normalize_stored_overrides(
+            UserSearchSettings(
+                destination="KIX",
+                date_start=date(2026, 11, 20),
+                date_end=date(2026, 11, 25),
+            ),
+            today=date(2026, 12, 21),
+        )
+        self.assertTrue(changed)
+        self.assertEqual(normalized.date_start, date(2026, 12, 22))
+        self.assertEqual(normalized.date_end, date(2026, 12, 27))
+        self.assertEqual(normalized.destination, "KIX")
+
+    def test_today_and_future_ranges_are_not_shifted(self) -> None:
+        for start, end in (
+            (date(2026, 12, 21), date(2026, 12, 28)),
+            (date(2027, 2, 8), date(2027, 4, 1)),
+        ):
+            normalized, changed = normalize_stored_overrides(
+                UserSearchSettings(date_start=start, date_end=end),
+                today=date(2026, 12, 21),
+            )
+            self.assertFalse(changed)
+            self.assertEqual(normalized.date_start, start)
+            self.assertEqual(normalized.date_end, end)
+
+    def test_overflowing_shift_falls_back_to_no_dates(self) -> None:
+        self.assertEqual(
+            shift_expired_date_range(
+                date(2026, 12, 1),
+                date(9999, 12, 31),
+                today=date(2026, 12, 21),
+            ),
+            (None, None),
+        )
+        normalized, changed = normalize_stored_overrides(
+            UserSearchSettings(
+                date_start=date(2026, 12, 1),
+                date_end=date(9999, 12, 31),
+            ),
+            today=date(2026, 12, 21),
+        )
+        self.assertTrue(changed)
+        self.assertIsNone(normalized.date_start)
+        self.assertIsNone(normalized.date_end)
 
 
 class RecoveryCriteriaTests(unittest.TestCase):
     def test_drops_destination_override_conflicting_with_new_origin(self) -> None:
         settings = make_settings(
-            Path("/tmp"), origin="KIX", destination="FUK", trip_days=6
+            Path("/tmp"), origin="KIX", destination="FUK"
         )
         criteria = recover_effective_criteria(
             settings,
             UserSearchSettings(destination="KIX"),
-            today=date(2026, 12, 16),
+            today=date(2026, 12, 21),
         )
         self.assertEqual(criteria.destination, "FUK")
-        self.assertEqual(criteria.date_start, date(2026, 12, 17))
-        self.assertEqual(criteria.date_end, date(2026, 12, 30))
-        self.assertEqual(criteria.trip_days, 6)
+        self.assertEqual(criteria.date_start, date(2026, 12, 22))
+        self.assertEqual(criteria.date_end, date(2026, 12, 29))
 
-    def test_preserves_explicit_dates_and_clamps_fallback_trip_days(
-        self,
-    ) -> None:
-        settings = make_settings(Path("/tmp"), trip_days=10)
+    def test_preserves_long_explicit_dates_and_valid_airlines(self) -> None:
+        settings = make_settings(Path("/tmp"))
         criteria = recover_effective_criteria(
             settings,
             UserSearchSettings(
                 destination="KIX",
                 date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 14),
+                date_end=date(2027, 4, 14),
+                airlines=("JL", "CI"),
             ),
-            today=date(2026, 12, 16),
+            today=date(2026, 12, 21),
         )
         self.assertEqual(criteria.destination, "KIX")
         self.assertEqual(criteria.date_start, date(2027, 2, 8))
-        self.assertEqual(criteria.date_end, date(2027, 2, 14))
-        self.assertEqual(criteria.trip_days, 7)
+        self.assertEqual(criteria.date_end, date(2027, 4, 14))
+        self.assertEqual(criteria.airlines, ("CI", "JL"))
 
-    def test_conflicting_explicit_overrides_keep_trip_days_default_dates(
-        self,
-    ) -> None:
-        settings = make_settings(Path("/tmp"), trip_days=6)
+    def test_expired_stored_dates_shift_in_recovery(self) -> None:
+        settings = make_settings(Path("/tmp"))
         criteria = recover_effective_criteria(
             settings,
             UserSearchSettings(
-                trip_days=8,
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 14),
+                date_start=date(2026, 11, 20),
+                date_end=date(2026, 11, 25),
             ),
-            today=date(2026, 12, 16),
+            today=date(2026, 12, 21),
         )
-        self.assertEqual(criteria.trip_days, 8)
-        self.assertEqual(criteria.date_start, date(2026, 12, 17))
-        self.assertEqual(criteria.date_end, date(2026, 12, 30))
+        self.assertEqual(criteria.date_start, date(2026, 12, 22))
+        self.assertEqual(criteria.date_end, date(2026, 12, 27))
 
-    def test_one_day_stored_dates_fall_back_to_dynamic_default(self) -> None:
-        settings = make_settings(Path("/tmp"), trip_days=6)
-        criteria = recover_effective_criteria(
+    def test_same_day_and_invalid_dates(self) -> None:
+        settings = make_settings(Path("/tmp"))
+        same_day = recover_effective_criteria(
             settings,
             UserSearchSettings(
                 date_start=date(2027, 2, 8),
                 date_end=date(2027, 2, 8),
             ),
-            today=date(2026, 12, 16),
+            today=date(2026, 12, 21),
         )
-        self.assertEqual(criteria.date_start, date(2026, 12, 17))
-        self.assertEqual(criteria.date_end, date(2026, 12, 30))
-        self.assertEqual(criteria.trip_days, 6)
+        self.assertEqual(same_day.date_start, date(2027, 2, 8))
+        self.assertEqual(same_day.date_end, date(2027, 2, 8))
+        invalid = recover_effective_criteria(
+            settings,
+            UserSearchSettings(
+                date_start=date(2027, 2, 9),
+                date_end=date(2027, 2, 8),
+            ),
+            today=date(2026, 12, 21),
+        )
+        self.assertEqual(invalid.date_start, date(2026, 12, 22))
+        self.assertEqual(invalid.date_end, date(2026, 12, 29))
 
     def test_repair_user_settings_returns_strictly_resolvable_baseline(
         self,
     ) -> None:
-        today = date(2026, 12, 16)
-        valid = UserSearchSettings(destination="KIX", trip_days=8)
-        settings = make_settings(Path("/tmp"), trip_days=6)
+        today = date(2026, 12, 21)
+        valid = UserSearchSettings(
+            destination="KIX",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 15),
+            airlines=("CI", "JL"),
+        )
+        settings = make_settings(Path("/tmp"))
         self.assertEqual(
             repair_user_settings(settings, valid, today=today), valid
         )
 
         conflict_origin = make_settings(
-            Path("/tmp"), origin="KIX", destination="FUK", trip_days=6
+            Path("/tmp"), origin="KIX", destination="FUK"
         )
         repaired = repair_user_settings(
             conflict_origin,
             UserSearchSettings(destination="KIX"),
             today=today,
         )
-        self.assertEqual(repaired.destination, None)
+        self.assertIsNone(repaired.destination)
         self.assertEqual(
             resolve_criteria(
                 conflict_origin, repaired, today=today
@@ -293,29 +381,17 @@ class RecoveryCriteriaTests(unittest.TestCase):
             "FUK",
         )
 
-        conflict_days = make_settings(Path("/tmp"), trip_days=10)
-        repaired = repair_user_settings(
-            conflict_days,
-            UserSearchSettings(
-                destination="KIX",
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 14),
-            ),
-            today=today,
+        expired = UserSearchSettings(
+            destination="KIX",
+            date_start=date(2026, 11, 20),
+            date_end=date(2026, 11, 25),
         )
-        self.assertEqual(
-            repaired,
-            UserSearchSettings(
-                destination="KIX",
-                trip_days=7,
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 14),
-            ),
-        )
-        criteria = resolve_criteria(
-            conflict_days, repaired, today=today
-        )
-        self.assertEqual(criteria.trip_days, 7)
+        repaired = repair_user_settings(settings, expired, today=today)
+        self.assertEqual(repaired.date_start, date(2026, 12, 22))
+        self.assertEqual(repaired.date_end, date(2026, 12, 27))
+        criteria = resolve_criteria(settings, repaired, today=today)
+        self.assertEqual(criteria.date_start, date(2026, 12, 22))
+        self.assertEqual(criteria.date_end, date(2026, 12, 27))
 
 
 if __name__ == "__main__":

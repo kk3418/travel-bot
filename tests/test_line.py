@@ -16,14 +16,18 @@ from travelbot.bot.line import (
     _line_alt_text,
     _line_text,
     _message_objects,
+    carousel_alt_text,
+    compose_carousel,
     flex_payload_fits,
     verify_signature,
 )
 from travelbot.bot.message import (
     CarouselMessage,
     LineDatePickerAction,
+    LineMenu,
     StatusMessage,
 )
+from travelbot.models import SearchOutcome
 
 from tests.helpers import (
     FakeLineClient,
@@ -127,7 +131,7 @@ class LineApiClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["messages"][0]["type"], "flex")
         self.assertEqual(
             payload["messages"][0]["altText"],
-            "TPE ⇄ FUK 低價機票提醒：1 天，最低 NT$16,780",
+            "TPE ⇄ FUK 低價機票提醒：1 筆，最低 NT$16,780",
         )
         self.assertEqual(
             payload["messages"][0]["quickReply"]["items"],
@@ -311,6 +315,134 @@ class LineDatePickerRenderTests(unittest.TestCase):
         self.assertEqual(
             payload["quickReply"]["items"],
             expected_line_command_quick_reply_items(),
+        )
+
+
+class LineResultCompositionTests(unittest.TestCase):
+    def _offers(self, count: int):
+        return tuple(
+            make_offer(total_price_twd=15000 + index)
+            for index in range(count)
+        )
+
+    def test_AC12_twenty_offers_split_into_four_messages_of_five(self) -> None:
+        outcome = SearchOutcome(
+            status="results",
+            offers=self._offers(20),
+        )
+        messages = compose_carousel(outcome)
+        self.assertEqual(len(messages), 4)
+        self.assertTrue(all(isinstance(m, CarouselMessage) for m in messages))
+        self.assertEqual([len(m.offers) for m in messages], [5, 5, 5, 5])
+        rendered = _message_objects(messages)
+        self.assertEqual(len(rendered), 4)
+        for payload, message in zip(rendered, messages):
+            self.assertEqual(payload["type"], "flex")
+            self.assertEqual(
+                payload["quickReply"]["items"],
+                expected_line_command_quick_reply_items(),
+            )
+            self.assertIn(
+                f"{len(message.offers)} 筆",
+                payload["altText"],
+            )
+            self.assertNotIn("天", payload["altText"])
+
+    def test_AC12_twelve_seven_and_five_offer_splits(self) -> None:
+        cases = ((12, [5, 5, 2]), (7, [5, 2]), (5, [5]), (1, [1]))
+        for count, expected in cases:
+            with self.subTest(count=count):
+                messages = compose_carousel(
+                    SearchOutcome(status="results", offers=self._offers(count))
+                )
+                self.assertEqual([len(m.offers) for m in messages], expected)
+                self.assertLessEqual(len(messages), 4)
+
+    def test_AC11_twenty_three_offers_select_only_cheapest_twenty(self) -> None:
+        offers = tuple(
+            make_offer(total_price_twd=20000 - index)
+            for index in range(23)
+        )
+        outcome = SearchOutcome(status="results", offers=offers[:20])
+        messages = compose_carousel(outcome)
+        flat = [offer for message in messages for offer in message.offers]
+        self.assertEqual(len(flat), 20)
+        self.assertEqual(flat[0].total_price_twd, 20000)
+        self.assertEqual(flat[-1].total_price_twd, 19981)
+
+    def test_AC14_failed_dates_do_not_add_warning_bubble(self) -> None:
+        messages = compose_carousel(
+            SearchOutcome(
+                status="results",
+                offers=self._offers(2),
+                failed_dates=(date(2027, 2, 8),),
+            )
+        )
+        self.assertEqual(len(messages), 1)
+        payload = _message_objects(messages)[0]
+        self.assertEqual(len(payload["contents"]["contents"]), 2)
+        rendered_text = json.dumps(payload, ensure_ascii=False)
+        self.assertNotIn("部分日期查價失敗", rendered_text)
+        self.assertNotIn("⚠️", rendered_text)
+
+    def test_all_oversized_offers_return_existing_warning(self) -> None:
+        oversized = tuple(
+            make_offer(booking_url="https://x/" + "a" * 10001)
+            for _ in range(2)
+        )
+        messages = compose_carousel(
+            SearchOutcome(status="results", offers=oversized)
+        )
+        self.assertEqual(len(messages), 1)
+        self.assertIsInstance(messages[0], StatusMessage)
+        self.assertIn("已略過", messages[0].text)
+
+
+class LineMenuRenderingTests(unittest.TestCase):
+    def test_airlines_menu_renders_flex_buttons_and_command_quick_reply(self) -> None:
+        message = StatusMessage(
+            "目前航空公司：BR、CI",
+            line_menu=LineMenu(
+                title="航空公司設定",
+                body="目前航空公司：BR、CI",
+                buttons=(
+                    ("✅ BR", "/airlines toggle BR"),
+                    ("⬜ CI", "/airlines toggle CI"),
+                    ("新增代碼", "/airlines add"),
+                    ("重設", "/airlines reset"),
+                ),
+            ),
+        )
+        payload = _message_objects((message,))[0]
+        self.assertEqual(payload["type"], "flex")
+        self.assertIn("目前航空公司", payload["altText"])
+        self.assertEqual(
+            payload["quickReply"]["items"],
+            expected_line_command_quick_reply_items(),
+        )
+        buttons = [
+            node
+            for node in payload["contents"]["body"]["contents"]
+            if node.get("type") == "button"
+        ]
+        self.assertEqual(len(buttons), 4)
+        self.assertEqual(
+            [button["action"]["text"] for button in buttons],
+            [
+                "/airlines toggle BR",
+                "/airlines toggle CI",
+                "/airlines add",
+                "/airlines reset",
+            ],
+        )
+        self.assertEqual(buttons[0]["action"]["label"], "✅ BR")
+
+    def test_carousel_alt_text_reports_offers_not_days(self) -> None:
+        text = carousel_alt_text(
+            (make_offer(total_price_twd=16780), make_offer(total_price_twd=15000))
+        )
+        self.assertEqual(
+            text, "TPE ⇄ FUK 低價機票提醒：2 筆，最低 NT$15,000"
         )
 
 

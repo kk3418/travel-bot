@@ -155,6 +155,7 @@ class NotificationStoreTests(unittest.TestCase):
                     "registered_recipients",
                     "search_events",
                     "app_metadata",
+                    "user_airline_settings",
                 },
             )
             columns = {
@@ -199,6 +200,7 @@ class NotificationStoreTests(unittest.TestCase):
                     "registered_recipients",
                     "search_events",
                     "app_metadata",
+                    "user_airline_settings",
                 },
             )
             self.assertEqual(
@@ -230,9 +232,9 @@ class UserSearchSettingsStoreTests(unittest.TestCase):
                 "U-a",
                 UserSearchSettings(
                     destination="KIX",
-                    trip_days=8,
                     date_start=date(2027, 2, 8),
-                    date_end=date(2027, 2, 21),
+                    date_end=date(2027, 3, 21),
+                    airlines=("JL", "CI"),
                 ),
                 self.now,
             )
@@ -243,9 +245,9 @@ class UserSearchSettingsStoreTests(unittest.TestCase):
                 store.get_user_search_settings("U-a"),
                 UserSearchSettings(
                     destination="KIX",
-                    trip_days=8,
                     date_start=date(2027, 2, 8),
-                    date_end=date(2027, 2, 21),
+                    date_end=date(2027, 3, 21),
+                    airlines=("CI", "JL"),
                 ),
             )
             self.assertEqual(
@@ -276,15 +278,12 @@ class UserSearchSettingsStoreTests(unittest.TestCase):
             invalid = (
                 UserSearchSettings(destination="fuk"),
                 UserSearchSettings(destination="TP1"),
-                UserSearchSettings(trip_days=1),
-                UserSearchSettings(trip_days=15),
-                UserSearchSettings(trip_days=True),
+                UserSearchSettings(airlines=()),
+                UserSearchSettings(airlines=("CAL",)),
+                UserSearchSettings(airlines=("ci",)),
                 UserSearchSettings(date_start=date(2027, 2, 8)),
                 UserSearchSettings(
                     date_start=date(2027, 2, 9), date_end=date(2027, 2, 8)
-                ),
-                UserSearchSettings(
-                    date_start=date(2027, 2, 8), date_end=date(2027, 2, 22)
                 ),
             )
             for settings in invalid:
@@ -304,7 +303,14 @@ class UserSearchSettingsStoreTests(unittest.TestCase):
                 store._connection.execute(
                     "INSERT INTO user_search_settings "
                     "(user_id, destination, trip_days, date_start, date_end, updated_at) "
-                    "VALUES ('U-bad', 'bad', 99, '2027-02-08', '2027-02-22', ?)",
+                    "VALUES ('U-bad', 'bad', 99, '2027-02-22', '2027-02-08', ?)",
+                    (self.now.isoformat(),),
+                )
+            with store._lock:
+                store._connection.execute(
+                    "INSERT INTO user_airline_settings "
+                    "(user_id, airlines, updated_at) "
+                    "VALUES ('U-bad', '[\"BAD\"]', ?)",
                     (self.now.isoformat(),),
                 )
             with self.assertLogs("travelbot.store", level="WARNING") as logs:
@@ -314,7 +320,7 @@ class UserSearchSettingsStoreTests(unittest.TestCase):
                 any("invalid stored destination" in line for line in logs.output)
             )
             self.assertTrue(
-                any("invalid stored trip_days" in line for line in logs.output)
+                any("invalid stored airlines" in line for line in logs.output)
             )
             self.assertTrue(
                 any("invalid stored date range" in line for line in logs.output)
@@ -439,7 +445,6 @@ class RateLimitAndRegistryStoreTests(unittest.TestCase):
                 store.get_user_search_settings("line:U-a"),
                 UserSearchSettings(
                     destination="KIX",
-                    trip_days=8,
                     date_start=date(2027, 2, 8),
                     date_end=date(2027, 2, 21),
                 ),

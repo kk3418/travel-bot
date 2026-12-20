@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import tempfile
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -15,6 +15,7 @@ from tests.helpers import (
     make_date_result,
     make_offer,
     make_settings,
+    message_text_content,
 )
 from travelbot.api import _line_event_to_inbound
 from travelbot.bot.base import (
@@ -26,14 +27,49 @@ from travelbot.bot.base import (
     TransportRouter,
 )
 from travelbot.bot.commands import HELP_USAGE_MESSAGE
-from travelbot.bot.line import LineApiError, _message_objects
-from travelbot.bot.message import LineDatePickerAction, StatusMessage
+from travelbot.bot.line import LineApiError, _message_objects, compose_carousel
+from travelbot.bot.message import (
+    CarouselMessage,
+    LineDatePickerAction,
+    StatusMessage,
+)
 from travelbot.bot.telegram import message_payloads
-from travelbot.models import UserSearchSettings
-from travelbot.service import QUERY_IN_PROGRESS_MESSAGE, TravelBotService
+from travelbot.models import SearchOutcome, UserSearchSettings
+from travelbot.service import (
+    AIRLINES_ADD_PROMPT,
+    AIRLINES_AT_LEAST_ONE_MESSAGE,
+    QUERY_IN_PROGRESS_MESSAGE,
+    TravelBotService,
+)
 from travelbot.store import NotificationStore
 
 CLOCK = datetime(2027, 1, 1, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+
+
+def make_offers(
+    count: int,
+    *,
+    departure_date: date = date(2027, 2, 8),
+    return_date: date = date(2027, 2, 13),
+) -> tuple:
+    return tuple(
+        make_offer(
+            departure_date=departure_date,
+            return_date=return_date,
+            departure_time=time(8, index),
+            total_price_twd=10_000 + index * 100,
+        )
+        for index in range(count)
+    )
+
+
+def menu_buttons(payload: dict) -> list[tuple[str, str]]:
+    contents = payload["contents"]["body"]["contents"]
+    return [
+        (node["action"]["label"], node["action"]["text"])
+        for node in contents
+        if node.get("type") == "button"
+    ]
 
 
 class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
@@ -170,95 +206,64 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.provider.plans, [])
         self.assertEqual(self.store.search_count(CLOCK.date()), 0)
 
-    async def test_AC2_bare_days_prompts_then_applies_next_line_message(
+    async def test_AC_A4_removed_days_command_is_silently_ignored_and_cancels_pending(
         self,
     ) -> None:
-        await self.service.handle_inbound(self._line_event("/days"))
-        message = self._last_line_message()
-        self.assertIn("目前旅遊天數：6 天", message.text)
-        self.assertIn("2～14", message.text)
-        self.assertIsNone(message.reply_markup)
-        self.assertIsNone(message.line_date_picker)
-        self.assertEqual(len(self._line_payload()["quickReply"]["items"]), 6)
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-1"),
-            UserSearchSettings(),
-        )
-
-        await self.service.handle_inbound(self._line_event("8"))
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-1").trip_days, 8
-        )
-        self.assertEqual(
-            self._last_line_message().text,
-            "已將旅遊天數設為 8 天（8 天 7 夜）。",
-        )
-        reply_count = len(self.line.replies)
-        await self.service.handle_inbound(self._line_event("9"))
-        self.assertEqual(len(self.line.replies), reply_count)
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-1").trip_days, 8
-        )
-        self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(CLOCK.date()), 0)
-
-    async def test_AC2_invalid_days_uses_criteria_copy_and_clears_pending(
-        self,
-    ) -> None:
-        for raw in ("abc", "1", "15"):
-            with self.subTest(raw=raw):
-                await self.service.handle_inbound(self._line_event("/days"))
-                await self.service.handle_inbound(self._line_event(raw))
-                self.assertEqual(
-                    self._last_line_message().text,
-                    "旅遊天數需為 2～14 的整數。",
-                )
-                self.assertEqual(
-                    self.store.get_user_search_settings("line:U-1"),
-                    UserSearchSettings(),
-                )
+        for text in ("/days", "/days 8"):
+            with self.subTest(text=text):
+                await self.service.handle_inbound(self._line_event("/destination"))
                 reply_count = len(self.line.replies)
-                await self.service.handle_inbound(self._line_event("8"))
+                await self.service.handle_inbound(self._line_event(text))
+                self.assertEqual(len(self.line.replies), reply_count)
+                await self.service.handle_inbound(self._line_event("kix"))
                 self.assertEqual(len(self.line.replies), reply_count)
                 self.assertEqual(
                     self.store.get_user_search_settings("line:U-1"),
                     UserSearchSettings(),
                 )
-
-        saved = UserSearchSettings(
-            date_start=date(2027, 2, 8), date_end=date(2027, 2, 14)
-        )
-        self.store.save_user_search_settings("line:U-2", saved, CLOCK)
-        await self.service.handle_inbound(
-            self._line_event("/days", user="U-2")
-        )
-        self.assertIn("2～7", self._last_line_message().text)
-        await self.service.handle_inbound(self._line_event("8", user="U-2"))
-        self.assertEqual(
-            self._last_line_message().text,
-            "旅遊天數（8 天）不得大於搜索天數（7 天）。",
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-2"), saved
-        )
         self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(CLOCK.date()), 0)
+
+    async def test_AC_A4_removed_days_command_preserves_saved_settings(
+        self,
+    ) -> None:
+        saved = UserSearchSettings(
+            destination="KIX",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 21),
+            airlines=("BR", "CI"),
+        )
+        self.store.save_user_search_settings("line:U-1", saved, CLOCK)
+        for text in ("/days", "/days 8", "/days 15"):
+            with self.subTest(text=text):
+                reply_count = len(self.line.replies)
+                await self.service.handle_inbound(self._line_event(text))
+                self.assertEqual(len(self.line.replies), reply_count)
+                self.assertEqual(
+                    self.store.get_user_search_settings("line:U-1"), saved
+                )
+        self.assertFalse(hasattr(saved, "trip_days"))
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(CLOCK.date()), 0)
 
     async def test_AC3_AC4_bare_dates_picker_postbacks_and_two_step_save(
         self,
     ) -> None:
         await self.service.handle_inbound(self._line_event("/dates"))
         message = self._last_line_message()
-        self.assertIn("目前搜索日期：2027-01-02～2027-01-15", message.text)
+        self.assertIn("目前出發日期：2027-01-02（回程日期：2027-01-09）", message.text)
         self.assertIn("YYYY-MM-DD", message.text)
+        self.assertNotIn("天數", message.text)
         self.assertIsNone(message.reply_markup)
         start_action = self._picker_action(message)
         self.assertEqual(
             start_action,
             {
                 "type": "datetimepicker",
-                "label": "選擇開始日期",
+                "label": "選擇出發日期",
                 "data": "line_settings:dates_start",
                 "mode": "date",
+                "max": "2100-12-30",
             },
         )
         self.assertEqual(
@@ -268,19 +273,20 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
 
         await self._postback(start_action["data"], date(2027, 2, 8))
         end_message = self._last_line_message()
-        self.assertIn("開始日期：2027-02-08。", end_message.text)
+        self.assertIn("出發日期：2027-02-08。", end_message.text)
         self.assertIn("YYYY-MM-DD", end_message.text)
+        self.assertNotIn("天數", end_message.text)
         end_action = self._picker_action(end_message)
         self.assertEqual(
             end_action,
             {
                 "type": "datetimepicker",
-                "label": "選擇結束日期",
+                "label": "選擇回程日期",
                 "data": "line_settings:dates_end",
                 "mode": "date",
                 "initial": "2027-02-08",
                 "min": "2027-02-08",
-                "max": "2027-02-21",
+                "max": "2100-12-31",
             },
         )
         self.assertEqual(
@@ -297,7 +303,7 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             self._last_line_message().text,
-            "已將搜索日期設為 2027-02-08～2027-02-21（共 14 天）。",
+            "已將出發日期設為 2027-02-08、回程日期設為 2027-02-21。",
         )
         self.assertIsNone(self._last_line_message().line_date_picker)
         self.assertEqual(len(self._line_payload()["quickReply"]["items"]), 6)
@@ -317,16 +323,16 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
             UserSearchSettings(),
         )
         self.assertIn(
-            "開始日期：2027-02-08。", self._last_line_message().text
+            "出發日期：2027-02-08。", self._last_line_message().text
         )
         self.assertEqual(
             self._picker_action()["min"], "2027-02-08"
         )
-        await self.service.handle_inbound(self._line_event("2027-02-21"))
+        await self.service.handle_inbound(self._line_event("2027-03-15"))
         self.assertEqual(
             self.store.get_user_search_settings("line:U-1"),
             UserSearchSettings(
-                date_start=date(2027, 2, 8), date_end=date(2027, 2, 21)
+                date_start=date(2027, 2, 8), date_end=date(2027, 3, 15)
             ),
         )
 
@@ -386,35 +392,41 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
     async def test_AC5_line_date_rule_errors_clear_pending_and_preserve_settings(
         self,
     ) -> None:
+        saved = UserSearchSettings(
+            destination="KIX",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 21),
+            airlines=("CI",),
+        )
         cases = (
             (
                 UserSearchSettings(),
                 ("/dates", "2027-02-21", "2027-02-08"),
-                "搜索日期開始日不得晚於結束日。",
+                "出發日不得晚於回程日。",
             ),
             (
                 UserSearchSettings(),
-                ("/dates", "2027-02-01", "2027-02-15"),
-                "搜索日期範圍（含頭尾）不得超過 14 天。",
+                ("/dates", "2026-12-31", "2027-01-05"),
+                "出發日不得早於今天。",
             ),
             (
-                UserSearchSettings(trip_days=8),
-                ("/dates", "2027-02-08", "2027-02-14"),
-                "旅遊天數（8 天）不得大於搜索天數（7 天）。",
+                saved,
+                ("/dates", "2027-02-09", "2027-02-08"),
+                "出發日不得晚於回程日。",
             ),
         )
-        for saved, steps, expected in cases:
+        for baseline, steps, expected in cases:
             with self.subTest(steps=steps):
                 self.store.clear_user_search_settings("line:U-1")
-                if saved != UserSearchSettings():
+                if baseline != UserSearchSettings():
                     self.store.save_user_search_settings(
-                        "line:U-1", saved, CLOCK
+                        "line:U-1", baseline, CLOCK
                     )
                 for step in steps:
                     await self.service.handle_inbound(self._line_event(step))
                 self.assertEqual(self._last_line_message().text, expected)
                 self.assertEqual(
-                    self.store.get_user_search_settings("line:U-1"), saved
+                    self.store.get_user_search_settings("line:U-1"), baseline
                 )
                 reply_count = len(self.line.replies)
                 await self.service.handle_inbound(
@@ -422,12 +434,14 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(len(self.line.replies), reply_count)
                 self.assertEqual(
-                    self.store.get_user_search_settings("line:U-1"), saved
+                    self.store.get_user_search_settings("line:U-1"), baseline
                 )
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(CLOCK.date()), 0)
 
     async def test_AC5_ADD1_line_date_picker_range_boundaries(self) -> None:
         self.store.clear_user_search_settings("line:U-1")
-        for raw in ("1899-12-31", "2100-12-19", "9999-12-31"):
+        for raw in ("1899-12-31", "2100-12-31", "9999-12-31"):
             with self.subTest(raw=raw):
                 await self.service.handle_inbound(self._line_event("/dates"))
                 await self.service.handle_inbound(self._line_event(raw))
@@ -444,25 +458,20 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(len(self.line.replies), reply_count)
 
+        # The maximum interactive departure date still yields a valid end
+        # picker with min=start and max=2100-12-31.
         await self.service.handle_inbound(self._line_event("/dates"))
-        await self.service.handle_inbound(self._line_event("2100-12-18"))
+        await self.service.handle_inbound(self._line_event("2100-12-30"))
         end_action = self._picker_action()
         self.assertEqual(
-            (end_action["min"], end_action["max"]),
-            ("2100-12-18", "2100-12-31"),
-        )
-        await self.service.handle_inbound(self._line_event("2100-12-31"))
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-1"),
-            UserSearchSettings(
-                date_start=date(2100, 12, 18),
-                date_end=date(2100, 12, 31),
+            (
+                end_action["initial"],
+                end_action["min"],
+                end_action["max"],
             ),
+            ("2100-12-30", "2100-12-30", "2100-12-31"),
         )
-
-        self.store.clear_user_search_settings("line:U-1")
-        await self.service.handle_inbound(self._line_event("/dates"))
-        await self._postback("line_settings:dates_start", date(2100, 12, 19))
+        await self.service.handle_inbound(self._line_event("2101-01-01"))
         self.assertEqual(
             self._last_line_message().text, "日期超出可選範圍。"
         )
@@ -470,15 +479,43 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
             self.store.get_user_search_settings("line:U-1"),
             UserSearchSettings(),
         )
+        reply_count = len(self.line.replies)
+        await self.service.handle_inbound(self._line_event("2100-12-31"))
+        self.assertEqual(len(self.line.replies), reply_count)
+
+        self.store.clear_user_search_settings("line:U-1")
+        await self.service.handle_inbound(self._line_event("/dates"))
+        await self._postback("line_settings:dates_start", date(2100, 12, 31))
+        self.assertEqual(
+            self._last_line_message().text, "日期超出可選範圍。"
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"),
+            UserSearchSettings(),
+        )
+        reply_count = len(self.line.replies)
+        await self.service.handle_inbound(self._line_event("2027-02-08"))
+        self.assertEqual(len(self.line.replies), reply_count)
+
+        await self.service.handle_inbound(self._line_event("/dates"))
+        await self.service.handle_inbound(self._line_event("2100-12-30"))
+        await self.service.handle_inbound(self._line_event("2100-12-31"))
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"),
+            UserSearchSettings(
+                date_start=date(2100, 12, 30),
+                date_end=date(2100, 12, 31),
+            ),
+        )
 
     async def test_AC1_AC3_help_command_shows_welcome_and_cancels_pending(
         self,
     ) -> None:
         saved_settings = UserSearchSettings(
             destination="KIX",
-            trip_days=8,
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 21),
+            airlines=("CI", "JL"),
         )
         self.store.save_user_search_settings("line:U-1", saved_settings, CLOCK)
         await self.service.handle_inbound(self._line_event("/destination"))
@@ -489,8 +526,9 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         help_message = self._last_line_message()
         self.assertIn("歡迎", help_message.text)
         self.assertIn("TPE ⇄ FUK", help_message.text)
-        for command in ("/query", "/destination", "/days", "/dates", "/reset"):
+        for command in ("/query", "/destination", "/airlines", "/dates", "/reset"):
             self.assertIn(command, help_message.text)
+        self.assertNotIn("/days", help_message.text)
         for chinese in ("/查詢", "/目的地", "/天數", "/日期", "/重設"):
             self.assertNotIn(chinese, help_message.text)
         self.assertEqual(
@@ -532,6 +570,8 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
             "/日期 2027-02-08 2027-02-21",
             "/重設",
             "/start",
+            "/days",
+            "/days 8",
         ):
             with self.subTest(text=text):
                 await self.service.handle_inbound(
@@ -552,6 +592,18 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
     async def test_AC6_line_slash_commands_cancel_pending_before_executing(
         self,
     ) -> None:
+        self.provider.results = (
+            make_date_result(
+                date(2027, 1, 2),
+                return_date=date(2027, 1, 9),
+                offers=(
+                    make_offer(
+                        departure_date=date(2027, 1, 2),
+                        return_date=date(2027, 1, 9),
+                    ),
+                ),
+            ),
+        )
         await self.service.handle_inbound(self._line_event("/destination"))
         await self.service.handle_inbound(self._line_event("/destination kix"))
         self.assertEqual(
@@ -561,28 +613,23 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         await self.service.handle_inbound(self._line_event("FUK"))
         self.assertEqual(len(self.line.replies), reply_count)
 
-        await self.service.handle_inbound(self._line_event("/days"))
+        await self.service.handle_inbound(self._line_event("/destination"))
         await self.service.handle_inbound(self._line_event("/query"))
         self.assertEqual(
             self._last_line_message().text, QUERY_IN_PROGRESS_MESSAGE
         )
-        self.assertEqual(len(self.line.pushes), 1)
-        self.assertIsNone(
-            self.store.get_user_search_settings("line:U-1").trip_days
+        self.assertEqual(len(self.line.push_requests), 1)
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1").destination, "KIX"
         )
         reply_count = len(self.line.replies)
-        await self.service.handle_inbound(self._line_event("8"))
+        await self.service.handle_inbound(self._line_event("FUK"))
         self.assertEqual(len(self.line.replies), reply_count)
-        self.assertIsNone(
-            self.store.get_user_search_settings("line:U-1").trip_days
-        )
 
         await self.service.handle_inbound(self._line_event("/dates"))
-        await self.service.handle_inbound(self._line_event("/days 8"))
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-1").trip_days, 8
-        )
         reply_count = len(self.line.replies)
+        await self.service.handle_inbound(self._line_event("/days 8"))
+        self.assertEqual(len(self.line.replies), reply_count)
         await self.service.handle_inbound(self._line_event("2027-02-08"))
         self.assertEqual(len(self.line.replies), reply_count)
         self.assertIsNone(
@@ -606,32 +653,73 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
     async def test_AC6_line_reset_cancels_pending_and_resets_settings(
         self,
     ) -> None:
-        await self.service.handle_inbound(self._line_event("/days 8"))
+        await self.service.handle_inbound(self._line_event("/destination kix"))
+        await self.service.handle_inbound(
+            self._line_event("/dates 2027-02-08 2027-03-01")
+        )
+        await self.service.handle_inbound(
+            self._line_event("/airlines toggle CI")
+        )
+        self.assertIsNotNone(
+            self.store.get_user_search_settings("line:U-1").airlines
+        )
         await self.service.handle_inbound(self._line_event("/destination"))
-        await self.service.handle_inbound(self._line_event("/dates"))
-        await self.service.handle_inbound(self._line_event("2027-02-08"))
         await self.service.handle_inbound(self._line_event("/reset"))
         self.assertEqual(
             self.store.get_user_search_settings("line:U-1"),
             UserSearchSettings(),
         )
+        reset_text = self._last_line_message().text
+        self.assertIn("FUK", reset_text)
+        self.assertIn("出發日期：2027-01-02", reset_text)
+        self.assertIn("回程日期：2027-01-09", reset_text)
+        self.assertNotIn("天", reset_text)
         reply_count = len(self.line.replies)
         await self.service.handle_inbound(self._line_event("2027-02-21"))
         self.assertEqual(len(self.line.replies), reply_count)
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(CLOCK.date()), 0)
 
     async def test_AC7_line_pending_per_user_and_cleared_on_restart(self) -> None:
-        await self.service.handle_inbound(self._line_event("/days", user="U-1"))
-        await self.service.handle_inbound(self._line_event("8", user="U-2"))
+        await self.service.handle_inbound(self._line_event("/dates", user="U-1"))
+        await self.service.handle_inbound(
+            self._line_event("2027-03-01", user="U-2")
+        )
         self.assertEqual(
             self.store.get_user_search_settings("line:U-2"),
             UserSearchSettings(),
         )
-        await self.service.handle_inbound(self._line_event("8", user="U-1"))
+        await self.service.handle_inbound(
+            self._line_event("2027-02-08", user="U-1")
+        )
+        await self.service.handle_inbound(self._line_event("/dates", user="U-2"))
+        await self.service.handle_inbound(
+            self._line_event("2027-03-01", user="U-2")
+        )
+        await self.service.handle_inbound(
+            self._line_event("2027-02-21", user="U-1")
+        )
         self.assertEqual(
-            self.store.get_user_search_settings("line:U-1").trip_days, 8
+            self.store.get_user_search_settings("line:U-1"),
+            UserSearchSettings(
+                date_start=date(2027, 2, 8), date_end=date(2027, 2, 21)
+            ),
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-2"),
+            UserSearchSettings(),
+        )
+        await self.service.handle_inbound(
+            self._line_event("2027-03-07", user="U-2")
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-2"),
+            UserSearchSettings(
+                date_start=date(2027, 3, 1), date_end=date(2027, 3, 7)
+            ),
         )
 
-        await self.service.handle_inbound(self._line_event("/days", user="U-1"))
+        await self.service.handle_inbound(self._line_event("/dates", user="U-1"))
         restarted_line = FakeLineClient()
         restarted = TravelBotService(
             self.settings,
@@ -640,17 +728,20 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
             self.store,
             clock=lambda: CLOCK,
         )
-        await restarted.handle_inbound(self._line_event("9", user="U-1"))
+        await restarted.handle_inbound(self._line_event("2027-04-01", user="U-1"))
         self.assertEqual(restarted_line.replies, [])
         self.assertEqual(
-            self.store.get_user_search_settings("line:U-1").trip_days, 8
+            self.store.get_user_search_settings("line:U-1"),
+            UserSearchSettings(
+                date_start=date(2027, 2, 8), date_end=date(2027, 2, 21)
+            ),
         )
         await restarted.handle_inbound(
             self._line_event(
                 kind="postback",
                 user="U-1",
                 postback_data="line_settings:dates_start",
-                postback_date=date(2027, 2, 8),
+                postback_date=date(2027, 4, 2),
             )
         )
         self.assertEqual(restarted_line.replies, [])
@@ -677,7 +768,7 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.line.replies), reply_count)
         await self.service.handle_inbound(self._line_event("2027-02-08"))
         self.assertIn(
-            "開始日期：2027-02-08。", self._last_line_message().text
+            "出發日期：2027-02-08。", self._last_line_message().text
         )
 
         reply_count = len(self.line.replies)
@@ -700,10 +791,10 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         await self.service.handle_inbound(self._line_event("/dates"))
         await self._postback("line_settings:dates_start", date(2027, 2, 8))
-        await self._postback("line_settings:dates_end", date(2027, 2, 8))
+        await self._postback("line_settings:dates_end", date(2027, 2, 7))
         self.assertEqual(
             self._last_line_message().text,
-            "旅遊天數（6 天）不得大於搜索天數（1 天）。",
+            "出發日不得晚於回程日。",
         )
         self.assertEqual(
             self.store.get_user_search_settings("line:U-1"),
@@ -725,7 +816,7 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
                     raise LineApiError("mock prompt failure")
                 await super().reply(target, messages)
 
-        for action in ("/destination", "/days", "/dates"):
+        for action in ("/destination", "/airlines add", "/dates"):
             with self.subTest(action=action):
                 client = FailingLineClient()
                 service = TravelBotService(
@@ -851,6 +942,815 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
             self.store.list_recipients(),
             (("line", "U-9"), ("line", "U-1")),
         )
+
+    async def test_AC_A5_line_dates_interactive_long_range_and_same_day(
+        self,
+    ) -> None:
+        await self.service.handle_inbound(self._line_event("/dates"))
+        await self._postback("line_settings:dates_start", date(2027, 2, 8))
+        end_action = self._picker_action()
+        self.assertEqual(end_action["max"], "2100-12-31")
+        self.assertEqual(end_action["min"], "2027-02-08")
+        await self._postback("line_settings:dates_end", date(2027, 3, 15))
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"),
+            UserSearchSettings(
+                date_start=date(2027, 2, 8), date_end=date(2027, 3, 15)
+            ),
+        )
+        self.assertEqual(self._line_payload()["quickReply"]["items"],
+                         expected_line_command_quick_reply_items())
+
+        self.store.clear_user_search_settings("line:U-1")
+        await self.service.handle_inbound(self._line_event("/dates"))
+        await self.service.handle_inbound(self._line_event("2027-02-08"))
+        await self.service.handle_inbound(self._line_event("2027-02-08"))
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"),
+            UserSearchSettings(
+                date_start=date(2027, 2, 8), date_end=date(2027, 2, 8)
+            ),
+        )
+
+        self.store.clear_user_search_settings("line:U-1")
+        await self.service.handle_inbound(self._line_event("/dates"))
+        await self._postback("line_settings:dates_start", date(2027, 2, 8))
+        await self._postback("line_settings:dates_end", date(2027, 2, 8))
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"),
+            UserSearchSettings(
+                date_start=date(2027, 2, 8), date_end=date(2027, 2, 8)
+            ),
+        )
+
+    async def test_AC_A5_line_dates_interactive_past_start_rejected(
+        self,
+    ) -> None:
+        await self.service.handle_inbound(self._line_event("/dates"))
+        await self.service.handle_inbound(self._line_event("2026-12-31"))
+        await self.service.handle_inbound(self._line_event("2027-01-05"))
+        self.assertEqual(
+            self._last_line_message().text, "出發日不得早於今天。"
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"),
+            UserSearchSettings(),
+        )
+        reply_count = len(self.line.replies)
+        await self.service.handle_inbound(self._line_event("2027-02-08"))
+        self.assertEqual(len(self.line.replies), reply_count)
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(CLOCK.date()), 0)
+
+    async def test_AC_A5_line_dates_direct_command_long_today_same_day_and_range(
+        self,
+    ) -> None:
+        await self.service.handle_inbound(
+            self._line_event("/dates 2027-01-01 2027-03-01")
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"),
+            UserSearchSettings(
+                date_start=date(2027, 1, 1), date_end=date(2027, 3, 1)
+            ),
+        )
+        self.assertEqual(
+            self._last_line_message().text,
+            "已將出發日期設為 2027-01-01、回程日期設為 2027-03-01。",
+        )
+        await self.service.handle_inbound(
+            self._line_event("/dates 2027-02-08 2027-02-08")
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"),
+            UserSearchSettings(
+                date_start=date(2027, 2, 8), date_end=date(2027, 2, 8)
+            ),
+        )
+        # Direct /dates validates dates/today/order only; it does not apply the
+        # LINE interactive date-picker platform bounds.
+        await self.service.handle_inbound(
+            self._line_event("/dates 2101-01-01 2101-02-01")
+        )
+        baseline = UserSearchSettings(
+            date_start=date(2101, 1, 1), date_end=date(2101, 2, 1)
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"), baseline
+        )
+        for command, expected in (
+            ("/dates 2026-12-31 2027-01-05", "出發日不得早於今天。"),
+            ("/dates 2027-02-09 2027-02-08", "出發日不得晚於回程日。"),
+            ("/dates 2027/02/08 2027-02-09", "日期格式需為 YYYY-MM-DD。"),
+            ("/dates 2027-02-08 2027-02-30", "日期格式需為 YYYY-MM-DD。"),
+        ):
+            with self.subTest(command=command):
+                await self.service.handle_inbound(self._line_event(command))
+                self.assertEqual(self._last_line_message().text, expected)
+                self.assertEqual(
+                    self.store.get_user_search_settings("line:U-1"), baseline
+                )
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(CLOCK.date()), 0)
+
+    async def test_AC_A5_line_dates_slash_cancels_pending(self) -> None:
+        await self.service.handle_inbound(self._line_event("/dates"))
+        await self.service.handle_inbound(self._line_event("/destination kix"))
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1").destination, "KIX"
+        )
+        reply_count = len(self.line.replies)
+        await self.service.handle_inbound(self._line_event("2027-02-08"))
+        self.assertEqual(len(self.line.replies), reply_count)
+        self.assertIsNone(
+            self.store.get_user_search_settings("line:U-1").date_start
+        )
+
+        await self.service.handle_inbound(self._line_event("/dates"))
+        await self.service.handle_inbound(self._line_event("2027-02-08"))
+        await self.service.handle_inbound(self._line_event("/help"))
+        self.assertIn("歡迎", self._last_line_message().text)
+        reply_count = len(self.line.replies)
+        await self.service.handle_inbound(self._line_event("2027-02-21"))
+        self.assertEqual(len(self.line.replies), reply_count)
+        self.assertIsNone(
+            self.store.get_user_search_settings("line:U-1").date_start
+        )
+
+    async def test_AC_A7_line_airlines_menu_toggle_persist_last_and_reset(
+        self,
+    ) -> None:
+        config_codes = tuple(sorted(self.settings.airlines))
+        await self.service.handle_inbound(self._line_event("/airlines"))
+        message = self._last_line_message()
+        self.assertIn("目前航空公司：", message.text)
+        self.assertIsNotNone(message.line_menu)
+        payload = self._line_payload()
+        self.assertEqual(payload["type"], "flex")
+        self.assertEqual(payload["altText"], message.text)
+        self.assertEqual(
+            payload["quickReply"]["items"],
+            expected_line_command_quick_reply_items(),
+        )
+        expected_buttons = [
+            (f"✅ {code}", f"/airlines toggle {code}")
+            for code in config_codes
+        ] + [("新增代碼", "/airlines add"), ("重設", "/airlines reset")]
+        self.assertEqual(menu_buttons(payload), expected_buttons)
+        self.assertEqual(
+            payload["contents"]["body"]["contents"][0]["text"],
+            "航空公司設定",
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"),
+            UserSearchSettings(),
+        )
+
+        await self.service.handle_inbound(
+            self._line_event("/airlines toggle CI")
+        )
+        expected_without_ci = tuple(
+            code for code in config_codes if code != "CI"
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1").airlines,
+            expected_without_ci,
+        )
+        self.assertIn(
+            "目前航空公司：" + "、".join(expected_without_ci),
+            self._last_line_message().text,
+        )
+        buttons = menu_buttons(self._line_payload())
+        self.assertIn(("⬜ CI", "/airlines toggle CI"), buttons)
+        self.assertNotIn(("✅ CI", "/airlines toggle CI"), buttons)
+
+        await self.service.handle_inbound(
+            self._line_event("/airlines toggle CI")
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1").airlines,
+            config_codes,
+        )
+        buttons = menu_buttons(self._line_payload())
+        self.assertIn(("✅ CI", "/airlines toggle CI"), buttons)
+
+        # Removing the last airline is rejected and keeps the setting.
+        self.store.save_user_search_settings(
+            "line:U-2", UserSearchSettings(airlines=("CI",)), CLOCK
+        )
+        await self.service.handle_inbound(
+            self._line_event("/airlines toggle CI", user="U-2")
+        )
+        self.assertEqual(
+            self._last_line_message().text, AIRLINES_AT_LEAST_ONE_MESSAGE
+        )
+        self.assertIsNone(self._last_line_message().line_menu)
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-2").airlines, ("CI",)
+        )
+
+        await self.service.handle_inbound(
+            self._line_event("/airlines reset", user="U-1")
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"),
+            UserSearchSettings(),
+        )
+        self.assertTrue(
+            self._last_line_message().text.startswith(
+                "已將航空公司清單重設為預設。\n目前航空公司："
+            )
+        )
+        self.assertEqual(
+            menu_buttons(self._line_payload()),
+            expected_buttons,
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-2").airlines, ("CI",)
+        )
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(CLOCK.date()), 0)
+
+    async def test_AC_A7_line_airlines_override_persists_across_restart_and_is_per_user(
+        self,
+    ) -> None:
+        db_path = Path(self.temp_dir.name) / "airlines.sqlite3"
+        store = NotificationStore(db_path)
+        try:
+            line = FakeLineClient()
+            service = TravelBotService(
+                self.settings,
+                self.provider,
+                TransportRouter({LINE_CHANNEL: line}),
+                store,
+                clock=lambda: CLOCK,
+            )
+            await service.handle_inbound(
+                self._line_event("/airlines toggle JL", user="U-1")
+            )
+            await service.handle_inbound(
+                self._line_event("/airlines toggle IT", user="U-2")
+            )
+            config_codes = tuple(sorted(self.settings.airlines))
+            self.assertEqual(
+                store.get_user_search_settings("line:U-1").airlines,
+                tuple(code for code in config_codes if code != "JL"),
+            )
+            self.assertEqual(
+                store.get_user_search_settings("line:U-2").airlines,
+                tuple(code for code in config_codes if code != "IT"),
+            )
+        finally:
+            store.close()
+
+        reopened = NotificationStore(db_path)
+        try:
+            line = FakeLineClient()
+            service = TravelBotService(
+                self.settings,
+                self.provider,
+                TransportRouter({LINE_CHANNEL: line}),
+                reopened,
+                clock=lambda: CLOCK,
+            )
+            await service.handle_inbound(
+                self._line_event("/airlines", user="U-1")
+            )
+            buttons = menu_buttons(
+                _message_objects((line.replies[-1][1],))[0]
+            )
+            self.assertIn(("⬜ JL", "/airlines toggle JL"), buttons)
+            self.assertIn(("✅ IT", "/airlines toggle IT"), buttons)
+            criteria_u1 = service.effective_criteria(
+                Recipient(LINE_CHANNEL, "U-1")
+            )
+            criteria_u2 = service.effective_criteria(
+                Recipient(LINE_CHANNEL, "U-2")
+            )
+            self.assertNotIn("JL", criteria_u1.airlines)
+            self.assertNotIn("IT", criteria_u2.airlines)
+            self.assertIn("IT", criteria_u1.airlines)
+            self.assertIn("JL", criteria_u2.airlines)
+        finally:
+            reopened.close()
+
+    async def test_AC_A8_AC_A20_line_airlines_add_pending_normalization_duplicate_invalid_and_custom(
+        self,
+    ) -> None:
+        config_codes = tuple(sorted(self.settings.airlines))
+        await self.service.handle_inbound(self._line_event("/airlines add"))
+        self.assertEqual(self._last_line_message().text, AIRLINES_ADD_PROMPT)
+        self.assertEqual(
+            self._line_payload()["quickReply"]["items"],
+            expected_line_command_quick_reply_items(),
+        )
+        await self.service.handle_inbound(self._line_event(" 9c "))
+        self.assertTrue(
+            self._last_line_message().text.startswith(
+                "已新增航空公司 9C。\n目前航空公司："
+            )
+        )
+        settings = self.store.get_user_search_settings("line:U-1")
+        self.assertIn("9C", settings.airlines or ())
+        self.assertEqual(
+            set(settings.airlines or ()), set(config_codes) | {"9C"}
+        )
+        buttons = menu_buttons(self._line_payload())
+        self.assertIn(("✅ 9C", "/airlines toggle 9C"), buttons)
+        for code in config_codes:
+            self.assertIn((f"✅ {code}", f"/airlines toggle {code}"), buttons)
+
+        await self.service.handle_inbound(self._line_event("/airlines"))
+        self.assertIn(
+            ("✅ 9C", "/airlines toggle 9C"),
+            menu_buttons(self._line_payload()),
+        )
+        await self.service.handle_inbound(
+            self._line_event("/airlines toggle 9C")
+        )
+        settings = self.store.get_user_search_settings("line:U-1")
+        self.assertNotIn("9C", settings.airlines or ())
+        buttons = menu_buttons(self._line_payload())
+        self.assertNotIn(("✅ 9C", "/airlines toggle 9C"), buttons)
+        self.assertNotIn(("⬜ 9C", "/airlines toggle 9C"), buttons)
+
+        # Duplicate codes are accepted without duplication.
+        await self.service.handle_inbound(self._line_event("/airlines add"))
+        await self.service.handle_inbound(self._line_event(" ci "))
+        self.assertTrue(
+            self._last_line_message().text.startswith("已新增航空公司 CI。")
+        )
+        settings = self.store.get_user_search_settings("line:U-1")
+        self.assertEqual(settings.airlines.count("CI"), 1)
+        self.assertEqual(settings.airlines, config_codes)
+        ci_buttons = [
+            button
+            for button in menu_buttons(self._line_payload())
+            if button[1] == "/airlines toggle CI"
+        ]
+        self.assertEqual(len(ci_buttons), 1)
+
+        # Invalid inputs report an error, clear pending and keep settings.
+        baseline = settings
+        for raw in ("C", "C1X", "!!"):
+            with self.subTest(raw=raw):
+                await self.service.handle_inbound(
+                    self._line_event("/airlines add")
+                )
+                await self.service.handle_inbound(self._line_event(raw))
+                self.assertEqual(
+                    self._last_line_message().text,
+                    "航空公司代碼需為 2 碼英數。",
+                )
+                self.assertEqual(
+                    self.store.get_user_search_settings("line:U-1"), baseline
+                )
+                reply_count = len(self.line.replies)
+                await self.service.handle_inbound(self._line_event("HO"))
+                self.assertEqual(len(self.line.replies), reply_count)
+                self.assertEqual(
+                    self.store.get_user_search_settings("line:U-1"), baseline
+                )
+
+        # A custom-only list cannot remove its last airline.
+        self.store.save_user_search_settings(
+            "line:U-2", UserSearchSettings(airlines=("9C",)), CLOCK
+        )
+        await self.service.handle_inbound(
+            self._line_event("/airlines toggle 9C", user="U-2")
+        )
+        self.assertEqual(
+            self._last_line_message().text, AIRLINES_AT_LEAST_ONE_MESSAGE
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-2").airlines, ("9C",)
+        )
+        await self.service.handle_inbound(
+            self._line_event("/airlines reset", user="U-2")
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-2"),
+            UserSearchSettings(),
+        )
+        self.assertNotIn(
+            ("✅ 9C", "/airlines toggle 9C"),
+            menu_buttons(self._line_payload()),
+        )
+
+    async def test_AC_A8_line_airlines_add_pending_slash_multi_user_and_restart(
+        self,
+    ) -> None:
+        await self.service.handle_inbound(self._line_event("/airlines add"))
+        await self.service.handle_inbound(self._line_event("/airlines"))
+        self.assertIn(
+            ("✅ CI", "/airlines toggle CI"),
+            menu_buttons(self._line_payload()),
+        )
+        reply_count = len(self.line.replies)
+        await self.service.handle_inbound(self._line_event("9C"))
+        self.assertEqual(len(self.line.replies), reply_count)
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"),
+            UserSearchSettings(),
+        )
+
+        await self.service.handle_inbound(
+            self._line_event("/airlines add", user="U-1")
+        )
+        await self.service.handle_inbound(self._line_event("HO", user="U-2"))
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-2"),
+            UserSearchSettings(),
+        )
+        await self.service.handle_inbound(
+            self._line_event("/airlines add", user="U-2")
+        )
+        await self.service.handle_inbound(self._line_event("9c", user="U-1"))
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-2"),
+            UserSearchSettings(),
+        )
+        await self.service.handle_inbound(self._line_event("ho", user="U-2"))
+        u1_airlines = self.store.get_user_search_settings("line:U-1").airlines or ()
+        u2_airlines = self.store.get_user_search_settings("line:U-2").airlines or ()
+        self.assertIn("9C", u1_airlines)
+        self.assertNotIn("HO", u1_airlines)
+        self.assertIn("HO", u2_airlines)
+        self.assertNotIn("9C", u2_airlines)
+
+        await self.service.handle_inbound(
+            self._line_event("/airlines add", user="U-1")
+        )
+        restarted_line = FakeLineClient()
+        restarted = TravelBotService(
+            self.settings,
+            self.provider,
+            TransportRouter({LINE_CHANNEL: restarted_line}),
+            self.store,
+            clock=lambda: CLOCK,
+        )
+        await restarted.handle_inbound(self._line_event("ZZ", user="U-1"))
+        self.assertEqual(restarted_line.replies, [])
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1").airlines,
+            u1_airlines,
+        )
+
+        await self.service.handle_inbound(
+            self._line_event("/airlines add", user="U-1")
+        )
+        await self.service.handle_inbound(self._line_event("/days"))
+        reply_count = len(self.line.replies)
+        await self.service.handle_inbound(self._line_event("HO", user="U-1"))
+        self.assertEqual(len(self.line.replies), reply_count)
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1").airlines,
+            u1_airlines,
+        )
+
+    async def test_AC_A12_line_compose_paginates_without_failure_bubble_and_alt_text(
+        self,
+    ) -> None:
+        cases = (
+            (23, [5, 5, 5, 5]),
+            (20, [5, 5, 5, 5]),
+            (12, [5, 5, 2]),
+            (7, [5, 2]),
+            (5, [5]),
+            (1, [1]),
+        )
+        for count, expected_sizes in cases:
+            with self.subTest(count=count):
+                offers = make_offers(count)
+                outcome = SearchOutcome(
+                    status="results",
+                    offers=offers,
+                    failed_dates=(date(2027, 2, 9),),
+                )
+                pages = compose_carousel(outcome)
+                self.assertEqual(len(pages), len(expected_sizes))
+                self.assertEqual(
+                    [len(page.offers) for page in pages], expected_sizes
+                )
+                self.assertTrue(
+                    all(isinstance(page, CarouselMessage) for page in pages)
+                )
+                flattened = tuple(
+                    offer for page in pages for offer in page.offers
+                )
+                self.assertEqual(flattened, offers[:20])
+                self.assertTrue(
+                    all(len(page.offers) <= 5 for page in pages)
+                )
+                self.assertTrue(len(pages) <= 4)
+                rendered = _message_objects(pages)
+                self.assertEqual(len(rendered), len(expected_sizes))
+                for page, payload, size in zip(pages, rendered, expected_sizes):
+                    self.assertEqual(payload["type"], "flex")
+                    lowest = min(
+                        offer.total_price_twd for offer in page.offers
+                    )
+                    self.assertEqual(
+                        payload["altText"],
+                        f"{page.offers[0].origin} ⇄ "
+                        f"{page.offers[0].destination} 低價機票提醒："
+                        f"{size} 筆，最低 NT${lowest:,}",
+                    )
+                    self.assertNotIn("天", payload["altText"])
+                    self.assertEqual(
+                        payload["quickReply"]["items"],
+                        expected_line_command_quick_reply_items(),
+                    )
+                    self.assertEqual(len(payload["quickReply"]["items"]), 6)
+                    self.assertEqual(payload["contents"]["type"], "carousel")
+                    self.assertEqual(
+                        len(payload["contents"]["contents"]), size
+                    )
+                    content = message_text_content(page)
+                    self.assertNotIn("部分日期查價失敗", content)
+                    self.assertNotIn("⚠️", content)
+
+    async def test_AC_A12_line_query_and_daily_push_split_messages_and_prompt_quick_reply(
+        self,
+    ) -> None:
+        await self.service.handle_inbound(self._line_event("/dates"))
+        prompt_items = self._line_payload()["quickReply"]["items"]
+        self.assertEqual(len(prompt_items), 7)
+        self.assertTrue(len(prompt_items) <= 13)
+        self.assertEqual(
+            prompt_items[:6], expected_line_command_quick_reply_items()
+        )
+        self.assertEqual(
+            prompt_items[6]["action"],
+            {
+                "type": "datetimepicker",
+                "label": "選擇出發日期",
+                "data": "line_settings:dates_start",
+                "mode": "date",
+                "max": "2100-12-30",
+            },
+        )
+
+        self.store.save_user_search_settings(
+            "line:U-1",
+            UserSearchSettings(
+                date_start=date(2027, 2, 8), date_end=date(2027, 2, 13)
+            ),
+            CLOCK,
+        )
+        offers = make_offers(
+            20,
+            departure_date=date(2027, 2, 8),
+            return_date=date(2027, 2, 13),
+        )
+        self.provider.results = (
+            make_date_result(
+                date(2027, 2, 8),
+                return_date=date(2027, 2, 13),
+                offers=offers,
+            ),
+        )
+        await self.service.handle_inbound(self._line_event("/query"))
+        self.assertEqual(
+            self._last_line_message().text, QUERY_IN_PROGRESS_MESSAGE
+        )
+        self.assertEqual(len(self.line.push_requests), 1)
+        pushed = self.line.push_requests[0][1]
+        self.assertEqual(len(pushed), 4)
+        self.assertEqual([len(message.offers) for message in pushed], [5] * 4)
+        self.assertEqual(
+            tuple(offer for message in pushed for offer in message.offers),
+            offers[:20],
+        )
+        rendered = _message_objects(pushed)
+        self.assertTrue(len(rendered) <= 5)
+        for message, payload in zip(pushed, rendered):
+            self.assertEqual(payload["type"], "flex")
+            self.assertEqual(len(payload["contents"]["contents"]), 5)
+            self.assertIn("：5 筆，最低 NT$", payload["altText"])
+            self.assertEqual(
+                payload["quickReply"]["items"],
+                expected_line_command_quick_reply_items(),
+            )
+            self.assertNotIn("天數", message_text_content(message))
+            self.assertNotIn("部分日期查價失敗", message_text_content(message))
+
+        result = await self.service.run_daily_search(CLOCK)
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(result.matches, 20)
+        self.assertEqual(len(self.line.push_requests), 2)
+        daily_pushed = self.line.push_requests[1][1]
+        self.assertEqual(
+            [len(message.offers) for message in daily_pushed], [5] * 4
+        )
+        self.assertEqual(
+            tuple(offer for message in daily_pushed for offer in message.offers),
+            offers[:20],
+        )
+        self.assertEqual(len(self.provider.plans), 1)
+
+    async def test_AC_A19_expired_stored_dates_shift_and_persist(self) -> None:
+        self.store.save_user_search_settings(
+            "line:U-1",
+            UserSearchSettings(
+                destination="KIX",
+                date_start=date(2026, 12, 20),
+                date_end=date(2026, 12, 25),
+                airlines=("CI", "JL"),
+            ),
+            CLOCK,
+        )
+        await self.service.handle_inbound(self._line_event("/dates", user="U-1"))
+        self.assertIn(
+            "目前出發日期：2027-01-02（回程日期：2027-01-07）。",
+            self._last_line_message().text,
+        )
+        shifted_u1 = UserSearchSettings(
+            destination="KIX",
+            date_start=date(2027, 1, 2),
+            date_end=date(2027, 1, 7),
+            airlines=("CI", "JL"),
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"), shifted_u1
+        )
+
+        restarted_line = FakeLineClient()
+        restarted = TravelBotService(
+            self.settings,
+            self.provider,
+            TransportRouter({LINE_CHANNEL: restarted_line}),
+            self.store,
+            clock=lambda: CLOCK,
+        )
+        await restarted.handle_inbound(self._line_event("/dates", user="U-1"))
+        restarted_message = restarted_line.replies[-1][1]
+        self.assertIsInstance(restarted_message, StatusMessage)
+        self.assertIn(
+            "目前出發日期：2027-01-02（回程日期：2027-01-07）。",
+            restarted_message.text,
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"), shifted_u1
+        )
+
+        self.store.save_user_search_settings(
+            "line:U-2",
+            UserSearchSettings(
+                date_start=date(2026, 11, 20),
+                date_end=date(2026, 11, 25),
+            ),
+            CLOCK,
+        )
+        self.provider.results = (
+            make_date_result(
+                date(2027, 1, 2),
+                return_date=date(2027, 1, 7),
+                offers=(
+                    make_offer(
+                        departure_date=date(2027, 1, 2),
+                        return_date=date(2027, 1, 7),
+                    ),
+                ),
+            ),
+        )
+        await self.service.handle_inbound(self._line_event("/query", user="U-2"))
+        self.assertEqual(len(self.provider.plans), 1)
+        plan = self.provider.plans[0]
+        self.assertEqual(plan.date_start, date(2027, 1, 2))
+        self.assertEqual(plan.date_end, date(2027, 1, 7))
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-2"),
+            UserSearchSettings(
+                date_start=date(2027, 1, 2),
+                date_end=date(2027, 1, 7),
+            ),
+        )
+        self.assertEqual(len(self.line.push_requests), 1)
+
+    async def test_AC_A19_today_future_unset_and_single_day_dates(self) -> None:
+        today_settings = UserSearchSettings(
+            destination="KIX",
+            date_start=date(2027, 1, 1),
+            date_end=date(2027, 1, 5),
+        )
+        self.store.save_user_search_settings(
+            "line:U-1", today_settings, CLOCK
+        )
+        await self.service.handle_inbound(self._line_event("/dates", user="U-1"))
+        self.assertIn(
+            "目前出發日期：2027-01-01（回程日期：2027-01-05）。",
+            self._last_line_message().text,
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"), today_settings
+        )
+
+        future_settings = UserSearchSettings(
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+        )
+        self.store.save_user_search_settings(
+            "line:U-2", future_settings, CLOCK
+        )
+        await self.service.handle_inbound(self._line_event("/dates", user="U-2"))
+        self.assertIn(
+            "目前出發日期：2027-02-08（回程日期：2027-02-13）。",
+            self._last_line_message().text,
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-2"), future_settings
+        )
+
+        await self.service.handle_inbound(self._line_event("/dates", user="U-3"))
+        self.assertIn(
+            "目前出發日期：2027-01-02（回程日期：2027-01-09）。",
+            self._last_line_message().text,
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-3"),
+            UserSearchSettings(),
+        )
+
+        self.store.save_user_search_settings(
+            "line:U-4",
+            UserSearchSettings(
+                date_start=date(2026, 12, 31),
+                date_end=date(2026, 12, 31),
+            ),
+            CLOCK,
+        )
+        await self.service.handle_inbound(self._line_event("/dates", user="U-4"))
+        self.assertIn(
+            "目前出發日期：2027-01-02（回程日期：2027-01-02）。",
+            self._last_line_message().text,
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-4"),
+            UserSearchSettings(
+                date_start=date(2027, 1, 2),
+                date_end=date(2027, 1, 2),
+            ),
+        )
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(CLOCK.date()), 0)
+
+    async def test_AC_A19_shifted_dates_persist_across_sqlite_reopen(self) -> None:
+        db_path = Path(self.temp_dir.name) / "ac19.sqlite3"
+        store = NotificationStore(db_path)
+        try:
+            store.save_user_search_settings(
+                "line:U-1",
+                UserSearchSettings(
+                    date_start=date(2026, 11, 20),
+                    date_end=date(2026, 11, 25),
+                ),
+                CLOCK,
+            )
+            line = FakeLineClient()
+            service = TravelBotService(
+                self.settings,
+                self.provider,
+                TransportRouter({LINE_CHANNEL: line}),
+                store,
+                clock=lambda: CLOCK,
+            )
+            await service.handle_inbound(
+                self._line_event("/dates", user="U-1")
+            )
+            self.assertIn(
+                "目前出發日期：2027-01-02（回程日期：2027-01-07）。",
+                line.replies[-1][1].text,
+            )
+        finally:
+            store.close()
+
+        reopened = NotificationStore(db_path)
+        try:
+            self.assertEqual(
+                reopened.get_user_search_settings("line:U-1"),
+                UserSearchSettings(
+                    date_start=date(2027, 1, 2),
+                    date_end=date(2027, 1, 7),
+                ),
+            )
+            line = FakeLineClient()
+            service = TravelBotService(
+                self.settings,
+                self.provider,
+                TransportRouter({LINE_CHANNEL: line}),
+                reopened,
+                clock=lambda: CLOCK,
+            )
+            await service.handle_inbound(
+                self._line_event("/dates", user="U-1")
+            )
+            self.assertIn(
+                "目前出發日期：2027-01-02（回程日期：2027-01-07）。",
+                line.replies[-1][1].text,
+            )
+        finally:
+            reopened.close()
 
 
 class LinePostbackNormalizationTests(unittest.TestCase):

@@ -5,6 +5,7 @@ import base64
 import hashlib
 import hmac
 import json
+import sqlite3
 import tempfile
 import unittest
 from datetime import date, datetime
@@ -32,6 +33,7 @@ from travelbot.bot.telegram import normalize_update
 from travelbot.config import load_settings
 from travelbot.models import UserSearchSettings
 from travelbot.service import (
+    GLOBAL_ERROR_MESSAGE,
     QUOTA_EXHAUSTED_MESSAGE,
     RATE_LIMITED_MESSAGE,
     TravelBotService,
@@ -47,11 +49,51 @@ BASE_CONFIG = {
     "schedule": {"daily_at": "09:00"},
     "origin": "TPE",
     "destination": "FUK",
-    "trip_days": 6,
     "airlines": ["CI", "BR", "JL", "CX", "JX", "IT"],
     "daily_search_limit": 10,
     "state_file": "data/travelbot.sqlite3",
 }
+OLD_V3_SCHEMA = """
+CREATE TABLE schedule_runs (
+    local_date TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE webhook_events (
+    event_id TEXT PRIMARY KEY,
+    seen_at TEXT NOT NULL
+);
+CREATE TABLE source_budget_daily (
+    local_date TEXT PRIMARY KEY,
+    manual_queries INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE user_search_settings (
+    user_id TEXT PRIMARY KEY,
+    destination TEXT,
+    trip_days INTEGER,
+    date_start TEXT,
+    date_end TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE telegram_poll_state (
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE registered_recipients (
+    id INTEGER PRIMARY KEY,
+    channel TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    registered_at TEXT NOT NULL,
+    UNIQUE(channel, user_id)
+);
+CREATE TABLE app_metadata (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+PRAGMA user_version = 3;
+"""
 
 
 class BehaviorProvider:
@@ -62,21 +104,35 @@ class BehaviorProvider:
 
     async def search(self, plan, *, now):
         self.plans.append(plan)
-        return tuple(
+        code = plan.airlines[0]
+        return (
             make_date_result(
-                departure_date,
-                return_date=plan.return_date(departure_date),
+                plan.date_start,
+                return_date=plan.date_end,
                 offers=(
                     make_offer(
                         origin=plan.origin,
                         destination=plan.destination,
-                        departure_date=departure_date,
-                        return_date=plan.return_date(departure_date),
+                        departure_date=plan.date_start,
+                        return_date=plan.date_end,
+                        airline=code,
+                        airline_code=code,
                     ),
                 ),
-            )
-            for departure_date in plan.departure_dates
+            ),
         )
+
+
+class StaticProvider:
+    configured = True
+
+    def __init__(self, results) -> None:
+        self.results = results
+        self.plans = []
+
+    async def search(self, plan, *, now):
+        self.plans.append(plan)
+        return self.results
 
 
 def write_config(root: Path, **overrides: object) -> Path:
@@ -422,7 +478,7 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                     "source": {"type": "user", "userId": "U-post"},
                     "postback": {
                         "data": "line_settings:dates_end",
-                        "params": {"date": "2027-02-21"},
+                        "params": {"date": "2027-03-01"},
                     },
                 }
                 line.reply_event.clear()
@@ -433,7 +489,7 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 saved = app.state.store.get_user_search_settings("line:U-post")
                 self.assertEqual(
                     (saved.date_start, saved.date_end),
-                    (date(2027, 2, 8), date(2027, 2, 21)),
+                    (date(2027, 2, 8), date(2027, 3, 1)),
                 )
 
                 # Invalid postbacks do not register or reply. A trailing valid
@@ -603,18 +659,38 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                     len(line.push_requests), push_requests_before
                 )
 
-                # Settings commands keep working while rate-limited.
-                line.reply_event.clear()
+                # Settings commands keep working while rate-limited: retired
+                # /days is silent, while /airlines toggles the personal list.
+                replies_before = len(line.reply_requests)
                 await self._post_line_events(
                     client,
                     settings,
                     [self._message_event("days-c", "U-c", "/days 8")],
                 )
-                await asyncio.wait_for(line.reply_event.wait(), timeout=2)
-                self.assertIn("8 天", line.reply_requests[-1][1][0].text)
+                await asyncio.sleep(0.15)
+                self.assertEqual(len(line.reply_requests), replies_before)
                 self.assertEqual(
-                    app.state.store.get_user_search_settings("line:U-c").trip_days,
-                    8,
+                    app.state.store.get_user_search_settings("line:U-c"),
+                    UserSearchSettings(destination="NRT"),
+                )
+                line.reply_event.clear()
+                await self._post_line_events(
+                    client,
+                    settings,
+                    [
+                        self._message_event(
+                            "airlines-c", "U-c", "/airlines toggle CX"
+                        )
+                    ],
+                )
+                await asyncio.wait_for(line.reply_event.wait(), timeout=2)
+                self.assertIn(
+                    "目前航空公司：BR、CI、IT、JL、JX",
+                    line.reply_requests[-1][1][0].text,
+                )
+                self.assertEqual(
+                    app.state.store.get_user_search_settings("line:U-c").airlines,
+                    ("BR", "CI", "IT", "JL", "JX"),
                 )
 
                 # Daily push is not blocked by the short limit but still
@@ -801,6 +877,9 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
             assert private_start is not None
             await service.handle_inbound(private_start)
             self.assertIn("歡迎", telegram.replies[-1][1].text)
+            self.assertIn("/airlines", telegram.replies[-1][1].text)
+            self.assertNotIn("/days", telegram.replies[-1][1].text)
+            self.assertNotIn("天數", telegram.replies[-1][1].text)
 
             private_message = normalize_update(
                 {
@@ -838,6 +917,500 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
             )
         finally:
             reopened.close()
+
+
+    async def test_AC_A18_api_cache_key_airlines_date_pair_trip_days_ignored_and_validation(
+        self,
+    ) -> None:
+        config_path = write_config(
+            self.root,
+            rate_limit={"max_queries": 100, "window_minutes": 60},
+            daily_search_limit=50,
+        )
+        settings = load_settings(
+            config_path,
+            environ={
+                "HTTP_QUERY_TOKEN": TOKEN,
+                "LINE_CHANNEL_SECRET": "channel-secret",
+            },
+        )
+        provider = BehaviorProvider()
+        line = FakeLineClient()
+        app = create_app(
+            settings,
+            provider=provider,
+            transport=line,
+            start_scheduler=False,
+            clock=lambda: NOW,
+        )
+        personal = UserSearchSettings(
+            destination="KIX",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 14),
+            airlines=("CX",),
+        )
+        app.state.store.save_user_search_settings("line:U-personal", personal, NOW)
+        server, task, port = await _start_server(app)
+        try:
+            headers = {"Authorization": f"Bearer {TOKEN}"}
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{port}"
+            ) as client:
+                first = await client.get(QUERY_PATH, headers=headers)
+                self.assertEqual(first.status_code, 200)
+                first_body = first.json()
+                self.assertEqual(first_body["status"], "results")
+                self.assertEqual(first_body["failed_dates"], [])
+                self.assertEqual(len(first_body["offers"]), 1)
+                offer = first_body["offers"][0]
+                self.assertEqual(offer["origin"], "TPE")
+                self.assertEqual(offer["destination"], "FUK")
+                self.assertEqual(offer["departure_date"], "2026-12-15")
+                self.assertEqual(offer["return_date"], "2026-12-22")
+                self.assertEqual(offer["airline_code"], "BR")
+                self.assertEqual(len(provider.plans), 1)
+                plan = provider.plans[0]
+                self.assertEqual(plan.destination, "FUK")
+                self.assertEqual(plan.date_start, date(2026, 12, 15))
+                self.assertEqual(plan.date_end, date(2026, 12, 22))
+                self.assertEqual(
+                    plan.airlines,
+                    ("BR", "CI", "CX", "IT", "JL", "JX"),
+                )
+                self.assertNotIn("trip_days", plan.__dataclass_fields__)
+                self.assertEqual(app.state.store.search_count(NOW.date()), 1)
+
+                # Personal settings are ignored; old trip_days is ignored and
+                # shares the same cache entry as the identical criteria.
+                ignored = await client.get(
+                    QUERY_PATH,
+                    headers=headers,
+                    params={"trip_days": "6"},
+                )
+                self.assertEqual(ignored.status_code, 200)
+                self.assertEqual(ignored.json(), first_body)
+                self.assertEqual(len(provider.plans), 1)
+                self.assertEqual(app.state.store.search_count(NOW.date()), 1)
+                self.assertEqual(
+                    app.state.store.get_user_search_settings("line:U-personal"),
+                    personal,
+                )
+
+                long_range = await client.get(
+                    QUERY_PATH,
+                    headers=headers,
+                    params={
+                        "date_start": "2027-01-01",
+                        "date_end": "2027-03-01",
+                    },
+                )
+                self.assertEqual(long_range.status_code, 200)
+                self.assertEqual(long_range.json()["status"], "results")
+                self.assertEqual(len(provider.plans), 2)
+                self.assertEqual(provider.plans[1].date_start, date(2027, 1, 1))
+                self.assertEqual(provider.plans[1].date_end, date(2027, 3, 1))
+                self.assertEqual(app.state.store.search_count(NOW.date()), 2)
+
+                with_airlines = await client.get(
+                    QUERY_PATH,
+                    headers=headers,
+                    params={
+                        "date_start": "2027-01-01",
+                        "date_end": "2027-03-01",
+                        "airlines": "ci, BR,jl",
+                    },
+                )
+                self.assertEqual(with_airlines.status_code, 200)
+                self.assertEqual(with_airlines.json()["status"], "results")
+                self.assertEqual(len(provider.plans), 3)
+                self.assertEqual(
+                    provider.plans[2].airlines, ("BR", "CI", "JL")
+                )
+                self.assertEqual(app.state.store.search_count(NOW.date()), 3)
+
+                reordered = await client.get(
+                    QUERY_PATH,
+                    headers=headers,
+                    params={
+                        "date_start": "2027-01-01",
+                        "date_end": "2027-03-01",
+                        "airlines": "JL,CI,BR",
+                    },
+                )
+                self.assertEqual(reordered.status_code, 200)
+                self.assertEqual(reordered.json(), with_airlines.json())
+                self.assertEqual(len(provider.plans), 3)
+                self.assertEqual(app.state.store.search_count(NOW.date()), 3)
+
+                different_airline = await client.get(
+                    QUERY_PATH,
+                    headers=headers,
+                    params={
+                        "date_start": "2027-01-01",
+                        "date_end": "2027-03-01",
+                        "airlines": "CX",
+                    },
+                )
+                self.assertEqual(different_airline.status_code, 200)
+                self.assertEqual(different_airline.json()["status"], "results")
+                self.assertEqual(len(provider.plans), 4)
+                self.assertEqual(provider.plans[3].airlines, ("CX",))
+                self.assertEqual(app.state.store.search_count(NOW.date()), 4)
+
+                different_date = await client.get(
+                    QUERY_PATH,
+                    headers=headers,
+                    params={
+                        "date_start": "2027-01-02",
+                        "date_end": "2027-03-01",
+                        "airlines": "ci, BR,jl",
+                    },
+                )
+                self.assertEqual(different_date.status_code, 200)
+                self.assertEqual(different_date.json()["status"], "results")
+                self.assertEqual(len(provider.plans), 5)
+                self.assertEqual(provider.plans[4].date_start, date(2027, 1, 2))
+                self.assertEqual(provider.plans[4].date_end, date(2027, 3, 1))
+                self.assertEqual(app.state.store.search_count(NOW.date()), 5)
+
+                plans_before = len(provider.plans)
+                quota_before = app.state.store.search_count(NOW.date())
+                invalid_cases = (
+                    ({"airlines": ""}, "airlines"),
+                    ({"airlines": "CI,C1X"}, "airlines"),
+                    ({"airlines": "長榮航空"}, "airlines"),
+                    ({"destination": "福岡"}, "destination"),
+                    (
+                        {
+                            "date_start": "2026-12-13",
+                            "date_end": "2026-12-20",
+                        },
+                        "date_start",
+                    ),
+                    (
+                        {
+                            "date_start": "2027-01-10",
+                            "date_end": "2027-01-09",
+                        },
+                        "date_start",
+                    ),
+                    (
+                        {
+                            "date_start": "2027/01/01",
+                            "date_end": "2027-01-02",
+                        },
+                        "date_start",
+                    ),
+                    ({"date_end": "2027/01/02"}, "date_end"),
+                )
+                for params, field in invalid_cases:
+                    with self.subTest(params=params):
+                        response = await client.get(
+                            QUERY_PATH,
+                            headers=headers,
+                            params=params,
+                        )
+                        self.assertEqual(response.status_code, 400)
+                        body = response.json()
+                        self.assertEqual(
+                            body["error"], "invalid_query_parameters"
+                        )
+                        self.assertEqual(body["field"], field)
+                        self.assertEqual(len(provider.plans), plans_before)
+                        self.assertEqual(
+                            app.state.store.search_count(NOW.date()),
+                            quota_before,
+                        )
+        finally:
+            await _stop_server(server, task)
+
+    async def test_AC_A18_v3_sqlite_upgrade_preserves_settings_and_airline_override(
+        self,
+    ) -> None:
+        config_path = write_config(
+            self.root,
+            rate_limit={"max_queries": 100, "window_minutes": 60},
+            daily_search_limit=50,
+        )
+        settings = load_settings(
+            config_path,
+            environ={"LINE_CHANNEL_SECRET": "channel-secret"},
+        )
+        settings.state_path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(settings.state_path)
+        with connection:
+            connection.executescript(OLD_V3_SCHEMA)
+            connection.execute(
+                "INSERT INTO user_search_settings VALUES "
+                "('line:U-old', 'KIX', 8, '2027-02-08', '2027-02-21', ?)",
+                (NOW.isoformat(),),
+            )
+            connection.execute(
+                "INSERT INTO registered_recipients (channel, user_id, registered_at) "
+                "VALUES ('line', 'U-old', ?)",
+                (NOW.isoformat(),),
+            )
+            connection.execute(
+                "INSERT INTO source_budget_daily VALUES ('2026-12-14', 1, ?)",
+                (NOW.isoformat(),),
+            )
+        connection.close()
+
+        provider = BehaviorProvider()
+        line = FakeLineClient()
+        app = create_app(
+            settings,
+            provider=provider,
+            transport=line,
+            start_scheduler=False,
+            clock=lambda: NOW,
+        )
+        server, task, port = await _start_server(app)
+        try:
+            self.assertEqual(
+                int(
+                    app.state.store._connection.execute(
+                        "PRAGMA user_version"
+                    ).fetchone()[0]
+                ),
+                3,
+            )
+            self.assertEqual(
+                app.state.store.get_user_search_settings("line:U-old"),
+                UserSearchSettings(
+                    destination="KIX",
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 21),
+                ),
+            )
+            self.assertIn(
+                ("line", "U-old"), app.state.store.list_recipients()
+            )
+            self.assertEqual(app.state.store.search_count(NOW.date()), 1)
+
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{port}"
+            ) as client:
+                line.reply_event.clear()
+                line.push_event.clear()
+                await self._post_line_events(
+                    client,
+                    settings,
+                    [self._message_event("q-old", "U-old", "/query")],
+                )
+                await asyncio.wait_for(line.reply_event.wait(), timeout=2)
+                await asyncio.wait_for(line.push_event.wait(), timeout=2)
+                self.assertEqual(len(provider.plans), 1)
+                plan = provider.plans[0]
+                self.assertEqual(plan.destination, "KIX")
+                self.assertEqual(plan.date_start, date(2027, 2, 8))
+                self.assertEqual(plan.date_end, date(2027, 2, 21))
+                self.assertEqual(plan.departure_dates, (date(2027, 2, 8),))
+                push_text = message_text_content(line.push_requests[-1][1][0])
+                self.assertIn("TPE ⇄ KIX", push_text)
+                self.assertIn("去程 2027-02-08", push_text)
+                self.assertIn("回程 2027-02-21", push_text)
+                self.assertEqual(app.state.store.search_count(NOW.date()), 2)
+
+                line.reply_event.clear()
+                await self._post_line_events(
+                    client,
+                    settings,
+                    [self._message_event("a-old", "U-old", "/airlines toggle CX")],
+                )
+                await asyncio.wait_for(line.reply_event.wait(), timeout=2)
+                self.assertIn(
+                    "目前航空公司：BR、CI、IT、JL、JX",
+                    line.reply_requests[-1][1][0].text,
+                )
+                self.assertEqual(
+                    app.state.store.get_user_search_settings("line:U-old"),
+                    UserSearchSettings(
+                        destination="KIX",
+                        date_start=date(2027, 2, 8),
+                        date_end=date(2027, 2, 21),
+                        airlines=("BR", "CI", "IT", "JL", "JX"),
+                    ),
+                )
+        finally:
+            await _stop_server(server, task)
+
+        reopened = NotificationStore(settings.state_path)
+        try:
+            self.assertEqual(
+                int(
+                    reopened._connection.execute(
+                        "PRAGMA user_version"
+                    ).fetchone()[0]
+                ),
+                3,
+            )
+            self.assertIn(("line", "U-old"), reopened.list_recipients())
+            self.assertEqual(reopened.search_count(NOW.date()), 2)
+            self.assertEqual(
+                reopened.get_user_search_settings("line:U-old"),
+                UserSearchSettings(
+                    destination="KIX",
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 21),
+                    airlines=("BR", "CI", "IT", "JL", "JX"),
+                ),
+            )
+            reopened.save_user_search_settings(
+                "line:U-old",
+                UserSearchSettings(
+                    destination="KIX",
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 21),
+                    airlines=("JL",),
+                ),
+                NOW,
+            )
+            self.assertEqual(
+                reopened.get_user_search_settings("line:U-old"),
+                UserSearchSettings(
+                    destination="KIX",
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 21),
+                    airlines=("JL",),
+                ),
+            )
+        finally:
+            reopened.close()
+
+    async def test_AC_A11_A14_api_23_offers_cap_and_error_contract(self) -> None:
+        config_path = write_config(
+            self.root,
+            rate_limit={"max_queries": 100, "window_minutes": 60},
+            daily_search_limit=50,
+        )
+        settings = load_settings(
+            config_path,
+            environ={"HTTP_QUERY_TOKEN": TOKEN},
+        )
+        offers = tuple(
+            make_offer(
+                departure_date=date(2026, 12, 15),
+                return_date=date(2026, 12, 22),
+                airline=f"測試航空{index + 1}",
+                airline_code=("CI", "BR", "JL")[index % 3],
+                total_price_twd=10000 + index * 100,
+            )
+            for index in range(23)
+        )
+        provider = StaticProvider(
+            (
+                make_date_result(
+                    date(2026, 12, 15),
+                    return_date=date(2026, 12, 22),
+                    offers=tuple(reversed(offers)),
+                ),
+            )
+        )
+        app = create_app(
+            settings,
+            provider=provider,
+            transport=FakeLineClient(),
+            start_scheduler=False,
+            clock=lambda: NOW,
+        )
+        server, task, port = await _start_server(app)
+        try:
+            headers = {"Authorization": f"Bearer {TOKEN}"}
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{port}"
+            ) as client:
+                response = await client.get(QUERY_PATH, headers=headers)
+                self.assertEqual(response.status_code, 200)
+                body = response.json()
+                self.assertEqual(body["status"], "results")
+                self.assertEqual(body["failed_dates"], [])
+                self.assertEqual(len(body["offers"]), 20)
+                self.assertEqual(
+                    [offer["total_price_twd"] for offer in body["offers"]],
+                    [10000 + index * 100 for index in range(20)],
+                )
+                required_fields = {
+                    "origin",
+                    "destination",
+                    "departure_date",
+                    "return_date",
+                    "airline",
+                    "airline_code",
+                    "departure_time",
+                    "arrival_time",
+                    "duration_minutes",
+                    "total_price_twd",
+                    "booking_url",
+                    "source",
+                    "queried_at",
+                }
+                self.assertEqual(
+                    set(body["offers"][0]), required_fields
+                )
+                for excluded in (12000, 12100, 12200):
+                    self.assertNotIn(
+                        excluded,
+                        [offer["total_price_twd"] for offer in body["offers"]],
+                    )
+                self.assertEqual(len(provider.plans), 1)
+                self.assertEqual(app.state.store.search_count(NOW.date()), 1)
+
+                cached = await client.get(QUERY_PATH, headers=headers)
+                self.assertEqual(cached.status_code, 200)
+                self.assertEqual(cached.json(), body)
+                self.assertEqual(len(provider.plans), 1)
+                self.assertEqual(app.state.store.search_count(NOW.date()), 1)
+        finally:
+            await _stop_server(server, task)
+
+        failure_root = self.root / "failure"
+        failure_root.mkdir()
+        failure_config = write_config(
+            failure_root,
+            rate_limit={"max_queries": 100, "window_minutes": 60},
+            daily_search_limit=50,
+        )
+        failure_settings = load_settings(
+            failure_config,
+            environ={"HTTP_QUERY_TOKEN": TOKEN},
+        )
+        failure_provider = StaticProvider(
+            (
+                make_date_result(
+                    date(2026, 12, 15),
+                    return_date=date(2026, 12, 22),
+                    status="error",
+                    error_message="upstream down",
+                ),
+            )
+        )
+        failure_app = create_app(
+            failure_settings,
+            provider=failure_provider,
+            transport=FakeLineClient(),
+            start_scheduler=False,
+            clock=lambda: NOW,
+        )
+        failure_server, failure_task, failure_port = await _start_server(
+            failure_app
+        )
+        try:
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{failure_port}"
+            ) as client:
+                response = await client.get(
+                    QUERY_PATH,
+                    headers={"Authorization": f"Bearer {TOKEN}"},
+                )
+                self.assertEqual(response.status_code, 200)
+                body = response.json()
+                self.assertEqual(body["status"], "error")
+                self.assertEqual(body["message"], GLOBAL_ERROR_MESSAGE)
+                self.assertEqual(body["offers"], [])
+                self.assertEqual(body["failed_dates"], ["2026-12-15"])
+        finally:
+            await _stop_server(failure_server, failure_task)
 
 
 if __name__ == "__main__":

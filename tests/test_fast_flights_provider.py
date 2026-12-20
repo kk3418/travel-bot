@@ -24,8 +24,8 @@ NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 PLAN = SearchPlan(
     origin="TPE",
     destination="FUK",
-    departure_dates=(date(2027, 2, 8),),
-    trip_days=6,
+    date_start=date(2027, 2, 8),
+    date_end=date(2027, 2, 13),
     airlines=("IT", "CI"),
 )
 FAKE_HTML = '<html><script class="ds:1"></script></html>'
@@ -96,23 +96,23 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outbound.date, "2027-02-08")
         self.assertEqual(outbound.from_airport.airport, "TPE")
         self.assertEqual(outbound.to_airport.airport, "FUK")
-        self.assertEqual(outbound.max_stops, 0)
+        self.assertEqual(outbound.max_stops, 1)
         self.assertEqual(list(outbound.airlines), ["IT", "CI"])
         self.assertEqual(inbound.date, "2027-02-13")
         self.assertEqual(inbound.from_airport.airport, "FUK")
         self.assertEqual(inbound.to_airport.airport, "TPE")
-        self.assertEqual(inbound.max_stops, 0)
+        self.assertEqual(inbound.max_stops, 1)
         self.assertEqual(list(inbound.airlines), ["IT", "CI"])
         self.assertIn("hl=zh-TW", query.url())
         self.assertIn("curr=TWD", query.url())
         self.assertIn("tfs=", query.url())
 
-    def test_build_query_supports_dynamic_destination_and_trip_days(self) -> None:
+    def test_build_query_supports_dynamic_destination_and_return_date(self) -> None:
         plan = SearchPlan(
             origin="TPE",
             destination="KIX",
-            departure_dates=(date(2027, 2, 8),),
-            trip_days=8,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 15),
             airlines=("CI", "BR"),
         )
         query = build_query(
@@ -127,6 +127,8 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(inbound.from_airport.airport, "KIX")
         self.assertEqual(inbound.to_airport.airport, "TPE")
         self.assertEqual(list(outbound.airlines), ["CI", "BR"])
+        self.assertEqual(outbound.max_stops, 1)
+        self.assertEqual(inbound.max_stops, 1)
 
     async def test_search_returns_filtered_offer_with_return_date(self) -> None:
         provider = FastFlightsProvider(
@@ -292,39 +294,20 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results[0].status, "ok")
         self.assertEqual(calls, 2)
 
-    async def test_jitter_applies_to_date_interval_and_retry_delay(self) -> None:
-        plan = SearchPlan(
-            origin="TPE",
-            destination="FUK",
-            departure_dates=(
-                date(2027, 2, 8),
-                date(2027, 2, 9),
-                date(2027, 2, 10),
-            ),
-            trip_days=6,
-            airlines=("IT", "CI"),
-        )
-        factors = iter([4.0 / 3.0, 2.0 / 3.0, 1.0])
-        factor_calls = 0
-
-        def next_factor() -> float:
-            nonlocal factor_calls
-            factor_calls += 1
-            return next(factors)
-
-        sleeps: list[float] = []
-
-        async def fake_sleep(seconds: float) -> None:
-            sleeps.append(seconds)
-
+    async def test_jitter_applies_to_retry_delay(self) -> None:
         calls = 0
 
         def fetch(_: object) -> str:
             nonlocal calls
             calls += 1
-            if calls == 2:
+            if calls == 1:
                 raise RuntimeError("temporary network error")
             return FAKE_HTML
+
+        sleeps: list[float] = []
+
+        async def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
 
         provider = FastFlightsProvider(
             fetch_html=fetch,
@@ -332,28 +315,18 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             request_interval_seconds=1.5,
             retry_delay_seconds=2.0,
             max_attempts=2,
-            jitter_factor=next_factor,
+            jitter_factor=lambda: 2.0 / 3.0,
         )
         with patch(
             "travelbot.fast_flights_provider.asyncio.sleep", side_effect=fake_sleep
         ):
-            results = await provider.search(plan, now=NOW)
+            results = await provider.search(PLAN, now=NOW)
 
-        self.assertEqual(len(results), 3)
-        self.assertEqual(factor_calls, 3)
-        self.assertEqual(len(sleeps), 3)
-        self.assertAlmostEqual(sleeps[0], 1.5 * 4.0 / 3.0)
-        self.assertAlmostEqual(sleeps[1], 2.0 * 2.0 / 3.0)
-        self.assertAlmostEqual(sleeps[2], 1.5)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(sleeps), 1)
+        self.assertAlmostEqual(sleeps[0], 2.0 * 2.0 / 3.0)
 
     async def test_zero_bases_skip_waiting_and_jitter_draws(self) -> None:
-        plan = SearchPlan(
-            origin="TPE",
-            destination="FUK",
-            departure_dates=(date(2027, 2, 8), date(2027, 2, 9)),
-            trip_days=6,
-            airlines=("IT", "CI"),
-        )
         draws = 0
 
         def factor() -> float:
@@ -374,7 +347,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         with patch(
             "travelbot.fast_flights_provider.asyncio.sleep", side_effect=fail_sleep
         ):
-            await provider.search(plan, now=NOW)
+            await provider.search(PLAN, now=NOW)
         self.assertEqual(draws, 0)
 
     def test_default_jitter_stays_within_expected_bounds(self) -> None:
@@ -392,6 +365,108 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             retry_values,
         )
         self.assertGreater(len(set(interval_values)), 1)
+
+    async def test_one_stop_itinerary_is_accepted_with_total_duration(self) -> None:
+        segments = [
+            SingleFlight(
+                from_airport=Airport(code="TPE", name="TPE"),
+                to_airport=Airport(code="ICN", name="ICN"),
+                departure=SimpleDatetime(
+                    date=(2027, 2, 8), time=(8, 0)
+                ),
+                arrival=SimpleDatetime(
+                    date=(2027, 2, 8), time=(11, 35)
+                ),
+                duration=155,
+                plane_type="A320",
+            ),
+            SingleFlight(
+                from_airport=Airport(code="ICN", name="ICN"),
+                to_airport=Airport(code="FUK", name="FUK"),
+                departure=SimpleDatetime(
+                    date=(2027, 2, 8), time=(14, 0)
+                ),
+                arrival=SimpleDatetime(
+                    date=(2027, 2, 8), time=(16, 30)
+                ),
+                duration=150,
+                plane_type="A320",
+            ),
+        ]
+        itinerary = Flights(
+            type="LJ",
+            price=12345,
+            airlines=["Jin Air"],
+            flights=segments,
+            carbon=CarbonEmission(typical_on_route=100, emission=100),
+        )
+        parsed = make_result_list(
+            [itinerary],
+            airlines=[("LJ", "Jin Air"), ("IT", "台灣虎航"), ("CI", "中華航空")],
+        )
+        plan = SearchPlan(
+            origin="TPE",
+            destination="FUK",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            airlines=("LJ",),
+        )
+        provider = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=lambda _: parsed,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(plan, now=NOW)
+        self.assertEqual(results[0].status, "ok")
+        offer = results[0].offers[0]
+        self.assertEqual(offer.airline_code, "LJ")
+        self.assertEqual(offer.departure_time, time(8, 0))
+        self.assertEqual(offer.arrival_time, time(16, 30))
+        self.assertEqual(offer.duration_minutes, 155 + 145 + 150)
+
+    async def test_two_stop_itinerary_is_dropped(self) -> None:
+        segments = [
+            SingleFlight(
+                from_airport=Airport(code="TPE", name="TPE"),
+                to_airport=Airport(code="ICN", name="ICN"),
+                departure=SimpleDatetime(date=(2027, 2, 8), time=(8, 0)),
+                arrival=SimpleDatetime(date=(2027, 2, 8), time=(9, 0)),
+                duration=60,
+                plane_type="A320",
+            ),
+            SingleFlight(
+                from_airport=Airport(code="ICN", name="ICN"),
+                to_airport=Airport(code="KIX", name="KIX"),
+                departure=SimpleDatetime(date=(2027, 2, 8), time=(10, 0)),
+                arrival=SimpleDatetime(date=(2027, 2, 8), time=(11, 0)),
+                duration=60,
+                plane_type="A320",
+            ),
+            SingleFlight(
+                from_airport=Airport(code="KIX", name="KIX"),
+                to_airport=Airport(code="FUK", name="FUK"),
+                departure=SimpleDatetime(date=(2027, 2, 8), time=(12, 0)),
+                arrival=SimpleDatetime(date=(2027, 2, 8), time=(13, 0)),
+                duration=60,
+                plane_type="A320",
+            ),
+        ]
+        itinerary = Flights(
+            type="IT",
+            price=12345,
+            airlines=["台灣虎航"],
+            flights=segments,
+            carbon=CarbonEmission(typical_on_route=100, emission=100),
+        )
+        provider = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=lambda _: make_result_list([itinerary]),
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(PLAN, now=NOW)
+        self.assertEqual(results[0].status, "no_results")
 
     async def test_nonstop_airport_and_date_mismatches_are_skipped(self) -> None:
         parsed = make_result_list(

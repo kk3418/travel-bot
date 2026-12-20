@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import tempfile
 import unittest
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -39,29 +39,35 @@ NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 TOKEN = "test-query-token-0123456789abcdef"
 QUERY_PATH = "/explore-flights-price"
 DEFAULT_START = date(2026, 12, 15)
-DEFAULT_DEPARTURES = tuple(
-    DEFAULT_START + timedelta(days=i) for i in range(9)
-)
+DEFAULT_END = date(2026, 12, 22)
 EXPLICIT_START = date(2027, 2, 8)
-EXPLICIT_DEPARTURES = tuple(
-    EXPLICIT_START + timedelta(days=i) for i in range(9)
-)
+EXPLICIT_END = date(2027, 2, 13)
+LONG_START = date(2027, 1, 1)
+LONG_END = date(2027, 3, 1)
 
 
-def provider_results() -> tuple:
-    return tuple(
+def pair_results(
+    departure_date: date = DEFAULT_START,
+    return_date: date = DEFAULT_END,
+    *,
+    count: int = 1,
+) -> tuple:
+    offers = tuple(
+        make_offer(
+            departure_date=departure_date,
+            return_date=return_date,
+            total_price_twd=16_780 + index * 100,
+        )
+        for index in range(count)
+    )
+    return (
         make_date_result(
             departure_date,
-            return_date=departure_date + timedelta(days=5),
-            offers=(
-                make_offer(
-                    departure_date=departure_date,
-                    return_date=departure_date + timedelta(days=5),
-                ),
-            ),
-        )
-        for departure_date in DEFAULT_DEPARTURES + EXPLICIT_DEPARTURES
+            return_date=return_date,
+            offers=offers,
+        ),
     )
+
 
 
 class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
@@ -71,7 +77,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
             Path(self.temp_dir.name), query_token=TOKEN, daily_search_limit=10
         )
         self.store = NotificationStore(Path(self.temp_dir.name) / "state.sqlite3")
-        self.provider = FakeFlightProvider(results=provider_results())
+        self.provider = FakeFlightProvider(results=pair_results())
         self.line = FakeLineClient()
         self.app = create_app(
             self.settings,
@@ -99,21 +105,25 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         payload = response.json()
         self.assertEqual(payload["status"], "results")
-        self.assertEqual(len(payload["offers"]), 9)
+        self.assertEqual(payload["failed_dates"], [])
+        self.assertEqual(len(payload["offers"]), 1)
         first = payload["offers"][0]
         self.assertEqual(first["origin"], "TPE")
         self.assertEqual(first["destination"], "FUK")
         self.assertEqual(first["departure_date"], "2026-12-15")
-        self.assertEqual(first["return_date"], "2026-12-20")
+        self.assertEqual(first["return_date"], "2026-12-22")
         self.assertEqual(first["airline_code"], "IT")
         self.assertEqual(first["total_price_twd"], 16780)
         self.assertIn("booking_url", first)
         self.assertIn("queried_at", first)
-        self.assertEqual(
-            self.provider.plans[0].departure_dates,
-            DEFAULT_DEPARTURES,
-        )
-        self.assertEqual(self.provider.plans[0].destination, "FUK")
+        plan = self.provider.plans[0]
+        self.assertEqual(plan.date_start, DEFAULT_START)
+        self.assertEqual(plan.date_end, DEFAULT_END)
+        self.assertEqual(plan.departure_dates, (DEFAULT_START,))
+        self.assertEqual(plan.return_date(DEFAULT_START), DEFAULT_END)
+        self.assertEqual(plan.destination, "FUK")
+        self.assertEqual(sorted(plan.airlines), sorted(self.settings.airlines))
+        self.assertFalse(hasattr(plan, "trip_days"))
 
     async def test_ac1_results_status_has_no_message_field(self) -> None:
         response = await self.client.get(QUERY_PATH, headers=self._auth_headers())
@@ -131,33 +141,45 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_ac9_parameters_override_config_and_share_cache_by_effective_key(
         self,
     ) -> None:
+        explicit_end = date(2027, 2, 21)
+        self.provider.results = pair_results(EXPLICIT_START, explicit_end)
         response = await self.client.get(
             QUERY_PATH,
             headers=self._auth_headers(),
             params={
                 "destination": " kix ",
-                "trip_days": "6",
                 "date_start": "2027-02-08",
                 "date_end": "2027-02-21",
+                "airlines": " ci, BR,jl ",
             },
         )
         self.assertEqual(response.status_code, 200)
         payload = response.json()
         self.assertEqual(payload["status"], "results")
-        self.assertEqual(len(payload["offers"]), 9)
+        self.assertEqual(len(payload["offers"]), 1)
+        self.assertEqual(payload["offers"][0]["departure_date"], "2027-02-08")
+        self.assertEqual(payload["offers"][0]["return_date"], "2027-02-21")
         plan = self.provider.plans[0]
         self.assertEqual(plan.destination, "KIX")
-        self.assertEqual(plan.trip_days, 6)
-        self.assertEqual(plan.departure_dates, EXPLICIT_DEPARTURES)
+        self.assertEqual(plan.date_start, EXPLICIT_START)
+        self.assertEqual(plan.date_end, explicit_end)
+        self.assertEqual(plan.departure_dates, (EXPLICIT_START,))
+        self.assertEqual(plan.return_date(EXPLICIT_START), explicit_end)
+        self.assertEqual(plan.airlines, ("BR", "CI", "JL"))
+        self.assertEqual(self.settings.destination, "FUK")
+        self.assertEqual(
+            self.settings.airlines,
+            ("CI", "BR", "JL", "CX", "JX", "IT"),
+        )
 
         second = await self.client.get(
             QUERY_PATH,
             headers=self._auth_headers(),
             params={
                 "destination": "KIX",
-                "trip_days": "6",
                 "date_start": "2027-02-08",
                 "date_end": "2027-02-21",
+                "airlines": "br,ci,jl, CI",
             },
         )
         self.assertEqual(response.content, second.content)
@@ -176,27 +198,47 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
             params={"destination": "kix"},
         )
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "results")
         plan = self.provider.plans[0]
         self.assertEqual(plan.destination, "KIX")
-        self.assertEqual(plan.trip_days, 6)
-        self.assertEqual(plan.departure_dates, DEFAULT_DEPARTURES)
+        self.assertEqual(plan.date_start, DEFAULT_START)
+        self.assertEqual(plan.date_end, DEFAULT_END)
+        self.assertEqual(plan.departure_dates, (DEFAULT_START,))
+        self.assertEqual(sorted(plan.airlines), sorted(self.settings.airlines))
 
         response = await self.client.get(
             QUERY_PATH,
             headers=self._auth_headers(),
-            params={"trip_days": "2"},
+            params={"airlines": " ci "},
         )
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "results")
         plan = self.provider.plans[1]
         self.assertEqual(plan.destination, "FUK")
-        self.assertEqual(plan.trip_days, 2)
-        self.assertEqual(plan.departure_dates[0], DEFAULT_START)
-        self.assertEqual(plan.departure_dates[-1], date(2026, 12, 27))
+        self.assertEqual(plan.date_start, DEFAULT_START)
+        self.assertEqual(plan.date_end, DEFAULT_END)
+        self.assertEqual(plan.airlines, ("CI",))
+
+        explicit_end = date(2027, 2, 21)
+        self.provider.results = pair_results(DEFAULT_START, explicit_end)
+        response = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={"date_end": "2027-02-21"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "results")
+        plan = self.provider.plans[2]
+        self.assertEqual(plan.destination, "FUK")
+        self.assertEqual(plan.date_start, DEFAULT_START)
+        self.assertEqual(plan.date_end, explicit_end)
+        self.assertEqual(plan.departure_dates, (DEFAULT_START,))
+        self.assertEqual(plan.return_date(DEFAULT_START), explicit_end)
 
     async def test_ac10_partial_date_params_fallback_then_validate(self) -> None:
-        for params, field in (
-            ({"date_start": "2027-02-08"}, "date_start"),
-            ({"date_end": "2027-02-21"}, "date_end"),
+        for params in (
+            {"date_start": "2027-02-08"},
+            {"date_end": "2026-12-14"},
         ):
             with self.subTest(params=params):
                 response = await self.client.get(
@@ -207,10 +249,36 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 400)
                 body = response.json()
                 self.assertEqual(body["error"], "invalid_query_parameters")
-                self.assertEqual(body["field"], field)
+                self.assertEqual(body["field"], "date_start")
                 self.assertTrue(body["message"])
         self.assertEqual(self.provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
+
+        explicit_end = date(2027, 2, 21)
+        self.provider.results = pair_results(DEFAULT_START, explicit_end)
+        response = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={"date_end": "2027-02-21"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "results")
+        plan = self.provider.plans[0]
+        self.assertEqual(plan.date_start, DEFAULT_START)
+        self.assertEqual(plan.date_end, explicit_end)
+
+        explicit_start = date(2026, 12, 20)
+        self.provider.results = pair_results(explicit_start, DEFAULT_END)
+        response = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={"date_start": "2026-12-20"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "results")
+        plan = self.provider.plans[1]
+        self.assertEqual(plan.date_start, explicit_start)
+        self.assertEqual(plan.date_end, DEFAULT_END)
 
     async def test_ac10_invalid_parameters_return_400_without_side_effects(
         self,
@@ -218,26 +286,44 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         invalid_params = (
             ({"destination": "TPE"}, "destination"),
             ({"destination": "FU"}, "destination"),
-            ({"trip_days": "1"}, "trip_days"),
-            ({"trip_days": "15"}, "trip_days"),
-            ({"trip_days": "abc"}, "trip_days"),
-            ({"trip_days": "1.5"}, "trip_days"),
-            ({"trip_days": "+6"}, "trip_days"),
-            ({"date_start": "2027-02-09", "date_end": "2027-02-08"}, "date_start"),
+            ({"destination": "fu1"}, "destination"),
+            ({"airlines": ""}, "airlines"),
+            ({"airlines": " "}, "airlines"),
+            ({"airlines": "CI,"}, "airlines"),
+            ({"airlines": ",CI"}, "airlines"),
+            ({"airlines": "CI,,BR"}, "airlines"),
+            ({"airlines": "C"}, "airlines"),
+            ({"airlines": "CAL"}, "airlines"),
+            ({"airlines": "C1X"}, "airlines"),
+            ({"airlines": "!!"}, "airlines"),
             (
-                {"date_start": "2027-02-08", "date_end": "2027-02-22"},
-                "date_end",
+                {"date_start": "2027-02-09", "date_end": "2027-02-08"},
+                "date_start",
+            ),
+            (
+                {"date_start": "2026-12-13", "date_end": "2026-12-20"},
+                "date_start",
             ),
             ({"date_start": "2027-2-8"}, "date_start"),
+            ({"date_start": "2027-02-30"}, "date_start"),
             ({"date_end": "20270221"}, "date_end"),
+            ({"date_end": "2027-13-01"}, "date_end"),
             (
                 {
                     "date_start": "2027-02-08",
-                    "date_end": "2027-02-21",
+                    "date_end": "2027-02-13",
                     "trip_days": "3",
                     "destination": "TPE",
                 },
                 "destination",
+            ),
+            (
+                {
+                    "date_start": "2026-12-13",
+                    "date_end": "2026-12-20",
+                    "trip_days": "6",
+                },
+                "date_start",
             ),
         )
         for params, field in invalid_params:
@@ -255,8 +341,9 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
 
-    async def test_ac10_trip_days_must_not_exceed_search_days(self) -> None:
-        response = await self.client.get(
+    async def test_AC_A16_trip_days_is_ignored(self) -> None:
+        self.provider.results = pair_results(EXPLICIT_START, EXPLICIT_END)
+        first = await self.client.get(
             QUERY_PATH,
             headers=self._auth_headers(),
             params={
@@ -265,9 +352,319 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
                 "trip_days": "7",
             },
         )
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.json()["field"], "trip_days")
+        self.assertEqual(first.status_code, 200)
+        payload = first.json()
+        self.assertEqual(payload["status"], "results")
+        self.assertEqual(len(payload["offers"]), 1)
+        plan = self.provider.plans[0]
+        self.assertEqual(plan.date_start, EXPLICIT_START)
+        self.assertEqual(plan.date_end, EXPLICIT_END)
+        self.assertEqual(plan.departure_dates, (EXPLICIT_START,))
+        self.assertFalse(hasattr(plan, "trip_days"))
+
+        for trip_days in ("6", "1", "15", "abc", "1.5", "+6"):
+            with self.subTest(trip_days=trip_days):
+                response = await self.client.get(
+                    QUERY_PATH,
+                    headers=self._auth_headers(),
+                    params={
+                        "date_start": "2027-02-08",
+                        "date_end": "2027-02-13",
+                        "trip_days": trip_days,
+                    },
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.content, first.content)
+        self.assertEqual(len(self.provider.plans), 1)
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+
+        self.provider.results = pair_results()
+        default_response = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={"trip_days": "abc"},
+        )
+        self.assertEqual(default_response.status_code, 200)
+        self.assertEqual(default_response.json()["status"], "results")
+        plan = self.provider.plans[1]
+        self.assertEqual(plan.date_start, DEFAULT_START)
+        self.assertEqual(plan.date_end, DEFAULT_END)
+        self.assertFalse(hasattr(plan, "trip_days"))
+
+    async def test_AC_A15_long_range_and_airlines_override_normalization(
+        self,
+    ) -> None:
+        self.provider.results = pair_results(LONG_START, LONG_END)
+        saved = UserSearchSettings(
+            destination="KIX",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 21),
+            airlines=("CI",),
+        )
+        self.store.save_user_search_settings("line:U-1", saved, NOW)
+        response = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={
+                "date_start": "2027-01-01",
+                "date_end": "2027-03-01",
+                "airlines": " ci, BR,jl ",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["status"], "results")
+        self.assertEqual(payload["offers"][0]["departure_date"], "2027-01-01")
+        self.assertEqual(payload["offers"][0]["return_date"], "2027-03-01")
+        plan = self.provider.plans[0]
+        self.assertEqual(plan.date_start, LONG_START)
+        self.assertEqual(plan.date_end, LONG_END)
+        self.assertEqual(plan.departure_dates, (LONG_START,))
+        self.assertEqual(plan.return_date(LONG_START), LONG_END)
+        self.assertEqual(plan.airlines, ("BR", "CI", "JL"))
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"), saved
+        )
+        self.assertEqual(
+            self.settings.airlines,
+            ("CI", "BR", "JL", "CX", "JX", "IT"),
+        )
+
+        second = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={
+                "date_start": "2027-01-01",
+                "date_end": "2027-03-01",
+                "airlines": "JL, ci, BR, ci",
+            },
+        )
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(response.content, second.content)
+        self.assertEqual(len(self.provider.plans), 1)
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+
+        third = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={
+                "date_start": "2027-01-01",
+                "date_end": "2027-03-01",
+                "airlines": "CI",
+            },
+        )
+        self.assertEqual(third.status_code, 200)
+        self.assertEqual(len(self.provider.plans), 2)
+        self.assertEqual(self.provider.plans[1].airlines, ("CI",))
+        self.assertEqual(self.store.search_count(NOW.date()), 2)
+
+    async def test_AC_A15_invalid_airlines_return_400_field_airlines(
+        self,
+    ) -> None:
+        for value in (
+            "",
+            " ",
+            "CI,",
+            ",CI",
+            "CI,,BR",
+            "C",
+            "CAL",
+            "C1X",
+            "!!",
+            "CI,??",
+        ):
+            with self.subTest(value=value):
+                response = await self.client.get(
+                    QUERY_PATH,
+                    headers=self._auth_headers(),
+                    params={"airlines": value},
+                )
+                self.assertEqual(response.status_code, 400)
+                body = response.json()
+                self.assertEqual(body["error"], "invalid_query_parameters")
+                self.assertEqual(body["field"], "airlines")
+                self.assertTrue(body["message"])
         self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(NOW.date()), 0)
+
+    async def test_AC_A16_same_day_and_destination_validation(self) -> None:
+        self.provider.results = (
+            make_date_result(
+                EXPLICIT_START,
+                return_date=EXPLICIT_START,
+                offers=(
+                    make_offer(
+                        destination="KIX",
+                        departure_date=EXPLICIT_START,
+                        return_date=EXPLICIT_START,
+                    ),
+                ),
+            ),
+        )
+        response = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={
+                "destination": " kix ",
+                "date_start": "2027-02-08",
+                "date_end": "2027-02-08",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["status"], "results")
+        offer = payload["offers"][0]
+        self.assertEqual(offer["destination"], "KIX")
+        self.assertEqual(offer["departure_date"], "2027-02-08")
+        self.assertEqual(offer["return_date"], "2027-02-08")
+        plan = self.provider.plans[0]
+        self.assertEqual(plan.destination, "KIX")
+        self.assertEqual(plan.date_start, EXPLICIT_START)
+        self.assertEqual(plan.date_end, EXPLICIT_START)
+
+    async def test_AC_A17_offers_capped_sorted_fields_and_cache_airlines(
+        self,
+    ) -> None:
+        prices = [30_000 - index * 700 for index in range(23)]
+        offers = tuple(
+            make_offer(
+                departure_date=EXPLICIT_START,
+                return_date=EXPLICIT_END,
+                total_price_twd=price,
+                airline_code=f"X{index:01d}"[:2],
+            )
+            for index, price in enumerate(prices)
+        )
+        self.provider.results = (
+            make_date_result(
+                EXPLICIT_START,
+                return_date=EXPLICIT_END,
+                offers=offers,
+            ),
+        )
+        expected_prices = sorted(prices)[:20]
+        first = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={
+                "date_start": "2027-02-08",
+                "date_end": "2027-02-13",
+                "airlines": "BR,CI",
+            },
+        )
+        self.assertEqual(first.status_code, 200)
+        payload = first.json()
+        self.assertEqual(payload["status"], "results")
+        self.assertNotIn("message", payload)
+        self.assertEqual(payload["failed_dates"], [])
+        self.assertEqual(len(payload["offers"]), 20)
+        self.assertEqual(
+            [offer["total_price_twd"] for offer in payload["offers"]],
+            expected_prices,
+        )
+        expected_fields = {
+            "origin",
+            "destination",
+            "departure_date",
+            "return_date",
+            "airline",
+            "airline_code",
+            "departure_time",
+            "arrival_time",
+            "duration_minutes",
+            "total_price_twd",
+            "booking_url",
+            "source",
+            "queried_at",
+        }
+        for offer in payload["offers"]:
+            self.assertEqual(set(offer.keys()), expected_fields)
+            self.assertEqual(offer["origin"], "TPE")
+            self.assertEqual(offer["destination"], "FUK")
+            self.assertEqual(offer["departure_date"], "2027-02-08")
+            self.assertEqual(offer["return_date"], "2027-02-13")
+            self.assertTrue(offer["booking_url"])
+            self.assertEqual(offer["queried_at"], "2026-12-14T09:00:00+08:00")
+        plan = self.provider.plans[0]
+        self.assertEqual(plan.date_start, EXPLICIT_START)
+        self.assertEqual(plan.date_end, EXPLICIT_END)
+        self.assertEqual(plan.airlines, ("BR", "CI"))
+        self.assertFalse(hasattr(plan, "trip_days"))
+
+        second = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={
+                "date_start": "2027-02-08",
+                "date_end": "2027-02-13",
+                "airlines": "ci, br,CI",
+                "trip_days": "6",
+            },
+        )
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(first.content, second.content)
+        self.assertEqual(len(self.provider.plans), 1)
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+
+        third = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={
+                "date_start": "2027-02-08",
+                "date_end": "2027-02-13",
+                "airlines": "BR,CI,JL",
+            },
+        )
+        self.assertEqual(third.status_code, 200)
+        self.assertEqual(len(self.provider.plans), 2)
+        self.assertEqual(self.provider.plans[1].airlines, ("BR", "CI", "JL"))
+        self.assertEqual(self.store.search_count(NOW.date()), 2)
+
+        fourth = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={
+                "date_start": "2027-02-08",
+                "date_end": "2027-02-13",
+                "airlines": "CI,BR",
+            },
+        )
+        self.assertEqual(fourth.status_code, 200)
+        self.assertEqual(first.content, fourth.content)
+        self.assertEqual(len(self.provider.plans), 2)
+        self.assertEqual(self.store.search_count(NOW.date()), 2)
+
+    async def test_AC_A17_failed_date_keeps_error_contract_and_failed_dates_field(
+        self,
+    ) -> None:
+        self.provider.results = (
+            make_date_result(
+                EXPLICIT_START,
+                return_date=EXPLICIT_END,
+                status="error",
+                error_message="blocked",
+            ),
+        )
+        response = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={
+                "date_start": "2027-02-08",
+                "date_end": "2027-02-13",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["status"], "error")
+        self.assertEqual(payload["offers"], [])
+        self.assertEqual(payload["failed_dates"], ["2027-02-08"])
+        self.assertEqual(payload["message"], GLOBAL_ERROR_MESSAGE)
+        self.assertEqual(
+            date.fromisoformat(payload["failed_dates"][0]),
+            EXPLICIT_START,
+        )
+        self.assertEqual(len(self.provider.plans), 1)
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
 
     async def test_ac3_quota_exhausted_returns_status_without_search(self) -> None:
         for _ in range(10):
@@ -293,7 +690,9 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
             rate_limit_window_minutes=60,
         )
         store = NotificationStore(":memory:")
-        provider = FakeFlightProvider(results=provider_results())
+        provider = FakeFlightProvider(
+            results=pair_results(EXPLICIT_START, date(2027, 2, 21))
+        )
         line = FakeLineClient()
         app = create_app(
             settings,
@@ -313,7 +712,6 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
                     headers=self._auth_headers(),
                     params={
                         "destination": "kix",
-                        "trip_days": "6",
                         "date_start": "2027-02-08",
                         "date_end": "2027-02-21",
                     },
@@ -343,7 +741,6 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
                     headers=self._auth_headers(),
                     params={
                         "destination": "KIX",
-                        "trip_days": "6",
                         "date_start": "2027-02-08",
                         "date_end": "2027-02-21",
                     },
@@ -369,7 +766,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
             daily_search_limit=1,
         )
         store = NotificationStore(":memory:")
-        provider = FakeFlightProvider(results=provider_results())
+        provider = FakeFlightProvider(results=pair_results())
         app = create_app(
             settings,
             provider=provider,
@@ -387,7 +784,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
                     ({}, None, 401),
                     (
                         self._auth_headers(),
-                        {"trip_days": "abc"},
+                        {"airlines": ""},
                         400,
                     ),
                 ):
@@ -412,7 +809,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
                 invalid = await client.get(
                     QUERY_PATH,
                     headers=self._auth_headers(),
-                    params={"trip_days": "abc"},
+                    params={"airlines": ""},
                 )
                 self.assertEqual(invalid.status_code, 400)
 
@@ -436,7 +833,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
             rate_limit_window_minutes=60,
         )
         store = NotificationStore(":memory:")
-        provider = FakeFlightProvider(results=provider_results())
+        provider = FakeFlightProvider(results=pair_results())
         line = FakeLineClient()
         app = create_app(
             settings,
@@ -490,7 +887,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_ac10_auth_precedes_parameter_validation(self) -> None:
         response = await self.client.get(
             QUERY_PATH,
-            params={"trip_days": "abc", "destination": "TPE"},
+            params={"airlines": "", "destination": "TPE", "date_start": "bad"},
         )
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.json(), {"error": "unauthorized"})
@@ -512,7 +909,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
             response = await client.get(
                 QUERY_PATH,
                 headers={"Authorization": f"Bearer {TOKEN}"},
-                params={"trip_days": "abc"},
+                params={"airlines": ""},
             )
         self.assertEqual(response.status_code, 503)
         self.assertEqual(
@@ -602,45 +999,55 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_query_does_not_read_user_settings_or_send_line_messages(
         self,
     ) -> None:
-        self.store.save_user_search_settings(
-            "line:U-allowed",
-            UserSearchSettings(destination="KIX", trip_days=8),
-            NOW,
+        saved = UserSearchSettings(
+            destination="KIX",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 21),
+            airlines=("9C",),
         )
+        self.store.save_user_search_settings("line:U-allowed", saved, NOW)
         response = await self.client.get(QUERY_PATH, headers=self._auth_headers())
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(self.provider.plans[0].destination, "FUK")
-        self.assertEqual(self.provider.plans[0].trip_days, 6)
+        self.assertEqual(response.json()["status"], "results")
+        plan = self.provider.plans[0]
+        self.assertEqual(plan.destination, "FUK")
+        self.assertEqual(plan.date_start, DEFAULT_START)
+        self.assertEqual(plan.date_end, DEFAULT_END)
+        self.assertEqual(sorted(plan.airlines), sorted(self.settings.airlines))
+        self.assertNotIn("9C", plan.airlines)
         self.assertEqual(self.line.replies, [])
         self.assertEqual(self.line.pushes, [])
         self.assertEqual(
-            self.store.get_user_search_settings("line:U-allowed").destination, "KIX"
+            self.store.get_user_search_settings("line:U-allowed"), saved
         )
 
     async def test_api_and_line_share_cache_and_quota_for_same_criteria(
         self,
     ) -> None:
+        explicit_end = date(2027, 2, 21)
+        self.provider.results = pair_results(EXPLICIT_START, explicit_end)
         service = self.app.state.service
         response = await self.client.get(
             QUERY_PATH,
             headers=self._auth_headers(),
             params={
                 "destination": "kix",
-                "trip_days": "6",
                 "date_start": "2027-02-08",
                 "date_end": "2027-02-21",
+                "airlines": "BR,CI",
             },
         )
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "results")
         self.assertEqual(len(self.provider.plans), 1)
 
         self.store.save_user_search_settings(
             "line:U-allowed",
             UserSearchSettings(
                 destination="KIX",
-                trip_days=6,
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 21),
+                date_start=EXPLICIT_START,
+                date_end=explicit_end,
+                airlines=("CI", "BR"),
             ),
             NOW,
         )
@@ -731,10 +1138,20 @@ class ExploreFlightsPriceCrossMidnightTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.json()["status"], "no_results")
                 self.assertEqual(len(provider.plans), 2)
                 self.assertEqual(
-                    provider.plans[1].departure_dates[0], date(2026, 12, 16)
+                    provider.plans[0].date_start, date(2026, 12, 15)
                 )
                 self.assertEqual(
-                    provider.plans[1].departure_dates[-1], date(2026, 12, 24)
+                    provider.plans[0].date_end, date(2026, 12, 22)
+                )
+                self.assertEqual(
+                    provider.plans[1].date_start, date(2026, 12, 16)
+                )
+                self.assertEqual(
+                    provider.plans[1].date_end, date(2026, 12, 23)
+                )
+                self.assertEqual(
+                    provider.plans[1].departure_dates,
+                    (date(2026, 12, 16),),
                 )
                 self.assertEqual(store.search_count(date(2026, 12, 14)), 1)
                 self.assertEqual(store.search_count(date(2026, 12, 15)), 1)
