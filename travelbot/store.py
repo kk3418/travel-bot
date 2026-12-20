@@ -9,7 +9,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Iterable, Literal
 
-from .models import UserSearchSettings
+from .models import UserNotifySettings, UserSearchSettings
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,8 @@ _KNOWN_TABLES = (
     "search_events",
     "app_metadata",
     "user_airline_settings",
+    "user_notify_settings",
+    "user_daily_push_state",
 )
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schedule_runs (
@@ -86,10 +88,25 @@ CREATE TABLE IF NOT EXISTS user_airline_settings (
     airlines TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS user_notify_settings (
+    user_id TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    daily_time TEXT,
+    start_date TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_daily_push_state (
+    user_id TEXT NOT NULL,
+    local_date TEXT NOT NULL,
+    status TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, local_date)
+);
 """
 _AIRPORT_PATTERN = re.compile(r"^[A-Z]{3}$")
 _AIRLINE_PATTERN = re.compile(r"^[A-Z0-9]{2}$")
 _DATE_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_NOTIFY_TIME_PATTERN = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
 _TELEGRAM_OFFSET_KEY = "offset"
 _LEGACY_IMPORT_KEY = "legacy_allowlist_imported"
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -493,6 +510,212 @@ class NotificationStore:
             except Exception:
                 self._connection.execute("ROLLBACK")
                 raise
+
+    def get_notify_setting(self, user_id: str) -> UserNotifySettings:
+        """Return a validated per-user daily push setting (default disabled)."""
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT enabled, daily_time, start_date
+                FROM user_notify_settings WHERE user_id = ?
+                """,
+                (user_id,),
+            ).fetchone()
+        if row is None or int(row["enabled"]) != 1:
+            return UserNotifySettings()
+        raw_time = row["daily_time"]
+        raw_start = row["start_date"]
+        if (
+            not isinstance(raw_time, str)
+            or not _NOTIFY_TIME_PATTERN.fullmatch(raw_time)
+            or not isinstance(raw_start, str)
+            or not _DATE_PATTERN.fullmatch(raw_start)
+        ):
+            logger.warning(
+                "Ignoring invalid stored notify setting for %s: %r %r",
+                _mask_user_id(user_id),
+                raw_time,
+                raw_start,
+            )
+            return UserNotifySettings()
+        try:
+            start_date = date.fromisoformat(raw_start)
+        except ValueError:
+            logger.warning(
+                "Ignoring invalid stored notify setting for %s: %r %r",
+                _mask_user_id(user_id),
+                raw_time,
+                raw_start,
+            )
+            return UserNotifySettings()
+        return UserNotifySettings(
+            enabled=True,
+            daily_time=raw_time,
+            start_date=start_date,
+        )
+
+    def save_notify_setting(
+        self,
+        user_id: str,
+        daily_time: str,
+        start_date: date,
+        now: datetime,
+    ) -> None:
+        if not isinstance(daily_time, str) or not _NOTIFY_TIME_PATTERN.fullmatch(
+            daily_time
+        ):
+            raise ValueError("daily_time must use strict HH:MM (24-hour).")
+        if not isinstance(start_date, date):
+            raise ValueError("start_date must be a date.")
+        with self._lock:
+            self._connection.execute(
+                """
+                INSERT INTO user_notify_settings(
+                    user_id, enabled, daily_time, start_date, updated_at
+                ) VALUES (?, 1, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    enabled = 1,
+                    daily_time = excluded.daily_time,
+                    start_date = excluded.start_date,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    user_id,
+                    daily_time,
+                    start_date.isoformat(),
+                    now.isoformat(),
+                ),
+            )
+
+    def disable_notify(
+        self, user_id: str, now: datetime | None = None
+    ) -> None:
+        """Turn off daily push and clear its time; keeps today's push state."""
+        with self._lock:
+            self._connection.execute(
+                "DELETE FROM user_notify_settings WHERE user_id = ?",
+                (user_id,),
+            )
+
+    def clear_notify_setting(
+        self,
+        user_id: str,
+        local_date: date,
+        now: datetime | None = None,
+    ) -> None:
+        """/reset: clear notify setting and today's daily push state."""
+        with self._lock:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._connection.execute(
+                    "DELETE FROM user_notify_settings WHERE user_id = ?",
+                    (user_id,),
+                )
+                self._connection.execute(
+                    """
+                    DELETE FROM user_daily_push_state
+                    WHERE user_id = ? AND local_date = ?
+                    """,
+                    (user_id, local_date.isoformat()),
+                )
+                self._connection.execute("COMMIT")
+            except Exception:
+                self._connection.execute("ROLLBACK")
+                raise
+
+    def claim_due_notify_users(
+        self,
+        local_date: date,
+        hhmm: str,
+        now: datetime,
+    ) -> tuple[str, ...]:
+        """Atomically claim enabled, registered, due users for local_date/time."""
+        if not isinstance(hhmm, str) or not _NOTIFY_TIME_PATTERN.fullmatch(hhmm):
+            raise ValueError("hhmm must use strict HH:MM (24-hour).")
+        with self._lock:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._connection.execute(
+                    """
+                    SELECT n.user_id
+                    FROM user_notify_settings n
+                    JOIN registered_recipients r
+                      ON (r.channel || ':' || r.user_id) = n.user_id
+                    WHERE n.enabled = 1
+                      AND n.daily_time = ?
+                      AND n.start_date IS NOT NULL
+                      AND n.start_date <= ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM user_daily_push_state s
+                          WHERE s.user_id = n.user_id
+                            AND s.local_date = ?
+                      )
+                    ORDER BY r.id
+                    """,
+                    (hhmm, local_date.isoformat(), local_date.isoformat()),
+                ).fetchall()
+                claimed: list[str] = []
+                for row in rows:
+                    key = str(row["user_id"])
+                    cursor = self._connection.execute(
+                        """
+                        INSERT OR IGNORE INTO user_daily_push_state(
+                            user_id, local_date, status, updated_at
+                        ) VALUES (?, ?, 'claimed', ?)
+                        """,
+                        (key, local_date.isoformat(), now.isoformat()),
+                    )
+                    if cursor.rowcount == 1:
+                        claimed.append(key)
+                self._connection.execute("COMMIT")
+                return tuple(claimed)
+            except Exception:
+                self._connection.execute("ROLLBACK")
+                raise
+
+    def get_daily_push_state(
+        self, user_id: str, local_date: date
+    ) -> str | None:
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT status FROM user_daily_push_state
+                WHERE user_id = ? AND local_date = ?
+                """,
+                (user_id, local_date.isoformat()),
+            ).fetchone()
+            return None if row is None else str(row["status"])
+
+    def update_daily_push_state(
+        self,
+        user_id: str,
+        local_date: date,
+        status: str,
+        now: datetime,
+    ) -> bool:
+        with self._lock:
+            cursor = self._connection.execute(
+                """
+                UPDATE user_daily_push_state
+                SET status = ?, updated_at = ?
+                WHERE user_id = ? AND local_date = ?
+                """,
+                (status, now.isoformat(), user_id, local_date.isoformat()),
+            )
+            return cursor.rowcount == 1
+
+    def delete_daily_push_state_if_claimed(
+        self, user_id: str, local_date: date
+    ) -> bool:
+        with self._lock:
+            cursor = self._connection.execute(
+                """
+                DELETE FROM user_daily_push_state
+                WHERE user_id = ? AND local_date = ? AND status = 'claimed'
+                """,
+                (user_id, local_date.isoformat()),
+            )
+            return cursor.rowcount == 1
 
     def claim_webhook_event(self, event_id: str, now: datetime) -> bool:
         with self._lock:

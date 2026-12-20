@@ -1,8 +1,5 @@
 {
   "timezone": "Asia/Taipei",
-  "schedule": {
-    "daily_at": "09:00"
-  },
   "origin": "TPE",
   "destination": "FUK",
   "airlines": ["CI", "BR", "JL", "CX", "JX", "IT"],

@@ -110,6 +110,7 @@ def create_app(
         if telegram_poller is not None:
             await telegram_poller.stop()
         await scheduler.stop()
+        await service.close()
         for task in tuple(background_tasks):
             task.cancel()
         if background_tasks:

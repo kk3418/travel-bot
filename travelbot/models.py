@@ -30,6 +30,15 @@ class SearchCriteria:
 
 
 @dataclass(frozen=True)
+class UserNotifySettings:
+    """Per-user daily push opt-in setting; default is disabled."""
+
+    enabled: bool = False
+    daily_time: str | None = None
+    start_date: date | None = None
+
+
+@dataclass(frozen=True)
 class UserSearchSettings:
     """Per-user nullable overrides; None falls back to config/defaults."""
 
