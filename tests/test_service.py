@@ -8208,6 +8208,70 @@ class NotifyScheduleTests(ServiceTestsBase):
         )
 
 
+    async def test_AC_B5_cancelled_during_push_keeps_pushing_state_and_does_not_retry(
+        self,
+    ) -> None:
+        class BlockingPushLine(FakeLineClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.push_started = asyncio.Event()
+                self.push_release = asyncio.Event()
+
+            async def push(self, user, messages) -> None:
+                self.push_started.set()
+                await self.push_release.wait()
+                await super().push(user, messages)
+
+        clock = [datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)]
+        line = BlockingPushLine()
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2026, 12, 15),
+                    return_date=date(2026, 12, 22),
+                    offers=(
+                        make_offer(
+                            departure_date=date(2026, 12, 15),
+                            return_date=date(2026, 12, 22),
+                        ),
+                    ),
+                ),
+            )
+        )
+        service, provider, _ = self.make_service(
+            provider,
+            line=line,
+            line_user_ids=("U-a",),
+            clock=clock[0],
+        )
+        self.seed_notify(
+            "line:U-a",
+            daily_time="09:00",
+            start_date=date(2026, 12, 14),
+            now=clock[0],
+        )
+        task = asyncio.create_task(service.run_daily_search(clock[0]))
+        await asyncio.wait_for(line.push_started.wait(), timeout=1)
+        self.assertEqual(
+            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
+            "pushing",
+        )
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        # Delivery outcome is uncertain after cancellation mid-push: keep the
+        # non-retryable state instead of clearing it as an unpushed claim.
+        self.assertEqual(
+            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
+            "pushing",
+        )
+        again = await service.run_daily_search(clock[0])
+        self.assertEqual(again.status, "no_due_users")
+        self.assertEqual(line.push_requests, [])
+        self.assertEqual(len(provider.plans), 1)
+        line.push_release.set()
+
+
 class CompatibilityAndCacheTests(ServiceTestsBase):
     CLOCK = datetime(2026, 12, 21, 9, 0, tzinfo=TAIPEI)
 
