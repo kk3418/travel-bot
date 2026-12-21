@@ -9,7 +9,13 @@ from datetime import date
 
 import httpx
 
-from travelbot.bot.base import ReplyTarget
+from travelbot.bot.base import LINE_CHANNEL, TELEGRAM_CHANNEL, ReplyTarget
+from travelbot.bot.commands import (
+    NOTIFY_USAGE_MESSAGE,
+    TELEGRAM_NOTIFY_USAGE_MESSAGE,
+    CommandError,
+    parse_slash_command,
+)
 from travelbot.bot.line import (
     HttpLineClient,
     LineApiError,
@@ -223,8 +229,11 @@ class LineDatePickerRenderTests(unittest.TestCase):
             )
         )
         self.assertEqual(payload["type"], "text")
+        items = payload["quickReply"]["items"]
+        self.assertEqual(len(items), 8)
+        self.assertLessEqual(len(items), 13)
         self.assertEqual(
-            payload["quickReply"]["items"],
+            items,
             expected_line_command_quick_reply_items()
             + [
                 {
@@ -249,7 +258,11 @@ class LineDatePickerRenderTests(unittest.TestCase):
                 max_date=date(2027, 2, 21),
             )
         )
-        action = payload["quickReply"]["items"][6]["action"]
+        items = payload["quickReply"]["items"]
+        self.assertEqual(len(items), 8)
+        self.assertLessEqual(len(items), 13)
+        self.assertEqual(items[:7], expected_line_command_quick_reply_items())
+        action = items[7]["action"]
         self.assertEqual(
             action,
             {
@@ -312,10 +325,115 @@ class LineDatePickerRenderTests(unittest.TestCase):
 
     def test_status_message_without_picker_has_all_command_buttons(self) -> None:
         payload = _message_objects((StatusMessage("查詢中"),))[0]
+        items = payload["quickReply"]["items"]
+        self.assertEqual(items, expected_line_command_quick_reply_items())
+        self.assertEqual(len(items), 7)
+        self.assertLessEqual(len(items), 13)
+
+    def test_AC_B10_quick_reply_has_seven_buttons_with_notify_in_order(self) -> None:
+        payload = _message_objects((StatusMessage("查詢中"),))[0]
+        items = payload["quickReply"]["items"]
+        self.assertEqual(len(items), 7)
         self.assertEqual(
-            payload["quickReply"]["items"],
-            expected_line_command_quick_reply_items(),
+            [
+                (item["action"]["label"], item["action"]["text"])
+                for item in items
+            ],
+            [
+                ("立即查詢", "/query"),
+                ("目的地", "/destination"),
+                ("航空", "/airlines"),
+                ("日期", "/dates"),
+                ("推播", "/notify"),
+                ("重設", "/reset"),
+                ("指令說明", "/help"),
+            ],
         )
+        self.assertIn(
+            {
+                "type": "action",
+                "action": {
+                    "type": "message",
+                    "label": "推播",
+                    "text": "/notify",
+                },
+            },
+            items,
+        )
+        notify_index = next(
+            index
+            for index, item in enumerate(items)
+            if item["action"]["text"] == "/notify"
+        )
+        dates_index = next(
+            index
+            for index, item in enumerate(items)
+            if item["action"]["text"] == "/dates"
+        )
+        reset_index = next(
+            index
+            for index, item in enumerate(items)
+            if item["action"]["text"] == "/reset"
+        )
+        self.assertEqual(dates_index + 1, notify_index)
+        self.assertEqual(notify_index + 1, reset_index)
+
+
+class LineNotifyCommandParsingTests(unittest.TestCase):
+    def test_AC_B2_line_notify_commands_parse_to_expected_actions(self) -> None:
+        self.assertEqual(
+            parse_slash_command("/notify", channel=LINE_CHANNEL).action,
+            "get_notify",
+        )
+        for value in ("00:00", "08:00", "09:05", "21:30", "23:59"):
+            with self.subTest(value=value):
+                command = parse_slash_command(
+                    f"/notify {value}", channel=LINE_CHANNEL
+                )
+                self.assertEqual(command.action, "set_notify")
+                self.assertEqual(command.notify_time, value)
+        off = parse_slash_command("/notify off", channel=LINE_CHANNEL)
+        self.assertEqual(off.action, "disable_notify")
+        self.assertEqual(
+            TELEGRAM_NOTIFY_USAGE_MESSAGE, NOTIFY_USAGE_MESSAGE
+        )
+
+        telegram_command = parse_slash_command(
+            "/notify@mybot 09:00", channel=TELEGRAM_CHANNEL
+        )
+        self.assertEqual(telegram_command.action, "set_notify")
+        self.assertEqual(telegram_command.notify_time, "09:00")
+        telegram_status = parse_slash_command(
+            "/notify@mybot", channel=TELEGRAM_CHANNEL
+        )
+        self.assertEqual(telegram_status.action, "get_notify")
+        telegram_off = parse_slash_command(
+            "/notify@mybot off", channel=TELEGRAM_CHANNEL
+        )
+        self.assertEqual(telegram_off.action, "disable_notify")
+
+    def test_AC_B3_line_invalid_notify_commands_reply_usage(self) -> None:
+        invalid_values = (
+            "9:00",
+            "24:00",
+            "23:60",
+            "09:00:00",
+            "0900",
+            "09：00",
+            "abc",
+            "on",
+            "OFF",
+            "09:00 extra",
+            "off extra",
+        )
+        for value in invalid_values:
+            with self.subTest(value=value):
+                with self.assertRaises(CommandError) as context:
+                    parse_slash_command(
+                        f"/notify {value}", channel=LINE_CHANNEL
+                    )
+                self.assertEqual(str(context.exception), NOTIFY_USAGE_MESSAGE)
+                self.assertNotIn("已開啟", str(context.exception))
 
 
 class LineResultCompositionTests(unittest.TestCase):

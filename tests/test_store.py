@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from travelbot.models import UserSearchSettings
+from travelbot.models import UserNotifySettings, UserSearchSettings
 from travelbot.store import NotificationStore
 
 
@@ -156,6 +156,8 @@ class NotificationStoreTests(unittest.TestCase):
                     "search_events",
                     "app_metadata",
                     "user_airline_settings",
+                    "user_notify_settings",
+                    "user_daily_push_state",
                 },
             )
             columns = {
@@ -201,6 +203,8 @@ class NotificationStoreTests(unittest.TestCase):
                     "search_events",
                     "app_metadata",
                     "user_airline_settings",
+                    "user_notify_settings",
+                    "user_daily_push_state",
                 },
             )
             self.assertEqual(
@@ -726,6 +730,238 @@ class RateLimitAndRegistryStoreTests(unittest.TestCase):
             self.assertEqual(reopened.list_recipients(), ())
         finally:
             reopened.close()
+
+
+class NotifySettingsStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp_dir.name) / "state.sqlite3"
+        self.now = datetime(2026, 12, 21, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+        self.store = NotificationStore(self.path)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.temp_dir.cleanup()
+
+    def test_defaults_disabled_and_round_trips_persistently(self) -> None:
+        key = "line:U-1"
+        self.assertEqual(self.store.get_notify_setting(key), UserNotifySettings())
+        self.store.save_notify_setting(
+            key, "09:30", date(2026, 12, 21), self.now
+        )
+        self.assertEqual(
+            self.store.get_notify_setting(key),
+            UserNotifySettings(
+                enabled=True,
+                daily_time="09:30",
+                start_date=date(2026, 12, 21),
+            ),
+        )
+        self.store.save_notify_setting(
+            key, "21:05", date(2026, 12, 22), self.now
+        )
+        self.assertEqual(
+            self.store.get_notify_setting(key),
+            UserNotifySettings(
+                enabled=True,
+                daily_time="21:05",
+                start_date=date(2026, 12, 22),
+            ),
+        )
+        self.store.close()
+        self.store = NotificationStore(self.path)
+        self.assertEqual(self.store.get_notify_setting(key).daily_time, "21:05")
+
+    def test_rejects_invalid_time_and_date_at_save(self) -> None:
+        for time_value, start in (
+            ("9:00", date(2026, 12, 21)),
+            ("24:00", date(2026, 12, 21)),
+            ("23:60", date(2026, 12, 21)),
+            ("09:00:00", date(2026, 12, 21)),
+            ("0900", date(2026, 12, 21)),
+            ("09:00", "2026-12-21"),
+        ):
+            with self.subTest(time_value=time_value, start=start):
+                with self.assertRaises(ValueError):
+                    self.store.save_notify_setting(
+                        "line:U-bad", time_value, start, self.now  # type: ignore[arg-type]
+                    )
+        self.assertEqual(
+            self.store.get_notify_setting("line:U-bad"), UserNotifySettings()
+        )
+
+    def test_invalid_stored_values_are_ignored_with_warning(self) -> None:
+        with self.store._lock:
+            self.store._connection.execute(
+                "INSERT INTO user_notify_settings "
+                "(user_id, enabled, daily_time, start_date, updated_at) "
+                "VALUES ('line:U-bad', 1, '9:00', '2026-12-21', ?)",
+                (self.now.isoformat(),),
+            )
+            self.store._connection.execute(
+                "INSERT INTO user_notify_settings "
+                "(user_id, enabled, daily_time, start_date, updated_at) "
+                "VALUES ('line:U-bad-enabled', 'abc', '09:00', '2026-12-21', ?)",
+                (self.now.isoformat(),),
+            )
+        with self.assertLogs("travelbot.store", level="WARNING") as logs:
+            self.assertEqual(
+                self.store.get_notify_setting("line:U-bad"),
+                UserNotifySettings(),
+            )
+            self.assertEqual(
+                self.store.get_notify_setting("line:U-bad-enabled"),
+                UserNotifySettings(),
+            )
+        self.assertTrue(any("invalid stored notify" in line for line in logs.output))
+        self.assertTrue(
+            any(
+                "invalid stored notify enabled flag" in line
+                for line in logs.output
+            )
+        )
+
+    def test_disable_clears_setting_but_keeps_daily_state(self) -> None:
+        key = "line:U-1"
+        local_date = date(2026, 12, 21)
+        self.store.save_notify_setting(key, "09:00", local_date, self.now)
+        self.store.register_recipient("line", "U-1", self.now)
+        self.assertEqual(
+            self.store.claim_due_notify_users(local_date, "09:00", self.now),
+            (key,),
+        )
+        self.store.disable_notify(key, self.now)
+        self.assertEqual(self.store.get_notify_setting(key), UserNotifySettings())
+        self.assertEqual(
+            self.store.get_daily_push_state(key, local_date), "claimed"
+        )
+
+    def test_clear_notify_setting_resets_today_state_only(self) -> None:
+        key = "line:U-1"
+        today = date(2026, 12, 21)
+        yesterday = date(2026, 12, 20)
+        self.store.register_recipient("line", "U-1", self.now)
+        self.store.save_notify_setting(key, "09:00", yesterday, self.now)
+        with self.store._lock:
+            self.store._connection.execute(
+                "INSERT INTO user_daily_push_state VALUES (?, ?, 'notified', ?)",
+                (key, yesterday.isoformat(), self.now.isoformat()),
+            )
+            self.store._connection.execute(
+                "INSERT INTO user_daily_push_state VALUES (?, ?, 'notified', ?)",
+                (key, today.isoformat(), self.now.isoformat()),
+            )
+        self.store.clear_notify_setting(key, today, self.now)
+        self.assertEqual(self.store.get_notify_setting(key), UserNotifySettings())
+        self.assertIsNone(self.store.get_daily_push_state(key, today))
+        self.assertEqual(
+            self.store.get_daily_push_state(key, yesterday), "notified"
+        )
+
+    def test_claim_due_notify_users_filters_and_claims_once(self) -> None:
+        day = date(2026, 12, 21)
+        self.store.register_recipient("line", "U-a", self.now)
+        self.store.register_recipient("telegram", "123", self.now)
+        self.store.register_recipient("line", "U-disabled", self.now)
+        self.store.register_recipient("line", "U-future", self.now)
+        self.store.save_notify_setting("line:U-a", "09:00", day, self.now)
+        self.store.save_notify_setting("telegram:123", "09:00", day, self.now)
+        self.store.save_notify_setting(
+            "line:U-future", "09:00", date(2026, 12, 22), self.now
+        )
+        # Enabled but not registered is not eligible.
+        self.store.save_notify_setting(
+            "line:U-unregistered", "09:00", day, self.now
+        )
+        self.assertEqual(
+            self.store.claim_due_notify_users(day, "09:01", self.now), ()
+        )
+        self.assertEqual(
+            self.store.claim_due_notify_users(day, "09:00", self.now),
+            ("line:U-a", "telegram:123"),
+        )
+        for key in ("line:U-a", "telegram:123"):
+            self.assertEqual(
+                self.store.get_daily_push_state(key, day), "claimed"
+            )
+        self.assertEqual(
+            self.store.claim_due_notify_users(day, "09:00", self.now), ()
+        )
+        # Next day is fresh again.
+        self.assertEqual(
+            self.store.claim_due_notify_users(
+                date(2026, 12, 22), "09:00", self.now
+            ),
+            ("line:U-a", "telegram:123", "line:U-future"),
+        )
+
+    def test_claim_due_notify_users_filters_allowed_channels(self) -> None:
+        day = date(2026, 12, 21)
+        self.store.register_recipient("line", "U-a", self.now)
+        self.store.register_recipient("telegram", "123", self.now)
+        self.store.save_notify_setting("line:U-a", "09:00", day, self.now)
+        self.store.save_notify_setting("telegram:123", "09:00", day, self.now)
+        self.assertEqual(
+            self.store.claim_due_notify_users(
+                day, "09:00", self.now, allowed_channels=("line",)
+            ),
+            ("line:U-a",),
+        )
+        self.assertEqual(
+            self.store.claim_due_notify_users(
+                day, "09:00", self.now, allowed_channels=()
+            ),
+            (),
+        )
+        self.assertEqual(
+            self.store.claim_due_notify_users(
+                day, "09:00", self.now, allowed_channels=("telegram",)
+            ),
+            ("telegram:123",),
+        )
+        self.assertEqual(
+            self.store.get_daily_push_state("line:U-a", day), "claimed"
+        )
+
+    def test_record_state_registration_and_daily_state_update(self) -> None:
+        day = date(2026, 12, 21)
+        self.assertFalse(self.store.is_recipient_registered("line", "U-a"))
+        self.store.register_recipient("line", "U-a", self.now)
+        self.assertTrue(self.store.is_recipient_registered("line", "U-a"))
+        self.assertFalse(self.store.is_recipient_registered("telegram", "U-a"))
+        self.store.record_daily_push_state("line:U-a", day, "notified", self.now)
+        self.assertEqual(
+            self.store.get_daily_push_state("line:U-a", day), "notified"
+        )
+        self.store.record_daily_push_state(
+            "line:U-a", day, "notified", self.now
+        )
+        self.assertEqual(
+            self.store.get_daily_push_state("line:U-a", day), "notified"
+        )
+
+    def test_daily_state_update_and_delete_if_claimed(self) -> None:
+        key = "line:U-a"
+        day = date(2026, 12, 21)
+        self.store.register_recipient("line", "U-a", self.now)
+        self.store.save_notify_setting(key, "09:00", day, self.now)
+        self.assertEqual(
+            self.store.claim_due_notify_users(day, "09:00", self.now), (key,)
+        )
+        self.assertTrue(
+            self.store.update_daily_push_state(key, day, "notified", self.now)
+        )
+        self.assertEqual(
+            self.store.get_daily_push_state(key, day), "notified"
+        )
+        self.assertFalse(
+            self.store.delete_daily_push_state_if_claimed(key, day)
+        )
+        self.assertFalse(
+            self.store.update_daily_push_state(
+                "line:missing", day, "notified", self.now
+            )
+        )
 
 
 if __name__ == "__main__":

@@ -5,6 +5,10 @@ from datetime import date
 
 from travelbot.bot.commands import (
     AIRLINES_USAGE_MESSAGE,
+    LINE_COMMAND_BUTTONS,
+    NOTIFY_USAGE_MESSAGE,
+    TELEGRAM_COMMAND_MENU,
+    TELEGRAM_NOTIFY_USAGE_MESSAGE,
     DATE_USAGE_MESSAGE,
     DESTINATION_USAGE_MESSAGE,
     HELP_USAGE_MESSAGE,
@@ -71,6 +75,88 @@ class SlashCommandTests(unittest.TestCase):
             parse_slash_command("/airlines reset"),
             SlashCommand("reset_airlines"),
         )
+
+    def test_notify_get_set_and_disable_commands(self) -> None:
+        self.assertEqual(
+            parse_slash_command("/notify"), SlashCommand("get_notify")
+        )
+        self.assertEqual(
+            parse_slash_command("  /notify  "), SlashCommand("get_notify")
+        )
+        self.assertEqual(
+            parse_slash_command("/notify 09:00"),
+            SlashCommand("set_notify", notify_time="09:00"),
+        )
+        self.assertEqual(
+            parse_slash_command("/notify 00:00"),
+            SlashCommand("set_notify", notify_time="00:00"),
+        )
+        self.assertEqual(
+            parse_slash_command("/notify 23:59"),
+            SlashCommand("set_notify", notify_time="23:59"),
+        )
+        self.assertEqual(
+            parse_slash_command("/notify off"), SlashCommand("disable_notify")
+        )
+        self.assertEqual(
+            parse_slash_command("/notify@mybot 21:30", channel=TELEGRAM_CHANNEL),
+            SlashCommand("set_notify", notify_time="21:30"),
+        )
+        self.assertEqual(
+            parse_slash_command("/notify@mybot off", channel=TELEGRAM_CHANNEL),
+            SlashCommand("disable_notify"),
+        )
+
+    def test_notify_rejects_invalid_time_and_arguments(self) -> None:
+        for text in (
+            "/notify 9:00",
+            "/notify 24:00",
+            "/notify 23:60",
+            "/notify 09:00:00",
+            "/notify 0900",
+            "/notify 09：00",
+            "/notify on",
+            "/notify OFF",
+            "/notify 09:00 extra",
+            "/notify off extra",
+            "/notify abc",
+        ):
+            with self.subTest(text=text):
+                with self.assertRaises(CommandError) as raised:
+                    parse_slash_command(text)
+                self.assertEqual(str(raised.exception), NOTIFY_USAGE_MESSAGE)
+        with self.assertRaises(CommandError) as raised:
+            parse_slash_command("/notify 9:00", channel=TELEGRAM_CHANNEL)
+        self.assertEqual(str(raised.exception), TELEGRAM_NOTIFY_USAGE_MESSAGE)
+
+    def test_line_command_buttons_and_telegram_menu_include_notify(self) -> None:
+        self.assertEqual(
+            LINE_COMMAND_BUTTONS,
+            (
+                ("立即查詢", "/query"),
+                ("目的地", "/destination"),
+                ("航空", "/airlines"),
+                ("日期", "/dates"),
+                ("推播", "/notify"),
+                ("重設", "/reset"),
+                ("指令說明", "/help"),
+            ),
+        )
+        self.assertEqual(
+            [command for command, _ in TELEGRAM_COMMAND_MENU],
+            [
+                "start",
+                "query",
+                "destination",
+                "airlines",
+                "dates",
+                "notify",
+                "reset",
+            ],
+        )
+        notify_description = dict(TELEGRAM_COMMAND_MENU)["notify"]
+        self.assertIn("推播", notify_description)
+        self.assertIn("HH:MM", notify_description)
 
     def test_date_get_and_set_commands(self) -> None:
         self.assertEqual(parse_slash_command("/dates"), SlashCommand("get_dates"))

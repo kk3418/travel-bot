@@ -1006,6 +1006,9 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
             airlines=("9C",),
         )
         self.store.save_user_search_settings("line:U-allowed", saved, NOW)
+        self.store.save_notify_setting(
+            "line:U-allowed", "09:00", NOW.date(), NOW
+        )
         response = await self.client.get(QUERY_PATH, headers=self._auth_headers())
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "results")
@@ -1020,6 +1023,49 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.store.get_user_search_settings("line:U-allowed"), saved
         )
+        self.assertTrue(
+            self.store.get_notify_setting("line:U-allowed").enabled
+        )
+
+    async def test_notify_settings_do_not_change_api_contract_or_push(
+        self,
+    ) -> None:
+        self.store.save_notify_setting(
+            "line:U-allowed", "09:00", date(2026, 12, 14), NOW
+        )
+        response = await self.client.get(
+            QUERY_PATH, headers=self._auth_headers()
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["status"], "results")
+        self.assertEqual(payload["failed_dates"], [])
+        self.assertEqual(
+            set(payload),
+            {"status", "offers", "failed_dates"},
+        )
+        self.assertTrue(
+            self.store.get_notify_setting("line:U-allowed").enabled
+        )
+        self.assertEqual(self.line.pushes, [])
+        self.assertEqual(self.line.replies, [])
+        self.assertEqual(len(self.provider.plans), 1)
+
+        self.store.disable_notify("line:U-allowed", NOW)
+        second = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={"destination": "kix"},
+        )
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.json()["status"], "results")
+        self.assertEqual(len(self.provider.plans), 2)
+        self.assertFalse(
+            self.store.get_notify_setting("line:U-allowed").enabled
+        )
+        self.assertEqual(self.line.pushes, [])
+        self.assertEqual(self.line.replies, [])
+        self.assertFalse(hasattr(self.settings, "daily_at"))
 
     async def test_api_and_line_share_cache_and_quota_for_same_criteria(
         self,

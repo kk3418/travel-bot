@@ -26,7 +26,7 @@ from travelbot.bot.base import (
     TELEGRAM_CHANNEL,
     TransportRouter,
 )
-from travelbot.bot.commands import HELP_USAGE_MESSAGE
+from travelbot.bot.commands import HELP_USAGE_MESSAGE, NOTIFY_USAGE_MESSAGE
 from travelbot.bot.line import LineApiError, _message_objects, compose_carousel
 from travelbot.bot.message import (
     CarouselMessage,
@@ -34,7 +34,7 @@ from travelbot.bot.message import (
     StatusMessage,
 )
 from travelbot.bot.telegram import message_payloads
-from travelbot.models import SearchOutcome, UserSearchSettings
+from travelbot.models import SearchOutcome, UserNotifySettings, UserSearchSettings
 from travelbot.service import (
     AIRLINES_ADD_PROMPT,
     AIRLINES_AT_LEAST_ONE_MESSAGE,
@@ -119,6 +119,20 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
             postback_date=postback_date,
         )
 
+    def _telegram_event(
+        self,
+        text: str = "",
+        *,
+        kind: str = "message",
+        chat_id: str = "123",
+    ) -> InboundEvent:
+        return InboundEvent(
+            recipient=Recipient(TELEGRAM_CHANNEL, chat_id),
+            target=ReplyTarget(chat_id, channel=TELEGRAM_CHANNEL),
+            kind=kind,
+            text=text,
+        )
+
     def _last_line_message(self) -> StatusMessage:
         message = self.line.replies[-1][1]
         assert isinstance(message, StatusMessage)
@@ -129,8 +143,12 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
 
     def _picker_action(self, message: StatusMessage | None = None) -> dict:
         items = self._line_payload(message)["quickReply"]["items"]
-        self.assertEqual(len(items), 7)
-        return items[6]["action"]
+        self.assertEqual(len(items), 8)
+        self.assertLessEqual(len(items), 13)
+        self.assertEqual(
+            items[:7], expected_line_command_quick_reply_items()
+        )
+        return items[7]["action"]
 
     async def _postback(
         self,
@@ -157,7 +175,10 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("3 碼 IATA", message.text)
         self.assertIsNone(message.reply_markup)
         self.assertIsNone(message.line_date_picker)
-        self.assertEqual(len(self._line_payload()["quickReply"]["items"]), 6)
+        self.assertEqual(
+            self._line_payload()["quickReply"]["items"],
+            expected_line_command_quick_reply_items(),
+        )
         self.assertEqual(
             self.store.get_user_search_settings("line:U-1"),
             UserSearchSettings(),
@@ -171,7 +192,7 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
             self._last_line_message().text,
             "已將旅遊目的地設為 KIX（TPE ⇄ KIX）。",
         )
-        self.assertEqual(len(self._line_payload()["quickReply"]["items"]), 6)
+        self.assertEqual(len(self._line_payload()["quickReply"]["items"]), 7)
         reply_count = len(self.line.replies)
         await self.service.handle_inbound(self._line_event("nrt"))
         self.assertEqual(len(self.line.replies), reply_count)
@@ -306,7 +327,7 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
             "已將出發日期設為 2027-02-08、回程日期設為 2027-02-21。",
         )
         self.assertIsNone(self._last_line_message().line_date_picker)
-        self.assertEqual(len(self._line_payload()["quickReply"]["items"]), 6)
+        self.assertEqual(len(self._line_payload()["quickReply"]["items"]), 7)
         reply_count = len(self.line.replies)
         await self.service.handle_inbound(self._line_event("2027-03-01"))
         self.assertEqual(len(self.line.replies), reply_count)
@@ -526,8 +547,17 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         help_message = self._last_line_message()
         self.assertIn("歡迎", help_message.text)
         self.assertIn("TPE ⇄ FUK", help_message.text)
-        for command in ("/query", "/destination", "/airlines", "/dates", "/reset"):
+        for command in (
+            "/query",
+            "/destination",
+            "/airlines",
+            "/dates",
+            "/notify",
+            "/reset",
+        ):
             self.assertIn(command, help_message.text)
+        self.assertIn("/notify [HH:MM|off]", help_message.text)
+        self.assertIn("24 小時制", help_message.text)
         self.assertNotIn("/days", help_message.text)
         for chinese in ("/查詢", "/目的地", "/天數", "/日期", "/重設"):
             self.assertNotIn(chinese, help_message.text)
@@ -673,6 +703,7 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("FUK", reset_text)
         self.assertIn("出發日期：2027-01-02", reset_text)
         self.assertIn("回程日期：2027-01-09", reset_text)
+        self.assertIn("每日推播：已關閉", reset_text)
         self.assertNotIn("天", reset_text)
         reply_count = len(self.line.replies)
         await self.service.handle_inbound(self._line_event("2027-02-21"))
@@ -1463,7 +1494,7 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
                         payload["quickReply"]["items"],
                         expected_line_command_quick_reply_items(),
                     )
-                    self.assertEqual(len(payload["quickReply"]["items"]), 6)
+                    self.assertEqual(len(payload["quickReply"]["items"]), 7)
                     self.assertEqual(payload["contents"]["type"], "carousel")
                     self.assertEqual(
                         len(payload["contents"]["contents"]), size
@@ -1477,13 +1508,13 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         await self.service.handle_inbound(self._line_event("/dates"))
         prompt_items = self._line_payload()["quickReply"]["items"]
-        self.assertEqual(len(prompt_items), 7)
+        self.assertEqual(len(prompt_items), 8)
         self.assertTrue(len(prompt_items) <= 13)
         self.assertEqual(
-            prompt_items[:6], expected_line_command_quick_reply_items()
+            prompt_items[:7], expected_line_command_quick_reply_items()
         )
         self.assertEqual(
-            prompt_items[6]["action"],
+            prompt_items[7]["action"],
             {
                 "type": "datetimepicker",
                 "label": "選擇出發日期",
@@ -1537,6 +1568,9 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("天數", message_text_content(message))
             self.assertNotIn("部分日期查價失敗", message_text_content(message))
 
+        self.store.save_notify_setting(
+            "line:U-1", "09:00", CLOCK.date(), CLOCK
+        )
         result = await self.service.run_daily_search(CLOCK)
         self.assertEqual(result.status, "notified")
         self.assertEqual(result.matches, 20)
@@ -1753,6 +1787,347 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
             )
         finally:
             reopened.close()
+
+
+    async def test_AC_B2_B3_line_notify_lifecycle_invalid_and_no_pending(
+        self,
+    ) -> None:
+        await self.service.handle_inbound(self._line_event("/notify"))
+        self.assertEqual(
+            self._last_line_message().text, "目前每日推播：關閉"
+        )
+        self.assertEqual(
+            self.store.get_notify_setting("line:U-1"),
+            UserNotifySettings(),
+        )
+        self.assertEqual(
+            self._line_payload()["quickReply"]["items"],
+            expected_line_command_quick_reply_items(),
+        )
+        self.assertEqual(len(self._line_payload()["quickReply"]["items"]), 7)
+
+        invalid_values = (
+            "9:00",
+            "24:00",
+            "23:60",
+            "09:00:00",
+            "0900",
+            "09：00",
+            "abc",
+            "on",
+            "OFF",
+            "09:00 extra",
+            "off extra",
+        )
+        for value in invalid_values:
+            with self.subTest(value=value):
+                reply_count = len(self.line.replies)
+                await self.service.handle_inbound(
+                    self._line_event(f"/notify {value}")
+                )
+                self.assertEqual(len(self.line.replies), reply_count + 1)
+                self.assertEqual(
+                    self._last_line_message().text, NOTIFY_USAGE_MESSAGE
+                )
+                self.assertNotIn("已開啟", self._last_line_message().text)
+                self.assertEqual(
+                    self.store.get_notify_setting("line:U-1"),
+                    UserNotifySettings(),
+                )
+
+        await self.service.handle_inbound(
+            self._line_event("/notify 09:00")
+        )
+        self.assertEqual(
+            self._last_line_message().text,
+            "已開啟每日推播：每日 09:00。",
+        )
+        saved_0930 = UserNotifySettings(
+            enabled=True,
+            daily_time="09:00",
+            start_date=date(2027, 1, 2),
+        )
+        self.assertEqual(
+            self.store.get_notify_setting("line:U-1"), saved_0930
+        )
+        await self.service.handle_inbound(self._line_event("/notify"))
+        self.assertEqual(
+            self._last_line_message().text,
+            "目前每日推播：開啟（每日 09:00）",
+        )
+        for value in ("24:00", "off extra", "9:00"):
+            with self.subTest(enabled_invalid=value):
+                await self.service.handle_inbound(
+                    self._line_event(f"/notify {value}")
+                )
+                self.assertEqual(
+                    self._last_line_message().text, NOTIFY_USAGE_MESSAGE
+                )
+                self.assertEqual(
+                    self.store.get_notify_setting("line:U-1"), saved_0930
+                )
+
+        await self.service.handle_inbound(self._line_event("/notify off"))
+        self.assertEqual(
+            self._last_line_message().text, "已關閉每日推播。"
+        )
+        self.assertEqual(
+            self.store.get_notify_setting("line:U-1"),
+            UserNotifySettings(),
+        )
+        await self.service.handle_inbound(self._line_event("/notify"))
+        self.assertEqual(
+            self._last_line_message().text, "目前每日推播：關閉"
+        )
+        reply_count = len(self.line.replies)
+        await self.service.handle_inbound(self._line_event("10:00"))
+        self.assertEqual(len(self.line.replies), reply_count)
+        self.assertEqual(
+            self.store.get_notify_setting("line:U-1"),
+            UserNotifySettings(),
+        )
+
+        # A slash cancels an existing pending prompt before handling /notify.
+        await self.service.handle_inbound(
+            self._line_event("/airlines add")
+        )
+        self.assertEqual(
+            self._last_line_message().text, AIRLINES_ADD_PROMPT
+        )
+        await self.service.handle_inbound(self._line_event("/notify"))
+        self.assertEqual(
+            self._last_line_message().text, "目前每日推播：關閉"
+        )
+        reply_count = len(self.line.replies)
+        await self.service.handle_inbound(self._line_event("9C"))
+        self.assertEqual(len(self.line.replies), reply_count)
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"),
+            UserSearchSettings(),
+        )
+
+        await self.service.handle_inbound(self._line_event("/dates"))
+        await self.service.handle_inbound(self._line_event("2027-02-08"))
+        self.assertIn(
+            "出發日期：2027-02-08。", self._last_line_message().text
+        )
+        await self.service.handle_inbound(
+            self._line_event("/notify 09:00")
+        )
+        self.assertEqual(
+            self._last_line_message().text,
+            "已開啟每日推播：每日 09:00。",
+        )
+        reply_count = len(self.line.replies)
+        await self.service.handle_inbound(self._line_event("2027-02-21"))
+        self.assertEqual(len(self.line.replies), reply_count)
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"),
+            UserSearchSettings(),
+        )
+
+        await self.service.handle_inbound(self._line_event("/dates"))
+        await self.service.handle_inbound(self._line_event("/notify off"))
+        self.assertEqual(
+            self._last_line_message().text, "已關閉每日推播。"
+        )
+        reply_count = len(self.line.replies)
+        await self.service.handle_inbound(self._line_event("2027-02-08"))
+        self.assertEqual(len(self.line.replies), reply_count)
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"),
+            UserSearchSettings(),
+        )
+        self.assertEqual(
+            self.store.get_notify_setting("line:U-1"),
+            UserNotifySettings(),
+        )
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(CLOCK.date()), 0)
+        self.assertEqual(self.store.recent_search_count(CLOCK, 60), 0)
+
+    async def test_AC_B2_line_and_telegram_notify_settings_are_independent(
+        self,
+    ) -> None:
+        await self.service.handle_inbound(
+            self._line_event("/notify 09:00", user="U-1")
+        )
+        await self.service.handle_inbound(
+            self._line_event("/notify 07:30", user="123")
+        )
+        await self.service.handle_inbound(
+            self._telegram_event("/notify 21:30", chat_id="123")
+        )
+        await self.service.handle_inbound(
+            self._telegram_event("/notify 06:00", chat_id="456")
+        )
+
+        self.assertEqual(
+            self.store.get_notify_setting("line:U-1"),
+            UserNotifySettings(
+                enabled=True,
+                daily_time="09:00",
+                start_date=date(2027, 1, 2),
+            ),
+        )
+        self.assertEqual(
+            self.store.get_notify_setting("line:123"),
+            UserNotifySettings(
+                enabled=True,
+                daily_time="07:30",
+                start_date=date(2027, 1, 2),
+            ),
+        )
+        self.assertEqual(
+            self.store.get_notify_setting("telegram:123"),
+            UserNotifySettings(
+                enabled=True,
+                daily_time="21:30",
+                start_date=date(2027, 1, 1),
+            ),
+        )
+        self.assertEqual(
+            self.store.get_notify_setting("telegram:456"),
+            UserNotifySettings(
+                enabled=True,
+                daily_time="06:00",
+                start_date=date(2027, 1, 2),
+            ),
+        )
+
+        await self.service.handle_inbound(
+            self._line_event("/notify", user="U-1")
+        )
+        self.assertEqual(
+            self._last_line_message().text,
+            "目前每日推播：開啟（每日 09:00）",
+        )
+        await self.service.handle_inbound(
+            self._line_event("/notify", user="123")
+        )
+        self.assertEqual(
+            self._last_line_message().text,
+            "目前每日推播：開啟（每日 07:30）",
+        )
+        await self.service.handle_inbound(
+            self._telegram_event("/notify", chat_id="123")
+        )
+        self.assertEqual(
+            self.telegram.replies[-1][1].text,
+            "目前每日推播：開啟（每日 21:30）",
+        )
+        await self.service.handle_inbound(
+            self._telegram_event("/notify", chat_id="456")
+        )
+        self.assertEqual(
+            self.telegram.replies[-1][1].text,
+            "目前每日推播：開啟（每日 06:00）",
+        )
+
+        await self.service.handle_inbound(
+            self._telegram_event("/notify off", chat_id="123")
+        )
+        self.assertEqual(
+            self.store.get_notify_setting("telegram:123"),
+            UserNotifySettings(),
+        )
+        self.assertEqual(
+            self.store.get_notify_setting("line:123").daily_time, "07:30"
+        )
+        self.assertEqual(
+            self.store.get_notify_setting("line:U-1").daily_time, "09:00"
+        )
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(CLOCK.date()), 0)
+        self.assertEqual(self.store.recent_search_count(CLOCK, 60), 0)
+
+    async def test_AC_B6_line_reset_clears_notify_search_and_today_state_only_for_user(
+        self,
+    ) -> None:
+        self.store.save_user_search_settings(
+            "line:U-1",
+            UserSearchSettings(
+                destination="KIX",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 13),
+                airlines=("CI",),
+            ),
+            CLOCK,
+        )
+        self.store.save_notify_setting(
+            "line:U-1", "09:00", CLOCK.date(), CLOCK
+        )
+        await self.service.handle_inbound(
+            self._line_event("/notify", user="U-1")
+        )
+        self.assertEqual(
+            self._last_line_message().text,
+            "目前每日推播：開啟（每日 09:00）",
+        )
+        self.store.save_user_search_settings(
+            "line:U-2",
+            UserSearchSettings(
+                destination="NRT",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 13),
+            ),
+            CLOCK,
+        )
+        self.store.save_notify_setting(
+            "line:U-2", "21:30", CLOCK.date(), CLOCK
+        )
+        await self.service.handle_inbound(
+            self._line_event("/notify", user="U-2")
+        )
+
+        result = await self.service.run_daily_search(CLOCK)
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(
+            [recipient for recipient, _ in self.line.push_requests], ["U-1"]
+        )
+        self.assertEqual(
+            self.store.get_daily_push_state("line:U-1", CLOCK.date()),
+            "notified",
+        )
+        self.assertEqual(len(self.provider.plans), 1)
+
+        await self.service.handle_inbound(
+            self._line_event("/reset", user="U-1")
+        )
+        reset_text = self._last_line_message().text
+        self.assertIn("已重設個人設定", reset_text)
+        self.assertIn("目的地：FUK", reset_text)
+        self.assertIn("出發日期：2027-01-02", reset_text)
+        self.assertIn("回程日期：2027-01-09", reset_text)
+        self.assertIn("每日推播：已關閉", reset_text)
+        self.assertNotIn("開啟", reset_text)
+        self.assertNotIn("天數", reset_text)
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1"),
+            UserSearchSettings(),
+        )
+        self.assertEqual(
+            self.store.get_notify_setting("line:U-1"),
+            UserNotifySettings(),
+        )
+        self.assertIsNone(
+            self.store.get_daily_push_state("line:U-1", CLOCK.date())
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-2").destination,
+            "NRT",
+        )
+        self.assertEqual(
+            self.store.get_notify_setting("line:U-2").daily_time, "21:30"
+        )
+        await self.service.handle_inbound(self._line_event("/notify"))
+        self.assertEqual(
+            self._last_line_message().text, "目前每日推播：關閉"
+        )
+        again = await self.service.run_daily_search(CLOCK)
+        self.assertEqual(again.status, "no_due_users")
+        self.assertEqual(len(self.provider.plans), 1)
+        self.assertEqual(len(self.line.push_requests), 1)
 
 
 class LinePostbackNormalizationTests(unittest.TestCase):

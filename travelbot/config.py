@@ -5,7 +5,6 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from datetime import time
 from pathlib import Path
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -26,6 +25,8 @@ REMOVED_CONFIG_KEYS = (
     "date_start",
     "date_end",
     "trip_days",
+    "schedule",
+    "daily_at",
 )
 
 
@@ -51,7 +52,6 @@ class RateLimitSettings:
 class Settings:
     root: Path
     timezone: ZoneInfo
-    daily_at: time
     origin: str
     destination: str
     airlines: tuple[str, ...]
@@ -113,7 +113,8 @@ def load_settings(
             + ". Remove them from config.json; the bot now searches a single "
             "round-trip date pair (departure date_start and return date_end) "
             "configured by origin, destination and airlines, with dynamic "
-            "default dates computed from today."
+            "default dates computed from today, and daily push is configured "
+            "per user with /notify."
         )
 
     root = path.parent
@@ -121,11 +122,6 @@ def load_settings(
         timezone = ZoneInfo(raw.get("timezone", "Asia/Taipei"))
     except (ZoneInfoNotFoundError, TypeError) as error:
         raise ConfigurationError("timezone must be a valid IANA timezone.") from error
-
-    schedule = raw.get("schedule", {})
-    if not isinstance(schedule, dict):
-        raise ConfigurationError("'schedule' must be an object.")
-    daily_at = _parse_time(schedule.get("daily_at", "09:00"))
 
     origin = _airport_code(raw.get("origin"), "origin")
     destination = _airport_code(raw.get("destination"), "destination")
@@ -159,7 +155,6 @@ def load_settings(
     return Settings(
         root=root,
         timezone=timezone,
-        daily_at=daily_at,
         origin=origin,
         destination=destination,
         airlines=airlines,
@@ -237,18 +232,6 @@ def _int_in_range(value: Any, field: str, *, minimum: int, maximum: int) -> int:
             f"'{field}' must be an integer between {minimum} and {maximum}."
         )
     return value
-
-
-def _parse_time(value: Any) -> time:
-    if not isinstance(value, str):
-        raise ConfigurationError("'schedule.daily_at' must use HH:MM.")
-    try:
-        parsed = time.fromisoformat(value)
-    except ValueError as error:
-        raise ConfigurationError("'schedule.daily_at' must use HH:MM.") from error
-    if parsed.second or parsed.microsecond or parsed.tzinfo is not None:
-        raise ConfigurationError("'schedule.daily_at' must use HH:MM.")
-    return parsed
 
 
 def _legacy_line_user_ids(environ: Mapping[str, str]) -> tuple[str, ...]:

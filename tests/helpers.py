@@ -36,7 +36,6 @@ def make_settings(
     return Settings(
         root=root,
         timezone=ZoneInfo("Asia/Taipei"),
-        daily_at=time(9, 0),
         origin=origin,
         destination=destination,
         airlines=airlines,
@@ -260,7 +259,7 @@ class FakeTelegramClient:
 
 
 def expected_line_command_quick_reply_items() -> list[dict[str, object]]:
-    """The six command quick reply buttons every LINE message must carry."""
+    """The seven command quick reply buttons every LINE message must carry."""
     return [
         {
             "type": "action",
@@ -275,6 +274,7 @@ def expected_line_command_quick_reply_items() -> list[dict[str, object]]:
             ("目的地", "/destination"),
             ("航空", "/airlines"),
             ("日期", "/dates"),
+            ("推播", "/notify"),
             ("重設", "/reset"),
             ("指令說明", "/help"),
         )
