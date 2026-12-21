@@ -1,0 +1,47 @@
+# 架構總覽
+
+## 服務組成
+
+- **FastAPI（`travelbot/api.py`）**：單一 process 監聽 `127.0.0.1:8080`（可用 `HOST`／`PORT` 覆寫），提供：
+  - `GET /health` 健康檢查；
+  - LINE webhook（簽名驗證）；
+  - token 保護的 `GET /explore-flights-price` JSON 查詢（見 `http-api.md`）。
+- **APScheduler（`travelbot/scheduler.py`）**：每分鐘 tick，把「`/notify` 已開啟、到點（config `timezone` 的本地 HH:MM）且仍在登記名單」的使用者分組推播；服務在該分鐘未運行或時間已過**不補推**，每人每日最多一次（`/reset` 清除當日已推狀態例外，見 `line.md`／`telegram.md`）。
+- **Telegram long poller（`travelbot/bot/telegram.py`）**：`TELEGRAM_BOT_TOKEN` 空白＝停用；HTTP read timeout 大於長輪詢 timeout（預設 50 秒，read 60 秒）。
+- **SQLite（`travelbot/store.py`）**：所有持久狀態存單一檔案（config `state_file`）。
+
+## 查詢管線
+
+`criteria → plan → provider → outcome → compose`
+
+1. **criteria（`criteria.py`）**：合併個人設定與 config／當日動態預設，產生有效條件（目的地、出發日、回程日、航空公司清單）。
+2. **plan（`pricing.py`）**：驗證後交給 provider。
+3. **provider（`fast_flights_provider.py`）**：以 fast-flights 查 Google Flights 來回票價；重試延遲加入隨機 jitter（基準 × U(2/3, 4/3)），只降低固定節奏特徵，不保證避免驗證頁或限流。
+4. **outcome（`service.py`）**：依總價排序取最便宜前 20 筆；查價異常或無法解析的航班／日期靜默不顯示。
+5. **compose（`bot/line.py`／`bot/telegram.py`）**：LINE 每則 Flex carousel 最多 5 筆、Telegram 每則訊息最多 5 筆，超過拆成多則，最多 4 則共 20 筆；全部查詢失敗時 `/query` 回錯誤訊息、每日推播不送、API 回 `status=error`。
+
+轉機限制固定為最多 1 次（去程與回程皆同）；fast-flights parser 以 1 或 2 段行程為支援範圍。
+
+## 日期語意
+
+- **單一來回日期**：`date_start` 是出發日、`date_end` 是回程日，一次只查這一組日期；沒有旅遊天數與搜尋區間限制。
+- 未設定個人日期時預設「明天出發、回程＝出發 +7 天（含頭尾 8 天）」，隨本地當日動態重算。
+- 已設定的固定日期跨日後若出發日早於今天，自動順延至明天起並維持原本含頭尾天數（寫回個人設定）。
+- 出發日必須是今天或之後，回程日不得早於出發日（同日允許）。
+
+## 多使用者模型
+
+- 任何個人 1:1 聊天使用者加入或互動即可使用所有指令；無 allowlist（舊 env 只在首次啟動一次性匯入登記表，見 `configuration.md`）。
+- 個人設定（目的地、航空公司清單、出發／回程日期、每日推播）存在 SQLite（key 為 `channel:user_id`，例如 `line:Uxxx`、`telegram:<chat id>`），重啟後保留；未設定欄位 fallback 到 config 或當日動態預設。
+- 每日推播依每位使用者的完整有效條件分組；相同組合共用一次搜尋、carousel 與當日快取，不同組合各自搜尋、各自計入每日額度。
+- 每日推播計入短時限流事件但不會被短時限流阻擋；`/query` 立即查詢不受推播開關影響。
+
+## 快取／額度／限流模型
+
+- **當日快取**：同日同條件第一次有結果後快取在**單一 process 記憶體**，後續查詢不呼叫 provider、不扣次數；只有成功結果進快取（`error`／`no_results` 不快取）。
+- **每日額度（`daily_search_limit`）**：每日實際呼叫 Google Flights 上限，全體使用者和 HTTP API 共用；claim 在呼叫 provider 前計次（provider 失敗仍計 1 次）。
+- **短時限流（`rate_limit`）**：全域滑動視窗，只計實際呼叫 provider 的搜尋；快取命中不受限流影響；與每日額度同時觸發時，每日額度用盡優先。
+
+## SQLite tables 職責
+
+個人設定、航空公司 override、每日推播設定、每人每日已推播狀態、登記名單、短時搜尋事件存在 SQLite；新增 tables 不 bump schema version（保留既有 v3 資料）。詳見 `configuration.md` 與 `known-limitations.md`。
