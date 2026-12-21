@@ -87,12 +87,12 @@ TELEGRAM_BOT_TOKEN=123456:ABC-DEF...
 - 不帶參數的設定指令為互動式（同訊息帶參數如 `/destination FUK`、`/dates 2027-02-08 2027-02-15` 仍直接設定）：
   - `/destination`：回覆目前有效值與輸入格式並附 `ForceReply`；下一則訊息視為輸入，成功更新、失敗回錯誤並清除待填。
   - `/airlines`：回覆目前清單並附 Reply keyboard 文字按鈕（`/airlines toggle <代碼>`、`/airlines add`、`/airlines reset`）；`/airlines add` 後以 `ForceReply` 提示下一則輸入 2 碼代碼，成功更新、非法清除待填；不可清空。
-  - `/dates`：先以 Reply keyboard 顯示明天起 14 天的出發日按鈕（手動可輸入任意合法且今天起的日期），選定或手動輸入後再顯示出發日起 14 天的回程日按鈕（手動可輸入任意不早於出發日的日期，無 14 天上限）；回程日驗證成功才寫入，成功／失敗皆清待填並移除鍵盤（入口提示前已選日期期間的 slash 取消不額外移除鍵盤，為已知限制）。Telegram Bot API 的 `reply_markup` 沒有原生下拉選單或日期選擇器；Widgets 只支援按鈕（`select`／`input` 被移除）、Rich Messages 也沒有 `select`（2026-12-19／21 查證 Bot API 10.5 官方文件：`sendMessage`、`KeyboardButton`／`InlineKeyboardButton`、Rich Messages 見 https://core.telegram.org/bots/api、Widgets 見 https://core.telegram.org/bots/widgets），因此日期選擇維持日期按鈕鍵盤＋手動輸入。
+  - `/dates`：出發日以 **Inline 月曆鍵盤**（`reply_markup.inline_keyboard`）呈現，初始為今天所在月份、每週從星期日開始、上／下月按鈕可切換月份；可選日期為今天起至今天 +12 個日曆月（該月無同日夾月底），超出範圍的日期與前後空白格為不可操作按鈕、點擊只回答 callback 並忽略；點擊有效日期後移除舊月曆並顯示出發日起 14 天的回程日 Reply keyboard 按鈕（出發日提示階段仍可手動輸入任意合法且今天起的 `YYYY-MM-DD`，不受 +12 個月限制）。回程日維持出發日起 14 天 Reply keyboard（手動可輸入任意不早於出發日的日期，無 14 天上限；回程日階段使用出發日提示的舊月曆按鈕會被忽略）；回程日驗證成功才寫入，成功／失敗皆清待填並移除鍵盤（入口提示前已選日期期間的 slash 取消或手動輸入出發日時不額外編輯舊訊息，舊 inline 月曆按鈕若殘留，過期 callback 只被回答、不改狀態）。Telegram Bot API 的 `reply_markup` 沒有原生下拉選單或日期選擇器；Widgets 只支援按鈕（`select`／`input` 被移除）、Rich Messages 也沒有 `select`（2026-12-19／21 查證 Bot API 10.5 官方文件：`sendMessage`、`KeyboardButton`／`InlineKeyboardButton`、Rich Messages 見 https://core.telegram.org/bots/api、Widgets 見 https://core.telegram.org/bots/widgets），因此出發日採 inline 月曆按鈕、回程日維持 Reply keyboard＋手動輸入。
   - `/notify`：直接指令、不進入待填；`/notify` 查狀態、`/notify HH:MM` 開啟並設定、`/notify off` 關閉；非法時間回錯誤且不改設定。
   - 待填規則與 LINE 相同（每 chat 一筆、記憶體、slash 取消、失敗清除）；項目按鈕與 Telegram ForceReply 皆為 Telegram 專用，不會出現在 LINE。
   - Telegram 用戶端不支援由 bot 把指令自動填入原本訊息輸入框；點選選單指令或訊息內的 `/query` 等指令文字仍會立即送出（平台行為）。
 - 呈現：查詢結果與每日推播最多 20 筆、分成最多 4 則訊息（每則最多 5 筆）；每筆結果為精簡摘要（出發日、航空公司、來回總價），摘要行本身為訊息內可點連結（`parse_mode="HTML"` 的 `<a href="…">`，連到該筆 booking URL），明細（航線、去程時間／時長、回程日）收在 `<blockquote expandable>` 預設收合；不另外顯示原始 URL，也不附 inline URL 按鈕；每則訊息渲染後維持 ≤4096 字元（超出由尾端略過無法容納的優惠）。無失敗日期警告註記。
-- 每日額度全域共用；Telegram 去重使用 `getUpdates` 的 `update_id` offset（啟動時從 SQLite 還原），回應遺失或極窄窗 crash 仍可能重複一次，與 LINE at-least-once 限制相同。
+- 每日額度全域共用；Telegram 去重使用 `getUpdates` 的 `update_id` offset（啟動時從 SQLite 還原），回應遺失或極窄窗 crash 仍可能重複一次，與 LINE at-least-once 限制相同。`getUpdates` 的 `allowed_updates` 同時接收 `message` 與 `callback_query`（inline 月曆按鈕事件），HTTP read timeout 大於長輪詢 timeout（預設 50 秒，read 60 秒）；callback 以 `answerCallbackQuery` 回應並以 `editMessageReplyMarkup` 換月／清除鍵盤，錯誤只記 warning、不影響其他使用者。
 
 ## 設定（`config.json`）
 
@@ -180,5 +180,5 @@ fast-flights 真實網路呼叫不在 unit test；需要時另跑 live smoke tes
 - 舊 HTTP `GET /query`、舊中文文字指令、舊中文 slash 與 `/days` 已移除；iPhone 捷徑／client 需改用 `/explore-flights-price` 與新日期欄位語意（`trip_days` 會被忽略）。
 - 中斷後的 reply／push fallback（例如 `/query` ACK 後結果配送）為 at-least-once，可能重複一次；每日排程推播不補送、不重送，跨午夜完成的推播會以實際送達的本地日期計入當日一次上限，排程 task 在送出前被取消時會清除該筆 claim、之後同日重新 `/notify` 未來時間仍可推播。
 - LINE quick reply 主要支援 iOS／Android；桌面版可能不顯示整組 quick reply（含七顆指令按鈕與 `/dates` 的日期選擇器按鈕），仍可手動輸入英文指令與 `YYYY-MM-DD`；`/airlines` 的 Flex 選單按鈕與日期選擇器以外的 Flex 內容仍可顯示。
-- 互動設定待填狀態只存記憶體、重啟清空；slash 取消 `/dates` 或 `/airlines add` 待填時不額外移除舊鍵盤（完成／驗證失敗會移除；LINE 日期快選為 quick reply，平台隨新訊息收起）。`/notify` 無待填、無時間範圍外選項；時間一律以 config `timezone` 計算本地時間，無個人時區。
+- 互動設定待填狀態只存記憶體、重啟清空；slash 取消 `/dates` 或 `/airlines add` 待填時不額外移除舊鍵盤（完成／驗證失敗會移除；LINE 日期快選為 quick reply，平台隨新訊息收起）。Telegram 出發日 inline 月曆在點選日期時以 `editMessageReplyMarkup` 清除、slash／手動輸入出發日後舊訊息上的月曆按鈕可能殘留，過期或範圍外 callback 只回答並忽略、不改 pending／設定；`/notify` 無待填、無時間範圍外選項；時間一律以 config `timezone` 計算本地時間，無個人時區。
 - `GET /explore-flights-price` 經 ngrok 對外公開，僅單一靜態 token 保護（無 per-client 金鑰或嘗試次數鎖定）；token 外洩時更換 `.env` 的 `HTTP_QUERY_TOKEN` 並重啟。
