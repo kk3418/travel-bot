@@ -19,7 +19,7 @@
 ### 訊息與查詢行為
 
 - 查詢結果為 **1～4 則 Flex carousel**（每則最多 5 個 offer bubble，最多 20 筆），依總價由低到高排序後依序分包（例如 20 筆→5/5/5/5、12 筆→5/5/2、7 筆→5/2、≤5 筆→1 則）；每頁 bubble 含航線、航空公司、去程日期／時間、回程日期、來回總價（TWD）、來源、查詢時間與「查看 Google Flights」按鈕。價格為 Google Flights 來回總價（含稅／費），回程明細以 Google Flights 為準。輪播 altText 為「`TPE ⇄ FUK 低價機票提醒：N 筆，最低 NT$…`」。
-- 每個 bot 訊息附 quick reply 七顆指令按鈕：立即查詢（送出 `/query`）、目的地（`/destination`）、航空（`/airlines`）、日期（`/dates`）、推播（`/notify`）、重設（`/reset`）、指令說明（`/help`）；按下即送出對應英文指令文字。`/dates` 互動提示另在七顆按鈕後附 LINE 原生日期選擇器 action（共 8 items ≤ LINE 上限 13）。任何使用者加入好友或解除封鎖會收到歡迎訊息與指令清單。
+- 每個 bot 訊息附 quick reply 七顆指令按鈕：指令說明（送出 `/help`）、立即查詢（`/query`）、日期（`/dates`）、目的地（`/destination`）、航空（`/airlines`）、推播（`/notify`）、重設（`/reset`）；按下即送出對應英文指令文字。`/dates` 互動提示另在「指令說明」之後（從左數第 2 顆）附 LINE 原生日期選擇器 action（共 8 items ≤ LINE 上限 13）。任何使用者加入好友或解除封鎖會收到歡迎訊息與指令清單。
 - `/query`：同日同有效條件已有快取時直接 reply 回傳（即使已達短時限流也照常回覆）；需要實際查 Google Flights 時先 reply「查詢中，完成後會再傳送結果。」，完成後以 push 送結果（失敗／無結果／額度用盡／限流也以 push）。若 provider 未設定、無有效出發日，或預檢額度已用盡／短時限流已達上限且無快取，直接 reply 對應狀態訊息，不發 ACK。每日額度與短時限流同時成立時，優先回額度用盡訊息。
 - 無符合條件時排程不推播、`/query` 回「今日無符合條件的推播內容。」；部分項目查價失敗或無法解析時靜默略過、不顯示警告，仍顯示其他成功結果；全部查詢失敗時排程不推播、`/query` 回「查詢暫時無法完成，請稍後再試。」；額度用盡且無快取時回「查價額度已用盡，請明天再試。」；短時限流且無快取時回「查詢次數過多，請稍後再試。」。
 - 每日推播於每位開啟者自訂的本地 HH:MM 到點執行；同一分鐘到點且有效條件相同的使用者共用一次搜尋／結果訊息，不同條件各自搜尋；同日稍早同條件已有成功快取時直接重用、不呼叫 provider、不扣額度。某組失敗或額度用盡不影響其他組；個別使用者推播失敗不影響其他人，當天不重試失敗者；服務未在該分鐘運行、重啟或新開啟／改時間時當日時間已到或已過都**不補推**。
@@ -47,7 +47,7 @@ LINE 沒有原生 slash 指令選單，指令以文字訊息解析（支援前�
 - **待填規則**：每 `line:<userId>` 同時最多一筆，只存在記憶體、服務重啟清空；待填期間下一則一般文字視為輸入（目的地、`/dates` 出發／回程日期、`/airlines add` 的 2 碼代碼）。任何 slash 指令（`/query`、`/destination`、`/airlines`、`/dates`、`/notify`、`/reset`、`/help`、未知 slash）會先取消待填再照原本行為處理；驗證失敗清除待填；輸入成功或失敗後需重新送指令才能再設定（`/dates` 合法出發日只進入回程日階段）。
 - **`/dates` 兩步流程**：出發日與回程日皆可用 LINE 原生日期選擇器（`datetimepicker`, `mode: date`）或手動 `YYYY-MM-DD`，可混用。LINE 互動出發日限 `1900-01-01`～`2100-12-30`（讓回程選擇器可帶 `min=出發日`、`max=2100-12-31` 並符合 LINE `max > min` 規則）；互動回程日手動輸入限 `1900-01-01`～`2100-12-31`；超出回「日期超出可選範圍。」、清待填、不改設定。同訊息 `/dates <出發日> <回程日>` 不受此互動平台範圍限制。出發日可為今天；出發日早於今天回「出發日不得早於今天。」；回程早於出發回「出發日不得晚於回程日。」。
 - LINE 日期選擇器的 `postback` 事件經 webhook 處理：合法 postback（`source.type=user`、具 `userId`、非空 `postback.data`、可解析的 `params.date`、非空 `webhookEventId` 與 `replyToken`）會登記該使用者；有對應待填且階段／`data` 相符才處理，無對應待填（含重啟後按舊按鈕）或階段／`data` 不符則靜默忽略且不改待填。格式／日曆非法、缺漏欄位、缺 `webhookEventId` 或 `replyToken`、非 user 來源的 postback 都靜默忽略、不登記且不改待填；有效日期但違反規則（出發日早於今天、回程早於出發等）回既有錯誤文案並清除待填。
-- 日期選擇器 action 位於 quick reply（接在七顆指令按鈕之後）；LINE quick reply 官方僅支援 iOS／Android，桌面版不顯示整組 quick reply，仍可手動輸入英文指令與 `YYYY-MM-DD`。LINE Messaging API 目前沒有原生下拉選單（dropdown／select）訊息元件或 action（2026-12-19／21 查證官方文件），因此日期選擇維持原生日期選擇器＋手動輸入。
+- 日期選擇器 action 位於 quick reply 從左數第 2 顆（在「指令說明」之後、其餘六顆指令按鈕之前）；LINE quick reply 官方僅支援 iOS／Android，桌面版不顯示整組 quick reply，仍可手動輸入英文指令與 `YYYY-MM-DD`。LINE Messaging API 目前沒有原生下拉選單（dropdown／select）訊息元件或 action（2026-12-19／21 查證官方文件），因此日期選擇維持原生日期選擇器＋手動輸入。
 - 個人設定、航空公司 override、每日推播設定、每人每日已推播狀態、登記名單、短時搜尋事件存在 SQLite（key 為 `channel:user_id`，例如 `line:Uxxx`、`telegram:<chat id>`），服務重啟後保留；新增 tables 不 bump schema version，保留既有 v3 資料。
 - 舊的非 slash 文字指令（「立即查詢」「天數 N」「天數」「重設天數」）、舊中文 slash 指令（`/查詢`、`/目的地`、`/天數`、`/日期`、`/重設`）與 `/days` 皆已移除，收到時靜默不回覆、不改設定、不查價、不扣次（slash 仍會先取消待填）；未知 slash（含 `/start`）或其他文字同樣靜默，已知指令參數格式錯誤則回錯誤訊息。
 
@@ -83,7 +83,7 @@ TELEGRAM_BOT_TOKEN=123456:ABC-DEF...
   - `/notify [HH:MM|off]`：查看或設定每日推播（開啟需直接帶 HH:MM；`/notify` 無參數只查狀態、`/notify off` 關閉）
   - `/reset`：清除個人設定，回復預設（同時關閉每日推播並清除時間與當日已推狀態）
   - `/start`：歡迎訊息與指令清單
-- 啟動 polling 時自動呼叫 `setMyCommands` 註冊 7 個英文指令與繁中描述的選單（start、query、destination、airlines、dates、notify、reset；輸入 `/` 或按選單可點選），失敗只記 warning、不影響 polling；群組指令 `@botname` 後綴自動剝除；舊中文 slash、`/days` 與未知指令（含 `/help`）靜默。
+- 啟動 polling 時自動呼叫 `setMyCommands` 註冊 7 個英文指令與繁中描述的選單（start、query、dates、destination、airlines、notify、reset；輸入 `/` 或按選單可點選），失敗只記 warning、不影響 polling；群組指令 `@botname` 後綴自動剝除；舊中文 slash、`/days` 與未知指令（含 `/help`）靜默。
 - 不帶參數的設定指令為互動式（同訊息帶參數如 `/destination FUK`、`/dates 2027-02-08 2027-02-15` 仍直接設定）：
   - `/destination`：回覆目前有效值與輸入格式並附 `ForceReply`；下一則訊息視為輸入，成功更新、失敗回錯誤並清除待填。
   - `/airlines`：回覆目前清單並附 Reply keyboard 文字按鈕（`/airlines toggle <代碼>`、`/airlines add`、`/airlines reset`）；`/airlines add` 後以 `ForceReply` 提示下一則輸入 2 碼代碼，成功更新、非法清除待填；不可清空。
