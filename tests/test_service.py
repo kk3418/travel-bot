@@ -4578,20 +4578,20 @@ class DatesInteractiveAndCommandTests(ServiceTestsBase):
         self.assertIn("請選擇或回覆出發日期（YYYY-MM-DD）。", msg.text)
         self.assertNotIn("14 天", msg.text)
         self.assertNotIn("天數", msg.text)
+        self.assertEqual(set(msg.reply_markup), {"inline_keyboard"})
+        self.assertNotIn("keyboard", msg.reply_markup)
+        calendar_rows = msg.reply_markup["inline_keyboard"]
         self.assertEqual(
-            set(msg.reply_markup),
-            {"keyboard", "one_time_keyboard", "resize_keyboard"},
+            [button["text"] for button in calendar_rows[0]],
+            ["◀", "2027年1月", "▶"],
         )
-        self.assertTrue(msg.reply_markup["one_time_keyboard"])
-        self.assertTrue(msg.reply_markup["resize_keyboard"])
-        buttons = keyboard_texts(msg)
-        self.assertEqual(len(buttons), 14)
-        self.assertEqual(buttons[0], "2027-01-02")
-        self.assertEqual(buttons[-1], "2027-01-15")
+        self.assertEqual(
+            [button["text"] for button in calendar_rows[1]],
+            ["日", "一", "二", "三", "四", "五", "六"],
+        )
         payload = message_payloads((msg,))[0]
         self.assertEqual(payload["text"], msg.text)
         self.assertEqual(payload["reply_markup"], msg.reply_markup)
-        self.assertNotIn("inline_keyboard", payload)
         self.assertIn("telegram:123", service._pending_telegram_settings)
 
         # Pressing a quick date button starts the end-date prompt.

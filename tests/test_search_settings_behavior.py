@@ -1094,15 +1094,27 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("14 天", message.text)
         markup = message.reply_markup
         assert isinstance(markup, dict)
-        self.assertNotIn("inline_keyboard", markup)
-        buttons = [
-            button["text"]
-            for row in markup["keyboard"]
+        self.assertEqual(set(markup), {"inline_keyboard"})
+        self.assertNotIn("keyboard", markup)
+        rows = markup["inline_keyboard"]
+        self.assertEqual(
+            [button["text"] for button in rows[0]],
+            ["◀", "2026年12月", "▶"],
+        )
+        self.assertEqual(
+            [button["text"] for button in rows[1]],
+            ["日", "一", "二", "三", "四", "五", "六"],
+        )
+        day_buttons = {
+            button["text"]: button
+            for row in rows[2:]
             for button in row
-        ]
-        self.assertEqual(len(buttons), 14)
-        self.assertEqual(buttons[0], "2026-12-15")
-        self.assertEqual(buttons[-1], "2026-12-28")
+            if button["text"].isdigit()
+        }
+        self.assertEqual(
+            day_buttons["14"]["callback_data"], "tgd:d:2026-12-14"
+        )
+        self.assertEqual(day_buttons["13"]["callback_data"], "tgd:x")
         self.assertEqual(store.get_user_search_settings("telegram:123"), UserSearchSettings())
 
         await self._telegram_send(service, settings, telegram, 123, "2027-01-01")
