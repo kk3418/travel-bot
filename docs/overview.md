@@ -44,4 +44,4 @@
 
 ## SQLite tables 職責
 
-個人設定、航空公司 override、每日推播設定、每人每日已推播狀態、登記名單、短時搜尋事件存在 SQLite；新增 tables 不 bump schema version（保留既有 v3 資料）。詳見 `configuration.md` 與 `known-limitations.md`。
+個人設定、航空公司 override、每日推播設定、每人每日已推播狀態、登記名單、短時搜尋事件存在 SQLite（key 為 `channel:user_id`）；schema 策略與資料表細節見 `configuration.md`，運作限制見 `known-limitations.md`。

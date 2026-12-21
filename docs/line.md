@@ -27,12 +27,12 @@ LINE 沒有原生 slash 指令選單，指令以文字訊息解析（支援前�
 | `/reset` | 清除自己的目的地／日期／航空公司個人設定，同時關閉每日推播並清除時間（亦清除當日已推播狀態，同日可重新 `/notify` 未來時間再推一次）；回覆 config 預設與當日動態預設日期。 |
 | `/help` | 回覆歡迎訊息與英文指令清單（含目前航線）。 |
 
-- 不帶參數的 `/destination`、`/dates` 為互動式（顯示目前值＋輸入提示）；同訊息帶參數仍直接設定。`/airlines` 為互動按鈕選單。`/notify` 無參數只查狀態、不進入待填。所有設定以「與目前其他設定合併後的候選條件」完整驗證，失敗回錯誤且不改設定、不呼叫 provider、不消耗額度；`/notify` 非法時間／參數同樣回錯、不改設定、不查價、不扣額度。
+- 不帶參數的 `/destination`、`/dates` 為互動式（顯示目前值＋輸入提示）；同訊息帶參數仍直接設定。`/airlines` 為互動按鈕選單。`/notify` 無參數只查狀態、不進入待填。所有設定以「與目前其他設定合併後的候選條件」完整驗證，失敗回錯誤且不改設定、不呼叫 provider、不消耗額度；`/notify` 非法時間／參數同樣回錯誤、不改設定、不查價、不扣額度。
 - **待填規則**：每 `line:<userId>` 同時最多一筆，只存在記憶體、服務重啟清空；待填期間下一則一般文字視為輸入（目的地、`/dates` 出發／回程日期、`/airlines add` 的 2 碼代碼）。任何 slash 指令（`/query`、`/destination`、`/airlines`、`/dates`、`/notify`、`/reset`、`/help`、未知 slash）會先取消待填再照原本行為處理；驗證失敗清除待填；輸入成功或失敗後需重新送指令才能再設定（`/dates` 合法出發日只進入回程日階段）。
 - **`/dates` 兩步流程**：出發日與回程日皆可用 LINE 原生日期選擇器（`datetimepicker`, `mode: date`）或手動 `YYYY-MM-DD`，可混用。LINE 互動出發日限 `1900-01-01`～`2100-12-30`（讓回程選擇器可帶 `min=出發日`、`max=2100-12-31` 並符合 LINE `max > min` 規則）；互動回程日手動輸入限 `1900-01-01`～`2100-12-31`；超出回「日期超出可選範圍。」、清待填、不改設定。同訊息 `/dates <出發日> <回程日>` 不受此互動平台範圍限制。出發日可為今天；出發日早於今天回「出發日不得早於今天。」；回程早於出發回「出發日不得晚於回程日。」。
 - LINE 日期選擇器的 `postback` 事件經 webhook 處理：合法 postback（`source.type=user`、具 `userId`、非空 `postback.data`、可解析的 `params.date`、非空 `webhookEventId` 與 `replyToken`）會登記該使用者；有對應待填且階段／`data` 相符才處理，無對應待填（含重啟後按舊按鈕）或階段／`data` 不符則靜默忽略且不改待填。格式／日曆非法、缺漏欄位、缺 `webhookEventId` 或 `replyToken`、非 user 來源的 postback 都靜默忽略、不登記且不改待填；有效日期但違反規則（出發日早於今天、回程早於出發等）回既有錯誤文案並清除待填。
 - 日期選擇器 action 位於 quick reply 從左數第 2 顆（在「指令說明」之後、其餘六顆指令按鈕之前）；LINE Messaging API 目前沒有原生下拉選單（dropdown／select）訊息元件或 action（2026-12-19／21 查證官方文件），因此日期選擇維持原生日期選擇器＋手動輸入。
-- 個人設定、航空公司 override、每日推播設定、每人每日已推播狀態、登記名單、短時搜尋事件存在 SQLite（key 為 `channel:user_id`，例如 `line:Uxxx`、`telegram:<chat id>`），服務重啟後保留；新增 tables 不 bump schema version，保留既有 v3 資料。
+- 個人設定、航空公司 override、每日推播設定、每人每日已推播狀態、登記名單、短時搜尋事件存在 SQLite（key 為 `channel:user_id`，例如 `line:Uxxx`、`telegram:<chat id>`），服務重啟後保留；schema 與資料表細節見 `configuration.md`。
 - 舊的非 slash 文字指令（「立即查詢」「天數 N」「天數」「重設天數」）、舊中文 slash 指令（`/查詢`、`/目的地`、`/天數`、`/日期`、`/重設`）與 `/days` 皆已移除，收到時靜默不回覆、不改設定、不查價、不扣次（slash 仍會先取消待填）；未知 slash（含 `/start`）或其他文字同樣靜默，已知指令參數格式錯誤則回錯誤訊息。
 
 ## 開放使用、登記與 `.env`

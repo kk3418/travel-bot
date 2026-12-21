@@ -17,6 +17,7 @@
 }
 ```
 
+- `timezone`：選填，預設 `Asia/Taipei`；需為有效 IANA 時區名稱（非法值會啟動失敗）。所有本地時間（每日推播到點、日期預設與順延、限流視窗歸零）以此時計。
 - `origin`／`destination`：IATA 3 碼，需不同；`destination` 是未設定個人 override 的預設值。
 - `airlines`：航空公司 2 碼英數預設 allowlist（非空、去重；loading 時保留 config 順序，查詢 criteria 會正規化排序）。使用者可用 `/airlines` 個人增減；個人清單是 allowlist，只顯示清單內可見航空公司；allowlist 是上限，不保證每條航線都有直飛或 1 次轉機。航空公司代碼為 2 碼英數（IATA／英數代碼），機場為 3 碼 IATA；fast-flights 不提供名稱→代號查詢，因此不支援以航空公司或機場名稱設定。
 - 日期：不再是 config 欄位；個人未設定時用當日動態預設（明天出發、+7 天回程），設定過固定日期跨日後若出發日早於今天則自動順延至明天起並維持原本天數。
@@ -47,4 +48,4 @@ TRAVEL_BOT_CONFIG=config.json
 
 ## 個人設定的儲存
 
-個人設定（目的地、日期、航空公司 override）、每日推播設定、每人每日推播狀態、登記名單存 SQLite（`user_airline_settings`、`user_notify_settings`、`user_daily_push_state` 為 additive tables）；新增 tables 不 bump schema version（保留既有 v3 資料與設定），未來若版本提升會 drop 可重建資料（不寫 migration）。
+個人設定（目的地、日期、航空公司 override）、每日推播設定、每人每日推播狀態、登記名單、短時搜尋事件存 SQLite（`user_airline_settings`、`user_notify_settings`、`user_daily_push_state` 為 additive tables）；新增 tables 不 bump schema version（保留既有 v3 資料與設定），未來若版本提升會 drop 可重建資料（不寫 migration）。

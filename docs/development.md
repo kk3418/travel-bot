@@ -16,7 +16,7 @@ cp .env.example .env
 - 服務以單一 uvicorn process 運行（快取與查詢鎖在記憶體，不要多 worker）：
 
 ```sh
-TRAVEL_BOT_CONFIG=/Users/chao/travel-bot/config.json nohup .venv/bin/python -m travelbot >> /Users/chao/travel-bot/travelbot.log 2>&1 &
+TRAVEL_BOT_CONFIG=config.json nohup .venv/bin/python -m travelbot >> travelbot.log 2>&1 &
 ```
 
 預設監聽 `127.0.0.1:8080`；健康檢查 `http://127.0.0.1:8080/health`。
