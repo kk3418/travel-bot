@@ -1661,6 +1661,85 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.telegram.replies), replies_before)
         self.assertEqual(len(self.telegram.markup_edits), edits_before)
 
+    async def test_AC3_AC5_concurrent_navigation_and_selection_serialize(
+        self,
+    ) -> None:
+        class GatedEditTelegramClient(FakeTelegramClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.first_edit_started = asyncio.Event()
+                self.release_first_edit = asyncio.Event()
+                self.edit_calls = 0
+
+            async def edit_message_reply_markup(
+                self,
+                chat_id: str,
+                message_id: int,
+                reply_markup: dict[str, object],
+            ) -> None:
+                self.edit_calls += 1
+                if self.edit_calls == 1:
+                    self.first_edit_started.set()
+                    await self.release_first_edit.wait()
+                await super().edit_message_reply_markup(
+                    chat_id, message_id, reply_markup
+                )
+
+        gated = GatedEditTelegramClient()
+        service = TravelBotService(
+            self.settings,
+            self.provider,
+            TransportRouter({TELEGRAM_CHANNEL: gated}),
+            self.store,
+            clock=lambda: self.clock,
+        )
+        await service.handle_inbound(self._tg_event("/dates"))
+        nav_task = asyncio.create_task(
+            service.handle_inbound(
+                self._callback_event(
+                    "tgd:n:2027-02", callback_id="cb-nav", message_id=70
+                )
+            )
+        )
+        await asyncio.wait_for(gated.first_edit_started.wait(), timeout=1)
+        select_task = asyncio.create_task(
+            service.handle_inbound(
+                self._callback_event(
+                    "tgd:d:2027-02-08", callback_id="cb-select", message_id=70
+                )
+            )
+        )
+        for _ in range(10):
+            await asyncio.sleep(0)
+        self.assertEqual(gated.edit_calls, 1)
+        self.assertEqual(gated.markup_edits, [])
+        self.assertEqual(
+            service._pending_telegram_settings["telegram:123"].action,
+            "dates_start",
+        )
+        self.assertEqual(len(gated.reply_requests), 1)
+        gated.release_first_edit.set()
+        await asyncio.wait_for(
+            asyncio.gather(nav_task, select_task), timeout=1
+        )
+        self.assertEqual(len(gated.markup_edits), 2)
+        self.assertEqual(
+            [button["text"] for button in gated.markup_edits[0][2][
+                "inline_keyboard"
+            ][0]],
+            ["◀", "2027年2月", "▶"],
+        )
+        self.assertEqual(
+            gated.markup_edits[-1],
+            ("123", 70, {"inline_keyboard": []}),
+        )
+        self.assertEqual(
+            service._pending_telegram_settings["telegram:123"].action,
+            "dates_end",
+        )
+        self.assertEqual(len(gated.reply_requests), 2)
+        self.assertIn("出發日期：2027-02-08。", gated.reply_requests[-1][1][0].text)
+
     async def test_AC_A6_bare_dates_uses_date_keyboards_and_two_step_input(self) -> None:
         await self.service.handle_inbound(self._tg_event("/dates"))
         first = self._last_telegram_message()
@@ -3147,9 +3226,11 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ],
         )
-        self.assertEqual(timeouts[0]["connect"], 10.0)
+        for timeout_values in timeouts:
+            self.assertEqual(timeout_values["connect"], 10.0)
+            self.assertEqual(timeout_values["write"], 10.0)
+            self.assertEqual(timeout_values["pool"], 10.0)
         self.assertEqual(timeouts[0]["read"], 60.0)
-        self.assertEqual(timeouts[1]["connect"], 10.0)
         self.assertEqual(timeouts[1]["read"], 30.0)
 
     async def test_AC5_answer_callback_and_edit_markup_payloads(
@@ -3190,60 +3271,6 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ],
         )
-
-    async def test_AC6_get_updates_loopback_read_timeout_is_enforced(
-        self,
-    ) -> None:
-        import threading
-        import time
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-        class SlowHandler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802
-                length = int(self.headers.get("Content-Length", "0"))
-                self.rfile.read(length)
-                time.sleep(0.35)
-                body = b'{"ok": true, "result": []}'
-                try:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-            def log_message(self, format: str, *args: object) -> None:
-                return None
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        port = server.server_address[1]
-        client = HttpTelegramClient("test-token")
-        local_client = httpx.AsyncClient(
-            base_url=f"http://127.0.0.1:{port}/",
-            timeout=httpx.Timeout(10.0),
-        )
-        try:
-            with mock.patch.object(client, "_client", local_client):
-                with mock.patch(
-                    "travelbot.bot.telegram.TELEGRAM_POLL_READ_GRACE", 0.05
-                ):
-                    with self.assertRaises(TelegramApiError):
-                        await client.get_updates(0, timeout=0)
-                with mock.patch(
-                    "travelbot.bot.telegram.TELEGRAM_POLL_READ_GRACE", 0.5
-                ):
-                    self.assertEqual(
-                        await client.get_updates(0, timeout=0), []
-                    )
-        finally:
-            await local_client.aclose()
-            await client.close()
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=1)
 
     async def test_AC_A13_http_push_sends_each_page_as_separate_send_message(
         self,

@@ -29,7 +29,6 @@ from .config import Settings
 from .criteria import (
     SearchValidationError,
     default_criteria,
-    default_date_range,
     normalize_airline_code,
     normalize_airlines,
     normalize_destination,
@@ -271,6 +270,7 @@ class TravelBotService:
         self._cache: dict[tuple[object, ...], SearchOutcome] = {}
         self._skip_log_dates: dict[str, date] = {}
         self._pending_telegram_settings: dict[str, _PendingTelegramSetting] = {}
+        self._telegram_callback_locks: dict[str, asyncio.Lock] = {}
         self._pending_line_settings: dict[str, _PendingLineSetting] = {}
         self._background_tasks: set[asyncio.Task[object]] = set()
         self._active_claims: dict[
@@ -1043,60 +1043,62 @@ class TravelBotService:
         if event.callback_message_id is None:
             return
         key = recipient.key
-        data = event.callback_data
-        if data == _TELEGRAM_CALENDAR_NOOP:
-            return
-        pending = self._pending_telegram_settings.get(key)
-        if pending is None or pending.action != "dates_start":
-            return
-        today = self.now().date()
-        try:
-            max_date = _add_calendar_months(
-                today, _TELEGRAM_CALENDAR_MAX_MONTHS
-            )
-        except OverflowError:
-            return
-        if data.startswith(_TELEGRAM_CALENDAR_NAV_PREFIX):
-            target_month = _parse_calendar_month(data)
-            if target_month is None:
+        lock = self._telegram_callback_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            data = event.callback_data
+            if data == _TELEGRAM_CALENDAR_NOOP:
                 return
-            if not (
-                _calendar_month(today)
-                <= target_month
-                <= _calendar_month(max_date)
-            ):
+            pending = self._pending_telegram_settings.get(key)
+            if pending is None or pending.action != "dates_start":
                 return
-            await self._edit_telegram_reply_markup(
-                target,
-                event.callback_message_id,
-                _telegram_calendar_keyboard(today, target_month),
-            )
-            return
-        if data.startswith(_TELEGRAM_CALENDAR_DAY_PREFIX):
-            selected = _parse_calendar_day(data)
-            if selected is None or selected < today or selected > max_date:
+            today = self.now().date()
+            try:
+                max_date = _add_calendar_months(
+                    today, _TELEGRAM_CALENDAR_MAX_MONTHS
+                )
+            except OverflowError:
                 return
-            next_pending = _PendingTelegramSetting(
-                "dates_end", date_start=selected
-            )
-            self._pending_telegram_settings[key] = next_pending
-            await self._edit_telegram_reply_markup(
-                target,
-                event.callback_message_id,
-                {"inline_keyboard": []},
-            )
-            message = TELEGRAM_DATES_END_PROMPT_TEMPLATE.format(
-                date_start=selected.isoformat(),
-            )
-            delivered = await self._reply_telegram_status(
-                target, message, _telegram_date_keyboard(selected)
-            )
-            if (
-                not delivered
-                and self._pending_telegram_settings.get(key) is next_pending
-            ):
-                self._pending_telegram_settings.pop(key, None)
-            return
+            if data.startswith(_TELEGRAM_CALENDAR_NAV_PREFIX):
+                target_month = _parse_calendar_month(data)
+                if target_month is None:
+                    return
+                if not (
+                    _calendar_month(today)
+                    <= target_month
+                    <= _calendar_month(max_date)
+                ):
+                    return
+                await self._edit_telegram_reply_markup(
+                    target,
+                    event.callback_message_id,
+                    _telegram_calendar_keyboard(today, target_month),
+                )
+                return
+            if data.startswith(_TELEGRAM_CALENDAR_DAY_PREFIX):
+                selected = _parse_calendar_day(data)
+                if selected is None or selected < today or selected > max_date:
+                    return
+                next_pending = _PendingTelegramSetting(
+                    "dates_end", date_start=selected
+                )
+                self._pending_telegram_settings[key] = next_pending
+                await self._edit_telegram_reply_markup(
+                    target,
+                    event.callback_message_id,
+                    {"inline_keyboard": []},
+                )
+                message = TELEGRAM_DATES_END_PROMPT_TEMPLATE.format(
+                    date_start=selected.isoformat(),
+                )
+                delivered = await self._reply_telegram_status(
+                    target, message, _telegram_date_keyboard(selected)
+                )
+                if (
+                    not delivered
+                    and self._pending_telegram_settings.get(key) is next_pending
+                ):
+                    self._pending_telegram_settings.pop(key, None)
+                return
 
     async def _handle_pending_telegram_setting(
         self,
