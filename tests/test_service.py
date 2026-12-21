@@ -4133,25 +4133,25 @@ class DatesInteractiveAndCommandTests(ServiceTestsBase):
         self.assertEqual(
             labels,
             [
+                "指令說明",
                 "立即查詢",
+                "日期",
                 "目的地",
                 "航空",
-                "日期",
                 "推播",
                 "重設",
-                "指令說明",
             ],
         )
         self.assertEqual(
             texts,
             [
+                "/help",
                 "/query",
+                "/dates",
                 "/destination",
                 "/airlines",
-                "/dates",
                 "/notify",
                 "/reset",
-                "/help",
             ],
         )
         self.assertNotIn("天數", " ".join(labels))
@@ -4164,9 +4164,9 @@ class DatesInteractiveAndCommandTests(ServiceTestsBase):
             [
                 "start",
                 "query",
+                "dates",
                 "destination",
                 "airlines",
-                "dates",
                 "notify",
                 "reset",
             ],
@@ -4259,8 +4259,11 @@ class DatesInteractiveAndCommandTests(ServiceTestsBase):
         payload = _message_objects((msg,))[0]
         items = payload["quickReply"]["items"]
         self.assertEqual(len(items), 8)
-        self.assertEqual(items[:7], expected_line_command_quick_reply_items())
-        start_picker = items[7]["action"]
+        expected_items = expected_line_command_quick_reply_items()
+        self.assertEqual(items[0], expected_items[0])
+        self.assertEqual(items[2:], expected_items[1:])
+        self.assertEqual(items[1]["action"]["type"], "datetimepicker")
+        start_picker = items[1]["action"]
         self.assertEqual(start_picker["type"], "datetimepicker")
         self.assertEqual(start_picker["label"], "選擇出發日期")
         self.assertEqual(start_picker["data"], "line_settings:dates_start")
@@ -4283,9 +4286,10 @@ class DatesInteractiveAndCommandTests(ServiceTestsBase):
             end_msg.text,
             "出發日期：2027-01-01。\n請選擇或回覆回程日期（YYYY-MM-DD）。",
         )
-        end_action = _message_objects((end_msg,))[0]["quickReply"]["items"][
-            -1
-        ]["action"]
+        end_items = _message_objects((end_msg,))[0]["quickReply"]["items"]
+        self.assertEqual(end_items[0]["action"]["label"], "指令說明")
+        self.assertEqual(end_items[1]["action"]["type"], "datetimepicker")
+        end_action = end_items[1]["action"]
         self.assertEqual(end_action["type"], "datetimepicker")
         self.assertEqual(end_action["label"], "選擇回程日期")
         self.assertEqual(end_action["data"], "line_settings:dates_end")
@@ -4327,9 +4331,12 @@ class DatesInteractiveAndCommandTests(ServiceTestsBase):
         await self._line_send(service, "2027-02-08")
         manual_end_msg = line.reply_requests[-1][1][0]
         self.assertIn("出發日期：2027-02-08。", manual_end_msg.text)
-        manual_picker = _message_objects((manual_end_msg,))[0][
+        manual_items = _message_objects((manual_end_msg,))[0][
             "quickReply"
-        ]["items"][-1]["action"]
+        ]["items"]
+        self.assertEqual(manual_items[0]["action"]["label"], "指令說明")
+        self.assertEqual(manual_items[1]["action"]["type"], "datetimepicker")
+        manual_picker = manual_items[1]["action"]
         self.assertEqual(manual_picker["min"], "2027-02-08")
         self.assertEqual(manual_picker["max"], "2100-12-31")
         await self._line_send(service, "2027-03-15")

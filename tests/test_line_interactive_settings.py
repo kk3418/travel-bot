@@ -145,10 +145,11 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         items = self._line_payload(message)["quickReply"]["items"]
         self.assertEqual(len(items), 8)
         self.assertLessEqual(len(items), 13)
-        self.assertEqual(
-            items[:7], expected_line_command_quick_reply_items()
-        )
-        return items[7]["action"]
+        expected = expected_line_command_quick_reply_items()
+        self.assertEqual(items[0], expected[0])
+        self.assertEqual(items[1]["action"]["type"], "datetimepicker")
+        self.assertEqual(items[2:], expected[1:])
+        return items[1]["action"]
 
     async def _postback(
         self,
@@ -1510,11 +1511,10 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         prompt_items = self._line_payload()["quickReply"]["items"]
         self.assertEqual(len(prompt_items), 8)
         self.assertTrue(len(prompt_items) <= 13)
+        expected_items = expected_line_command_quick_reply_items()
+        self.assertEqual(prompt_items[0], expected_items[0])
         self.assertEqual(
-            prompt_items[:7], expected_line_command_quick_reply_items()
-        )
-        self.assertEqual(
-            prompt_items[7]["action"],
+            prompt_items[1]["action"],
             {
                 "type": "datetimepicker",
                 "label": "選擇出發日期",
@@ -1523,6 +1523,7 @@ class LineInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
                 "max": "2100-12-30",
             },
         )
+        self.assertEqual(prompt_items[2:], expected_items[1:])
 
         self.store.save_user_search_settings(
             "line:U-1",

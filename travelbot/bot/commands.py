@@ -52,13 +52,13 @@ HELP_USAGE_MESSAGE = f"請直接傳送「{HELP_COMMAND}」查看指令說明。"
 
 # Every LINE bot message carries these quick reply command buttons in order.
 LINE_COMMAND_BUTTONS: tuple[tuple[str, str], ...] = (
+    ("指令說明", HELP_COMMAND),
     ("立即查詢", QUERY_COMMAND),
+    ("日期", DATE_COMMAND),
     ("目的地", DESTINATION_COMMAND),
     ("航空", AIRLINES_COMMAND),
-    ("日期", DATE_COMMAND),
     ("推播", NOTIFY_COMMAND),
     ("重設", RESET_COMMAND),
-    ("指令說明", HELP_COMMAND),
 )
 
 TELEGRAM_QUERY_COMMAND = "/query"
@@ -100,9 +100,9 @@ TELEGRAM_RESET_USAGE_MESSAGE = (
 TELEGRAM_COMMAND_MENU: tuple[tuple[str, str], ...] = (
     ("start", "開始使用與查看指令說明"),
     ("query", "立即查詢目前設定"),
+    ("dates", "查看或設定出發與回程日期"),
     ("destination", "查看或設定目的地（3碼IATA）"),
     ("airlines", "查看或設定航空公司清單"),
-    ("dates", "查看或設定出發與回程日期"),
     ("notify", "查看或設定每日推播（HH:MM／off）"),
     ("reset", "清除個人設定，回復預設"),
 )

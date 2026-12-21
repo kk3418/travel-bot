@@ -635,7 +635,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         await self._send_command("dates-start", "U-allowed", "/dates")
         self.assertEqual(len(self.line.reply_requests), 1)
         prompt = _message_objects(self.line.reply_requests[0][1])[0]
-        start_action = prompt["quickReply"]["items"][7]["action"]
+        start_action = prompt["quickReply"]["items"][1]["action"]
         self.assertEqual(start_action["type"], "datetimepicker")
         self.assertEqual(start_action["mode"], "date")
 
@@ -654,7 +654,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         await self._wait_for_replies(2)
         self.assertEqual(self.line.reply_requests[1][0], "pb-start-reply")
         end_prompt = _message_objects(self.line.reply_requests[1][1])[0]
-        end_action = end_prompt["quickReply"]["items"][7]["action"]
+        end_action = end_prompt["quickReply"]["items"][1]["action"]
         self.assertEqual(end_action["data"], "line_settings:dates_end")
         self.assertEqual(end_action["min"], "2027-02-08")
         self.assertEqual(end_action["max"], "2100-12-31")

@@ -2491,9 +2491,9 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
         expected_commands = [
             {"command": "start", "description": "開始使用與查看指令說明"},
             {"command": "query", "description": "立即查詢目前設定"},
+            {"command": "dates", "description": "查看或設定出發與回程日期"},
             {"command": "destination", "description": "查看或設定目的地（3碼IATA）"},
             {"command": "airlines", "description": "查看或設定航空公司清單"},
-            {"command": "dates", "description": "查看或設定出發與回程日期"},
             {"command": "notify", "description": "查看或設定每日推播（HH:MM／off）"},
             {"command": "reset", "description": "清除個人設定，回復預設"},
         ]
@@ -2513,9 +2513,9 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
             [
                 "start",
                 "query",
+                "dates",
                 "destination",
                 "airlines",
-                "dates",
                 "notify",
                 "reset",
             ],

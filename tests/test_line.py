@@ -219,7 +219,7 @@ class LineDatePickerRenderTests(unittest.TestCase):
             )
         )[0]
 
-    def test_start_date_picker_appends_datetimepicker_quick_reply_action(
+    def test_start_date_picker_places_datetimepicker_second(
         self,
     ) -> None:
         payload = self._render(
@@ -232,20 +232,23 @@ class LineDatePickerRenderTests(unittest.TestCase):
         items = payload["quickReply"]["items"]
         self.assertEqual(len(items), 8)
         self.assertLessEqual(len(items), 13)
+        expected_items = expected_line_command_quick_reply_items()
+        expected_items.insert(
+            1,
+            {
+                "type": "action",
+                "action": {
+                    "type": "datetimepicker",
+                    "label": "選擇開始日期",
+                    "data": "line_settings:dates_start",
+                    "mode": "date",
+                },
+            },
+        )
+        self.assertEqual(items, expected_items)
         self.assertEqual(
-            items,
-            expected_line_command_quick_reply_items()
-            + [
-                {
-                    "type": "action",
-                    "action": {
-                        "type": "datetimepicker",
-                        "label": "選擇開始日期",
-                        "data": "line_settings:dates_start",
-                        "mode": "date",
-                    },
-                }
-            ],
+            (items[0]["action"]["label"], items[1]["action"]["type"]),
+            ("指令說明", "datetimepicker"),
         )
 
     def test_end_date_picker_serializes_initial_min_and_max_dates(self) -> None:
@@ -261,8 +264,26 @@ class LineDatePickerRenderTests(unittest.TestCase):
         items = payload["quickReply"]["items"]
         self.assertEqual(len(items), 8)
         self.assertLessEqual(len(items), 13)
-        self.assertEqual(items[:7], expected_line_command_quick_reply_items())
-        action = items[7]["action"]
+        expected_items = expected_line_command_quick_reply_items()
+        expected_items.insert(
+            1,
+            {
+                "type": "action",
+                "action": {
+                    "type": "datetimepicker",
+                    "label": "選擇結束日期",
+                    "data": "line_settings:dates_end",
+                    "mode": "date",
+                    "initial": "2027-02-08",
+                    "min": "2027-02-08",
+                    "max": "2027-02-21",
+                },
+            },
+        )
+        self.assertEqual(items, expected_items)
+        self.assertEqual(items[0]["action"]["label"], "指令說明")
+        self.assertEqual(items[1]["action"]["type"], "datetimepicker")
+        action = items[1]["action"]
         self.assertEqual(
             action,
             {
@@ -340,13 +361,13 @@ class LineDatePickerRenderTests(unittest.TestCase):
                 for item in items
             ],
             [
+                ("指令說明", "/help"),
                 ("立即查詢", "/query"),
+                ("日期", "/dates"),
                 ("目的地", "/destination"),
                 ("航空", "/airlines"),
-                ("日期", "/dates"),
                 ("推播", "/notify"),
                 ("重設", "/reset"),
-                ("指令說明", "/help"),
             ],
         )
         self.assertIn(
@@ -375,8 +396,9 @@ class LineDatePickerRenderTests(unittest.TestCase):
             for index, item in enumerate(items)
             if item["action"]["text"] == "/reset"
         )
-        self.assertEqual(dates_index + 1, notify_index)
-        self.assertEqual(notify_index + 1, reset_index)
+        self.assertEqual(
+            (dates_index, notify_index, reset_index), (2, 5, 6)
+        )
 
 
 class LineNotifyCommandParsingTests(unittest.TestCase):
