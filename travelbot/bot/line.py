@@ -364,11 +364,12 @@ def _quick_reply(
         for label, text in LINE_COMMAND_BUTTONS
     ]
     if date_picker is not None:
-        items.append(
+        items.insert(
+            1,
             {
                 "type": "action",
                 "action": _date_picker_action(date_picker),
-            }
+            },
         )
     return {"items": items}
 
