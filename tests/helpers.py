@@ -270,13 +270,13 @@ def expected_line_command_quick_reply_items() -> list[dict[str, object]]:
             },
         }
         for label, text in (
+            ("指令說明", "/help"),
             ("立即查詢", "/query"),
+            ("日期", "/dates"),
             ("目的地", "/destination"),
             ("航空", "/airlines"),
-            ("日期", "/dates"),
             ("推播", "/notify"),
             ("重設", "/reset"),
-            ("指令說明", "/help"),
         )
     ]
 

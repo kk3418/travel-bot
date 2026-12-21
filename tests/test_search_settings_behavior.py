@@ -346,7 +346,10 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
     def _line_picker_action(line: FakeLineClient) -> dict:
         payload = _message_objects(line.reply_requests[-1][1])[0]
         items = payload["quickReply"]["items"]
-        return items[-1]["action"]
+        assert len(items) == 8
+        assert items[0]["action"]["label"] == "指令說明"
+        assert items[1]["action"]["type"] == "datetimepicker"
+        return items[1]["action"]
 
     @staticmethod
     def _line_quick_reply_items(line: FakeLineClient) -> list[dict]:
@@ -654,21 +657,23 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("天數", start_text)
         self.assertNotIn("14 天", start_text)
         start_payload = self._line_menu_payload(line)
+        expected_start_items = expected_line_command_quick_reply_items()
+        expected_start_items.insert(
+            1,
+            {
+                "type": "action",
+                "action": {
+                    "type": "datetimepicker",
+                    "label": "選擇出發日期",
+                    "data": "line_settings:dates_start",
+                    "mode": "date",
+                    "max": "2100-12-30",
+                },
+            },
+        )
         self.assertEqual(
             start_payload["quickReply"]["items"],
-            expected_line_command_quick_reply_items()
-            + [
-                {
-                    "type": "action",
-                    "action": {
-                        "type": "datetimepicker",
-                        "label": "選擇出發日期",
-                        "data": "line_settings:dates_start",
-                        "mode": "date",
-                        "max": "2100-12-30",
-                    },
-                }
-            ],
+            expected_start_items,
         )
         self.assertEqual(
             app.state.store.get_user_search_settings("line:U-a"),
@@ -1274,9 +1279,9 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
             [
                 "start",
                 "query",
+                "dates",
                 "destination",
                 "airlines",
-                "dates",
                 "notify",
                 "reset",
             ],
