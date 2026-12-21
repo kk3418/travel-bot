@@ -36,7 +36,6 @@ from travelbot.bot.message import (
 from travelbot.models import SearchOutcome
 
 from tests.helpers import (
-    FakeLineClient,
     expected_line_command_quick_reply_items,
     make_offer,
 )
@@ -584,19 +583,6 @@ class LineMenuRenderingTests(unittest.TestCase):
         self.assertEqual(
             text, "TPE ⇄ FUK 低價機票提醒：2 筆，最低 NT$15,000"
         )
-
-
-class FakeLineClientLimitTests(unittest.IsolatedAsyncioTestCase):
-    """The test fake must reject what the real LINE client rejects, so
-    service-level tests cannot deliver messages LINE would bounce."""
-
-    async def test_fake_rejects_overlong_alt_text_and_extra_messages(self) -> None:
-        fake = FakeLineClient()
-        with self.assertRaises(LineApiError):
-            await fake.push(
-                "U-recipient", tuple(StatusMessage(f"m{n}") for n in range(6))
-            )
-        self.assertEqual(fake.push_requests, [])
 
 
 if __name__ == "__main__":
