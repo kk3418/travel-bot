@@ -38,6 +38,18 @@ TELEGRAM_OVERSIZED_WARNING = (
 
 POLL_TIMEOUT = 50  # long-polling seconds
 POLL_RETRY_DELAY = 5.0  # seconds between failed getUpdates calls
+TELEGRAM_POLL_CONNECT_TIMEOUT = 10.0
+TELEGRAM_POLL_READ_GRACE = 10.0
+
+
+def _telegram_get_updates_timeout(timeout: int) -> httpx.Timeout:
+    """HTTP timeout for getUpdates: read must outlast the long poll."""
+    return httpx.Timeout(
+        connect=TELEGRAM_POLL_CONNECT_TIMEOUT,
+        read=float(timeout) + TELEGRAM_POLL_READ_GRACE,
+        write=TELEGRAM_POLL_CONNECT_TIMEOUT,
+        pool=TELEGRAM_POLL_CONNECT_TIMEOUT,
+    )
 
 
 class TelegramApiError(TransportError):
@@ -233,12 +245,16 @@ class HttpTelegramClient:
     async def get_updates(self, offset: int, timeout: int = POLL_TIMEOUT) -> list[dict[str, Any]]:
         params: dict[str, object] = {
             "timeout": timeout,
-            "allowed_updates": ["message"],
+            "allowed_updates": ["message", "callback_query"],
         }
         if offset:
             params["offset"] = offset
         try:
-            response = await self._client.post("getUpdates", json=params)
+            response = await self._client.post(
+                "getUpdates",
+                json=params,
+                timeout=_telegram_get_updates_timeout(timeout),
+            )
             response.raise_for_status()
         except httpx.HTTPError as error:
             raise TelegramApiError(
@@ -247,6 +263,27 @@ class HttpTelegramClient:
         data = response.json()
         result = data.get("result")
         return result if isinstance(result, list) else []
+
+    async def answer_callback_query(self, callback_query_id: str) -> None:
+        await self._post(
+            "answerCallbackQuery",
+            {"callback_query_id": callback_query_id},
+        )
+
+    async def edit_message_reply_markup(
+        self,
+        chat_id: str,
+        message_id: int,
+        reply_markup: dict[str, object],
+    ) -> None:
+        await self._post(
+            "editMessageReplyMarkup",
+            {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "reply_markup": reply_markup,
+            },
+        )
 
     async def _send(self, chat_id: str, messages: tuple[Message, ...]) -> None:
         for payload in message_payloads(messages):
@@ -283,9 +320,56 @@ def normalize_update(
 
     Only private one-to-one chats are accepted; group/channel updates,
     non-text updates, and messages without a usable chat id are silently
-    ignored (matching LINE's silent behaviour). ``settings`` is retained for
-    call-site compatibility and future per-channel parsing options.
+    ignored (matching LINE's silent behaviour). Inline keyboard callbacks are
+    accepted only from private chats with valid ids/data. ``settings`` is
+    retained for call-site compatibility and future per-channel parsing
+    options.
     """
+    callback = update.get("callback_query")
+    if callback is not None:
+        if not isinstance(callback, dict):
+            return None
+        callback_id = callback.get("id")
+        sender = callback.get("from")
+        data = callback.get("data")
+        message = callback.get("message")
+        if not isinstance(callback_id, str) or not callback_id.strip():
+            return None
+        if not isinstance(sender, dict):
+            return None
+        sender_id = sender.get("id")
+        if (
+            sender_id is None
+            or isinstance(sender_id, bool)
+            or not str(sender_id).strip()
+        ):
+            return None
+        if not isinstance(data, str) or not data:
+            return None
+        if not isinstance(message, dict):
+            return None
+        chat = message.get("chat")
+        if not isinstance(chat, dict) or chat.get("type") != "private":
+            return None
+        chat_id = chat.get("id")
+        if (
+            chat_id is None
+            or isinstance(chat_id, bool)
+            or not str(chat_id).strip()
+        ):
+            return None
+        message_id = message.get("message_id")
+        if not isinstance(message_id, int) or isinstance(message_id, bool):
+            return None
+        user_id = str(chat_id)
+        return InboundEvent(
+            recipient=Recipient(TELEGRAM_CHANNEL, user_id),
+            target=ReplyTarget(user_id, channel=TELEGRAM_CHANNEL),
+            kind="callback",
+            callback_query_id=callback_id.strip(),
+            callback_message_id=message_id,
+            callback_data=data,
+        )
     message = update.get("message")
     if not isinstance(message, dict):
         return None

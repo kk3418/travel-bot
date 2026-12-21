@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
 import logging
 import re
 from dataclasses import dataclass, replace
@@ -91,6 +92,11 @@ _LINE_DATES_END_PICKER_DATA = "line_settings:dates_end"
 _LINE_DATES_START_PICKER_LABEL = "選擇出發日期"
 _LINE_DATES_END_PICKER_LABEL = "選擇回程日期"
 _TELEGRAM_DATE_BUTTON_DAYS = 14
+_TELEGRAM_CALENDAR_MAX_MONTHS = 12
+_TELEGRAM_CALENDAR_NAV_PREFIX = "tgd:n:"
+_TELEGRAM_CALENDAR_DAY_PREFIX = "tgd:d:"
+_TELEGRAM_CALENDAR_NOOP = "tgd:x"
+_TELEGRAM_CALENDAR_WEEKDAYS = ("日", "一", "二", "三", "四", "五", "六")
 
 
 @dataclass(frozen=True)
@@ -126,6 +132,104 @@ def _telegram_date_keyboard(start_date: date) -> dict[str, object]:
         "one_time_keyboard": True,
         "resize_keyboard": True,
     }
+
+
+def _add_calendar_months(day: date, months: int) -> date:
+    total = day.year * 12 + (day.month - 1) + months
+    year, month_zero = divmod(total, 12)
+    month = month_zero + 1
+    if year < 1 or year > 9999:
+        raise OverflowError("resulting date is out of range")
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, min(day.day, last_day))
+
+
+def _calendar_month(day: date) -> date:
+    return date(day.year, day.month, 1)
+
+
+def _shift_calendar_month(month: date, delta: int) -> date:
+    try:
+        return _add_calendar_months(month, delta)
+    except (OverflowError, ValueError):
+        return month
+
+
+def _parse_calendar_month(data: str) -> date | None:
+    if not data.startswith(_TELEGRAM_CALENDAR_NAV_PREFIX):
+        return None
+    raw = data[len(_TELEGRAM_CALENDAR_NAV_PREFIX) :]
+    match = re.fullmatch(r"(\d{4})-(\d{2})", raw)
+    if match is None:
+        return None
+    year = int(match.group(1))
+    month = int(match.group(2))
+    if not 1 <= month <= 12:
+        return None
+    try:
+        return date(year, month, 1)
+    except ValueError:
+        return None
+
+
+def _parse_calendar_day(data: str) -> date | None:
+    if not data.startswith(_TELEGRAM_CALENDAR_DAY_PREFIX):
+        return None
+    raw = data[len(_TELEGRAM_CALENDAR_DAY_PREFIX) :]
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw) is None:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _telegram_calendar_button(text: str, data: str) -> dict[str, str]:
+    return {"text": text, "callback_data": data}
+
+
+def _telegram_calendar_keyboard(today: date, view_month: date) -> dict[str, object]:
+    max_date = _add_calendar_months(today, _TELEGRAM_CALENDAR_MAX_MONTHS)
+    view = _calendar_month(view_month)
+    prev_month = _shift_calendar_month(view, -1)
+    next_month = _shift_calendar_month(view, 1)
+    rows: list[list[dict[str, str]]] = [
+        [
+            _telegram_calendar_button(
+                "◀",
+                f"{_TELEGRAM_CALENDAR_NAV_PREFIX}{prev_month:%Y-%m}",
+            ),
+            _telegram_calendar_button(
+                f"{view.year}年{view.month}月", _TELEGRAM_CALENDAR_NOOP
+            ),
+            _telegram_calendar_button(
+                "▶",
+                f"{_TELEGRAM_CALENDAR_NAV_PREFIX}{next_month:%Y-%m}",
+            ),
+        ],
+        [
+            _telegram_calendar_button(weekday, _TELEGRAM_CALENDAR_NOOP)
+            for weekday in _TELEGRAM_CALENDAR_WEEKDAYS
+        ],
+    ]
+    first_weekday = (calendar.weekday(view.year, view.month, 1) + 1) % 7
+    cells = [
+        _telegram_calendar_button("·", _TELEGRAM_CALENDAR_NOOP)
+        for _ in range(first_weekday)
+    ]
+    days_in_month = calendar.monthrange(view.year, view.month)[1]
+    for day in range(1, days_in_month + 1):
+        current = date(view.year, view.month, day)
+        if today <= current <= max_date:
+            data = f"{_TELEGRAM_CALENDAR_DAY_PREFIX}{current.isoformat()}"
+        else:
+            data = _TELEGRAM_CALENDAR_NOOP
+        cells.append(_telegram_calendar_button(str(day), data))
+    while len(cells) % 7:
+        cells.append(_telegram_calendar_button("·", _TELEGRAM_CALENDAR_NOOP))
+    for index in range(0, len(cells), 7):
+        rows.append(cells[index : index + 7])
+    return {"inline_keyboard": rows}
 
 
 def _telegram_airline_keyboard(codes: tuple[str, ...]) -> dict[str, object]:
@@ -879,8 +983,9 @@ class TravelBotService:
                 date_start=criteria.date_start.isoformat(),
                 date_end=criteria.date_end.isoformat(),
             )
-            default_start, _ = default_date_range(today)
-            reply_markup = _telegram_date_keyboard(default_start)
+            reply_markup = _telegram_calendar_keyboard(
+                today, _calendar_month(today)
+            )
         else:
             raise ValueError(f"Unknown Telegram setting action: {action}")
         # Set pending before awaiting so a concurrent reply in the same batch
@@ -891,6 +996,107 @@ class TravelBotService:
         )
         if not delivered and self._pending_telegram_settings.get(key) is pending:
             self._pending_telegram_settings.pop(key, None)
+
+    def _telegram_transport(self) -> object | None:
+        if TELEGRAM_CHANNEL not in self.transport:
+            return None
+        return self.transport[TELEGRAM_CHANNEL]
+
+    async def _answer_telegram_callback(
+        self, callback_query_id: str
+    ) -> None:
+        transport = self._telegram_transport()
+        answer = getattr(transport, "answer_callback_query", None)
+        if answer is None or not callback_query_id:
+            return
+        try:
+            await answer(callback_query_id)
+        except TransportError:
+            logger.warning(
+                "Telegram callback answer failed.", exc_info=True
+            )
+
+    async def _edit_telegram_reply_markup(
+        self,
+        target: ReplyTarget,
+        message_id: int,
+        reply_markup: dict[str, object],
+    ) -> None:
+        transport = self._telegram_transport()
+        edit = getattr(transport, "edit_message_reply_markup", None)
+        if edit is None:
+            return
+        try:
+            await edit(target.key, message_id, reply_markup)
+        except TransportError:
+            logger.warning(
+                "Telegram calendar keyboard update failed.", exc_info=True
+            )
+
+    async def _handle_telegram_callback(
+        self,
+        target: ReplyTarget,
+        recipient: Recipient,
+        event: InboundEvent,
+    ) -> None:
+        await self._answer_telegram_callback(event.callback_query_id)
+        if event.callback_message_id is None:
+            return
+        key = recipient.key
+        data = event.callback_data
+        if data == _TELEGRAM_CALENDAR_NOOP:
+            return
+        pending = self._pending_telegram_settings.get(key)
+        if pending is None or pending.action != "dates_start":
+            return
+        today = self.now().date()
+        try:
+            max_date = _add_calendar_months(
+                today, _TELEGRAM_CALENDAR_MAX_MONTHS
+            )
+        except OverflowError:
+            return
+        if data.startswith(_TELEGRAM_CALENDAR_NAV_PREFIX):
+            target_month = _parse_calendar_month(data)
+            if target_month is None:
+                return
+            if not (
+                _calendar_month(today)
+                <= target_month
+                <= _calendar_month(max_date)
+            ):
+                return
+            await self._edit_telegram_reply_markup(
+                target,
+                event.callback_message_id,
+                _telegram_calendar_keyboard(today, target_month),
+            )
+            return
+        if data.startswith(_TELEGRAM_CALENDAR_DAY_PREFIX):
+            selected = _parse_calendar_day(data)
+            if selected is None or selected < today or selected > max_date:
+                return
+            next_pending = _PendingTelegramSetting(
+                "dates_end", date_start=selected
+            )
+            self._pending_telegram_settings[key] = next_pending
+            await self._edit_telegram_reply_markup(
+                target,
+                event.callback_message_id,
+                {"inline_keyboard": []},
+            )
+            message = TELEGRAM_DATES_END_PROMPT_TEMPLATE.format(
+                date_start=selected.isoformat(),
+            )
+            delivered = await self._reply_telegram_status(
+                target, message, _telegram_date_keyboard(selected)
+            )
+            if (
+                not delivered
+                and self._pending_telegram_settings.get(key) is next_pending
+            ):
+                self._pending_telegram_settings.pop(key, None)
+            return
 
     async def _handle_pending_telegram_setting(
         self,
@@ -1308,6 +1514,15 @@ class TravelBotService:
                     )
                 except Exception:
                     logger.exception("Could not process LINE postback.")
+            return
+        if event.kind == "callback":
+            if is_telegram and event.target is not None:
+                try:
+                    await self._handle_telegram_callback(
+                        event.target, event.recipient, event
+                    )
+                except Exception:
+                    logger.exception("Could not process Telegram callback.")
             return
         if event.target is None:
             return
