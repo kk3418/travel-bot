@@ -6960,6 +6960,55 @@ class NotifyScheduleTests(ServiceTestsBase):
         await self.drain_background_tasks(service)
         self.assertEqual(len(line.push_requests), 1)
 
+    async def test_tick_slow_provider_does_not_block_next_minute_claim(
+        self,
+    ) -> None:
+        clock = [datetime(2026, 12, 14, 8, 0, tzinfo=TAIPEI)]
+        provider = GatedPlanProvider(results_for_plan)
+        service, provider, line, _ = self._setup_service(clock, provider)
+        await self.send_command(
+            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
+        )
+        await self.send_command(
+            service, line, LINE_CHANNEL, "U-b", "/notify 09:01"
+        )
+        self.store.save_user_search_settings(
+            "line:U-b",
+            UserSearchSettings(
+                destination="KIX",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 15),
+                airlines=("JL",),
+            ),
+            clock[0],
+        )
+        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
+        first_tick = await service.tick_due_notifications(clock[0])
+        self.assertEqual(first_tick.status, "claimed")
+        self.assertEqual(first_tick.matches, 1)
+        await asyncio.wait_for(provider.first_started.wait(), timeout=1)
+        self.assertEqual(
+            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
+            "claimed",
+        )
+        clock[0] = datetime(2026, 12, 14, 9, 1, tzinfo=TAIPEI)
+        second_tick = await service.tick_due_notifications(clock[0])
+        self.assertEqual(second_tick.status, "claimed")
+        self.assertEqual(second_tick.matches, 1)
+        provider.release_first.set()
+        await self.drain_background_tasks(service)
+        self.assertEqual(provider.calls, 2)
+        self.assertEqual(self.store.search_count(date(2026, 12, 14)), 2)
+        self.assertEqual(
+            sorted(recipient for recipient, _ in line.push_requests),
+            ["U-a", "U-b"],
+        )
+        for key in ("line:U-a", "line:U-b"):
+            self.assertEqual(
+                self.store.get_daily_push_state(key, date(2026, 12, 14)),
+                "notified",
+            )
+
     async def test_AC_B8_same_minute_shared_different_criteria_separate_and_cache(
         self,
     ) -> None:
@@ -7414,6 +7463,13 @@ class CompatibilityAndCacheTests(ServiceTestsBase):
                     airlines=("BR", "CI"),
                 ),
             )
+            # Upgrading a legacy v3 database must default notify settings
+            # to off for every registered recipient: no surprise pushes
+            # after migration and /notify remains usable on the old DB.
+            for key in ("line:U-legacy", "telegram:999"):
+                self.assertEqual(
+                    reopened.get_notify_setting(key), UserNotifySettings()
+                )
         finally:
             reopened.close()
 
