@@ -230,9 +230,30 @@ class FakeTelegramClient:
         self.fail_all_push_requests = False
         self.reply_event = asyncio.Event()
         self.push_event = asyncio.Event()
+        self.callback_answers: list[str] = []
+        self.callback_answer_requests: list[str] = []
+        self.markup_edits: list[tuple[str, int, dict[str, object]]] = []
+        self.fail_callback_answer_at: int | None = None
+        self.fail_markup_edit_at: int | None = None
 
     def compose(self, outcome: object) -> tuple[Message, ...]:
         return compose_telegram(outcome)  # type: ignore[arg-type]
+
+    async def answer_callback_query(self, callback_query_id: str) -> None:
+        self.callback_answer_requests.append(callback_query_id)
+        if self.fail_callback_answer_at == len(self.callback_answer_requests):
+            raise TelegramApiError("mock callback answer failure")
+        self.callback_answers.append(callback_query_id)
+
+    async def edit_message_reply_markup(
+        self,
+        chat_id: str,
+        message_id: int,
+        reply_markup: dict[str, object],
+    ) -> None:
+        self.markup_edits.append((chat_id, message_id, reply_markup))
+        if self.fail_markup_edit_at == len(self.markup_edits):
+            raise TelegramApiError("mock markup edit failure")
 
     async def reply(self, target: ReplyTarget, messages: tuple[Message, ...]) -> None:
         # Enforce the same limits as the real client so service-level tests

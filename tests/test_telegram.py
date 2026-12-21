@@ -66,6 +66,8 @@ from travelbot.service import (
     NO_PUSH_CONTENT_MESSAGE,
     QUERY_IN_PROGRESS_MESSAGE,
     TravelBotService,
+    _add_calendar_months,
+    _telegram_calendar_keyboard,
 )
 from travelbot.store import NotificationStore
 
@@ -1093,6 +1095,40 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
             for button in row
         ]
 
+    def _callback_event(
+        self,
+        data: str,
+        *,
+        callback_id: str = "cb-1",
+        message_id: int = 50,
+        chat_id: str = "123",
+    ) -> InboundEvent:
+        return InboundEvent(
+            recipient=Recipient(TELEGRAM_CHANNEL, chat_id),
+            target=ReplyTarget(chat_id, channel=TELEGRAM_CHANNEL),
+            kind="callback",
+            callback_query_id=callback_id,
+            callback_message_id=message_id,
+            callback_data=data,
+        )
+
+    def _calendar_rows(self, message) -> list[list[dict[str, str]]]:
+        payload = message_payloads((message,))[0]
+        markup = payload["reply_markup"]
+        self.assertEqual(set(markup), {"inline_keyboard"})
+        self.assertNotIn("keyboard", markup)
+        return markup["inline_keyboard"]
+
+    def _calendar_day_buttons(
+        self, rows: list[list[dict[str, str]]]
+    ) -> dict[str, dict[str, str]]:
+        return {
+            button["text"]: button
+            for row in rows[2:]
+            for button in row
+            if button["text"].isdigit()
+        }
+
     async def test_AC5_bare_destination_prompts_force_reply_then_applies_next_message(
         self,
     ) -> None:
@@ -1180,6 +1216,530 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.provider.plans, [])
         self.assertEqual(self.store.search_count(self.clock.date()), 0)
 
+    async def test_AC1_AC2_bare_dates_calendar_layout_and_navigation(
+        self,
+    ) -> None:
+        await self.service.handle_inbound(self._tg_event("/dates"))
+        message = self._last_telegram_message()
+        self.assertIsInstance(message, StatusMessage)
+        self.assertIn("請選擇或回覆出發日期（YYYY-MM-DD）。", message.text)
+        rows = self._calendar_rows(message)
+        self.assertEqual(
+            [button["text"] for button in rows[0]],
+            ["◀", "2027年1月", "▶"],
+        )
+        self.assertEqual(
+            [button["text"] for button in rows[1]],
+            ["日", "一", "二", "三", "四", "五", "六"],
+        )
+        self.assertEqual(
+            [button["text"] for button in rows[2]],
+            ["·", "·", "·", "·", "·", "1", "2"],
+        )
+        self.assertEqual(len(rows), 8)
+        self.assertLessEqual(len(rows), 8)
+        self.assertEqual(len(rows[0]), 3)
+        for row in rows[1:]:
+            self.assertEqual(len(row), 7)
+        days = self._calendar_day_buttons(rows)
+        self.assertEqual(sorted(int(day) for day in days), list(range(1, 32)))
+        for day in range(1, 32):
+            self.assertEqual(
+                days[str(day)]["callback_data"],
+                f"tgd:d:2027-01-{day:02d}",
+            )
+        for row in rows:
+            for button in row:
+                self.assertLessEqual(
+                    len(button["callback_data"].encode("utf-8")), 64
+                )
+        self.assertEqual(
+            self.service._pending_telegram_settings["telegram:123"].action,
+            "dates_start",
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:123"),
+            UserSearchSettings(),
+        )
+
+        replies_before = len(self.telegram.replies)
+        await self.service.handle_inbound(
+            self._callback_event("tgd:n:2027-02", callback_id="cb-nav")
+        )
+        self.assertEqual(self.telegram.callback_answers, ["cb-nav"])
+        self.assertEqual(len(self.telegram.replies), replies_before)
+        self.assertEqual(len(self.telegram.markup_edits), 1)
+        chat_id, message_id, markup = self.telegram.markup_edits[-1]
+        self.assertEqual((chat_id, message_id), ("123", 50))
+        edited_rows = markup["inline_keyboard"]
+        self.assertEqual(
+            [button["text"] for button in edited_rows[0]],
+            ["◀", "2027年2月", "▶"],
+        )
+        self.assertEqual(
+            sorted(
+                int(day)
+                for day in self._calendar_day_buttons(edited_rows)
+            ),
+            list(range(1, 29)),
+        )
+        self.assertEqual(
+            self.service._pending_telegram_settings["telegram:123"].action,
+            "dates_start",
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:123"),
+            UserSearchSettings(),
+        )
+
+        # Navigation before the minimum or after the maximum month is ignored.
+        await self.service.handle_inbound(
+            self._callback_event("tgd:n:2026-12", callback_id="cb-before")
+        )
+        self.assertEqual(len(self.telegram.markup_edits), 1)
+        await self.service.handle_inbound(
+            self._callback_event("tgd:n:2028-01", callback_id="cb-max")
+        )
+        self.assertEqual(len(self.telegram.markup_edits), 2)
+        self.assertEqual(
+            [
+                button["text"]
+                for button in self.telegram.markup_edits[-1][2][
+                    "inline_keyboard"
+                ][0]
+            ],
+            ["◀", "2028年1月", "▶"],
+        )
+        await self.service.handle_inbound(
+            self._callback_event("tgd:n:2028-02", callback_id="cb-after")
+        )
+        self.assertEqual(len(self.telegram.markup_edits), 2)
+
+        # Noop, unknown and malformed callback data are answered then ignored.
+        for callback_id, data in (
+            ("cb-noop", "tgd:x"),
+            ("cb-unknown", "tgd:z"),
+            ("cb-bad-month", "tgd:n:2027-13"),
+            ("cb-bad-day", "tgd:d:2027-02-30"),
+        ):
+            await self.service.handle_inbound(
+                self._callback_event(data, callback_id=callback_id)
+            )
+            self.assertEqual(
+                self.telegram.callback_answer_requests[-1], callback_id
+            )
+            self.assertEqual(len(self.telegram.markup_edits), 2)
+            self.assertEqual(len(self.telegram.replies), replies_before)
+        self.assertEqual(
+            self.service._pending_telegram_settings["telegram:123"].action,
+            "dates_start",
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:123"),
+            UserSearchSettings(),
+        )
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(self.clock.date()), 0)
+
+    def test_AC2_calendar_month_math_weekday_alignment_and_range_boundaries(
+        self,
+    ) -> None:
+        self.assertEqual(
+            _add_calendar_months(date(2026, 12, 22), 12),
+            date(2027, 12, 22),
+        )
+        self.assertEqual(
+            _add_calendar_months(date(2027, 1, 31), 12),
+            date(2028, 1, 31),
+        )
+        self.assertEqual(
+            _add_calendar_months(date(2027, 8, 31), 12),
+            date(2028, 8, 31),
+        )
+        self.assertEqual(
+            _add_calendar_months(date(2028, 2, 29), 12),
+            date(2029, 2, 28),
+        )
+
+        january = _telegram_calendar_keyboard(
+            date(2027, 1, 31), date(2027, 1, 1)
+        )["inline_keyboard"]
+        self.assertEqual(
+            [button["text"] for button in january[2]],
+            ["·", "·", "·", "·", "·", "1", "2"],
+        )
+        january_days = self._calendar_day_buttons(january)
+        self.assertEqual(january_days["30"]["callback_data"], "tgd:x")
+        self.assertEqual(
+            january_days["31"]["callback_data"], "tgd:d:2027-01-31"
+        )
+
+        february_2028 = _telegram_calendar_keyboard(
+            date(2028, 2, 29), date(2028, 2, 1)
+        )["inline_keyboard"]
+        february_2028_days = self._calendar_day_buttons(february_2028)
+        self.assertEqual(february_2028_days["28"]["callback_data"], "tgd:x")
+        self.assertEqual(
+            february_2028_days["29"]["callback_data"],
+            "tgd:d:2028-02-29",
+        )
+
+        february_2029 = _telegram_calendar_keyboard(
+            date(2028, 2, 29), date(2029, 2, 1)
+        )["inline_keyboard"]
+        february_2029_days = self._calendar_day_buttons(february_2029)
+        self.assertEqual(
+            sorted(int(day) for day in february_2029_days), list(range(1, 29))
+        )
+        self.assertEqual(
+            february_2029_days["28"]["callback_data"],
+            "tgd:d:2029-02-28",
+        )
+        march_2029 = _telegram_calendar_keyboard(
+            date(2028, 2, 29), date(2029, 3, 1)
+        )["inline_keyboard"]
+        for button in self._calendar_day_buttons(march_2029).values():
+            self.assertEqual(button["callback_data"], "tgd:x")
+
+    async def test_AC2_calendar_boundaries_in_callback_flow(self) -> None:
+        self.clock = datetime(2028, 2, 29, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+        await self.service.handle_inbound(self._tg_event("/dates"))
+        february_2028 = self._calendar_day_buttons(
+            self._calendar_rows(self._last_telegram_message())
+        )
+        self.assertEqual(february_2028["28"]["callback_data"], "tgd:x")
+        self.assertEqual(
+            february_2028["29"]["callback_data"], "tgd:d:2028-02-29"
+        )
+        # Out-of-range start dates are rejected even when forged by callback.
+        await self.service.handle_inbound(
+            self._callback_event("tgd:d:2028-02-28", callback_id="cb-past")
+        )
+        await self.service.handle_inbound(
+            self._callback_event("tgd:d:2029-03-01", callback_id="cb-future")
+        )
+        self.assertEqual(len(self.telegram.replies), 1)
+        self.assertEqual(len(self.telegram.markup_edits), 0)
+        self.assertEqual(
+            self.service._pending_telegram_settings["telegram:123"].action,
+            "dates_start",
+        )
+        # Max selectable date is today + 12 calendar months, clamped to Feb 28.
+        await self.service.handle_inbound(
+            self._callback_event("tgd:d:2029-02-28", callback_id="cb-max")
+        )
+        self.assertEqual(len(self.telegram.replies), 2)
+        self.assertEqual(
+            self.service._pending_telegram_settings["telegram:123"].action,
+            "dates_end",
+        )
+        self.assertEqual(
+            self.service._pending_telegram_settings["telegram:123"].date_start,
+            date(2029, 2, 28),
+        )
+        self.assertIn(
+            "出發日期：2029-02-28。", self._last_telegram_message().text
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:123"),
+            UserSearchSettings(),
+        )
+
+    async def test_AC3_AC4_calendar_selection_manual_input_and_stale_callbacks(
+        self,
+    ) -> None:
+        await self.service.handle_inbound(self._tg_event("/dates"))
+        await self.service.handle_inbound(
+            self._callback_event(
+                "tgd:d:2027-02-08", callback_id="cb-pick", message_id=77
+            )
+        )
+        self.assertEqual(self.telegram.callback_answers, ["cb-pick"])
+        self.assertEqual(
+            self.telegram.markup_edits[-1],
+            ("123", 77, {"inline_keyboard": []}),
+        )
+        end_message = self._last_telegram_message()
+        self.assertEqual(
+            end_message.text,
+            "出發日期：2027-02-08。\n請選擇或回覆回程日期（YYYY-MM-DD）。",
+        )
+        self.assertEqual(
+            self._keyboard_dates(end_message),
+            [
+                (date(2027, 2, 8) + timedelta(days=offset)).isoformat()
+                for offset in range(14)
+            ],
+        )
+        pending = self.service._pending_telegram_settings["telegram:123"]
+        self.assertEqual(pending.action, "dates_end")
+        self.assertEqual(pending.date_start, date(2027, 2, 8))
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:123"),
+            UserSearchSettings(),
+        )
+
+        # Duplicate/old callbacks during the end-date stage only answer.
+        replies_before = len(self.telegram.replies)
+        edits_before = len(self.telegram.markup_edits)
+        await self.service.handle_inbound(
+            self._callback_event("tgd:d:2027-02-09", callback_id="cb-dup")
+        )
+        await self.service.handle_inbound(
+            self._callback_event("tgd:n:2027-02", callback_id="cb-nav-stale")
+        )
+        self.assertEqual(
+            self.telegram.callback_answers, ["cb-pick", "cb-dup", "cb-nav-stale"]
+        )
+        self.assertEqual(len(self.telegram.replies), replies_before)
+        self.assertEqual(len(self.telegram.markup_edits), edits_before)
+        self.assertEqual(
+            self.service._pending_telegram_settings["telegram:123"].action,
+            "dates_end",
+        )
+
+        # Manual end date beyond 14 days still works after callback selection.
+        await self.service.handle_inbound(self._tg_event("2027-03-15"))
+        saved = UserSearchSettings(
+            date_start=date(2027, 2, 8), date_end=date(2027, 3, 15)
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:123"), saved
+        )
+        success = self._last_telegram_message()
+        self.assertEqual(
+            success.text,
+            "已將出發日期設為 2027-02-08、回程日期設為 2027-03-15。",
+        )
+        self.assertEqual(success.reply_markup, {"remove_keyboard": True})
+        self.assertNotIn("telegram:123", self.service._pending_telegram_settings)
+
+        # Stale callback after completion only answers.
+        replies_before = len(self.telegram.replies)
+        await self.service.handle_inbound(
+            self._callback_event("tgd:d:2027-02-10", callback_id="cb-done")
+        )
+        self.assertEqual(self.telegram.callback_answer_requests[-1], "cb-done")
+        self.assertEqual(len(self.telegram.replies), replies_before)
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:123"), saved
+        )
+
+        # Manual departure input works while the inline calendar is showing.
+        self.store.clear_user_search_settings("telegram:123")
+        await self.service.handle_inbound(self._tg_event("/dates"))
+        await self.service.handle_inbound(self._tg_event("2027-04-01"))
+        manual_end = self._last_telegram_message()
+        self.assertIn("出發日期：2027-04-01。", manual_end.text)
+        self.assertEqual(
+            self._keyboard_dates(manual_end)[0], "2027-04-01"
+        )
+        self.assertEqual(
+            self._keyboard_dates(manual_end)[-1], "2027-04-14"
+        )
+        self.assertEqual(
+            self.service._pending_telegram_settings["telegram:123"].date_start,
+            date(2027, 4, 1),
+        )
+        replies_before = len(self.telegram.replies)
+        edits_before = len(self.telegram.markup_edits)
+        await self.service.handle_inbound(
+            self._callback_event("tgd:d:2027-04-02", callback_id="cb-old-cal")
+        )
+        self.assertEqual(
+            self.telegram.callback_answer_requests[-1], "cb-old-cal"
+        )
+        self.assertEqual(len(self.telegram.replies), replies_before)
+        self.assertEqual(len(self.telegram.markup_edits), edits_before)
+        self.assertEqual(
+            self.service._pending_telegram_settings["telegram:123"].date_start,
+            date(2027, 4, 1),
+        )
+        await self.service.handle_inbound(self._tg_event("2027-05-15"))
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:123"),
+            UserSearchSettings(
+                date_start=date(2027, 4, 1), date_end=date(2027, 5, 15)
+            ),
+        )
+
+        # Invalid manual departure input still returns the existing error,
+        # clears pending, and ignores stale calendar callbacks.
+        self.store.clear_user_search_settings("telegram:123")
+        await self.service.handle_inbound(self._tg_event("/dates"))
+        await self.service.handle_inbound(self._tg_event("2026-12-31"))
+        error = self._last_telegram_message()
+        self.assertEqual(error.text, "出發日不得早於今天。")
+        self.assertEqual(error.reply_markup, {"remove_keyboard": True})
+        self.assertNotIn("telegram:123", self.service._pending_telegram_settings)
+        replies_before = len(self.telegram.replies)
+        await self.service.handle_inbound(
+            self._callback_event("tgd:d:2027-02-08", callback_id="cb-cancelled")
+        )
+        self.assertEqual(
+            self.telegram.callback_answer_requests[-1], "cb-cancelled"
+        )
+        self.assertEqual(len(self.telegram.replies), replies_before)
+        await self.service.handle_inbound(self._tg_event("2027-02-08"))
+        self.assertEqual(len(self.telegram.replies), replies_before)
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:123"),
+            UserSearchSettings(),
+        )
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(self.clock.date()), 0)
+
+    async def test_AC5_callback_failures_are_logged_and_do_not_block_flow(
+        self,
+    ) -> None:
+        await self.service.handle_inbound(self._tg_event("/dates"))
+        self.telegram.fail_callback_answer_at = 1
+        with self.assertLogs("travelbot.service", level="WARNING") as logs:
+            await self.service.handle_inbound(
+                self._callback_event("tgd:n:2027-02", callback_id="cb-answer-fail")
+            )
+        self.assertTrue(
+            any("Telegram callback answer failed." in line for line in logs.output)
+        )
+        self.assertEqual(self.telegram.callback_answers, [])
+        self.assertEqual(len(self.telegram.markup_edits), 1)
+        self.assertEqual(
+            self.service._pending_telegram_settings["telegram:123"].action,
+            "dates_start",
+        )
+
+        await self.service.handle_inbound(
+            self._callback_event("tgd:n:2027-03", callback_id="cb-ok")
+        )
+        self.assertEqual(self.telegram.callback_answers, ["cb-ok"])
+        self.assertEqual(
+            [button["text"] for button in self.telegram.markup_edits[-1][2][
+                "inline_keyboard"
+            ][0]],
+            ["◀", "2027年3月", "▶"],
+        )
+
+        self.telegram.fail_markup_edit_at = len(self.telegram.markup_edits) + 1
+        with self.assertLogs("travelbot.service", level="WARNING") as logs:
+            await self.service.handle_inbound(
+                self._callback_event(
+                    "tgd:d:2027-03-01",
+                    callback_id="cb-edit-fail",
+                    message_id=88,
+                )
+            )
+        self.assertTrue(
+            any(
+                "Telegram calendar keyboard update failed." in line
+                for line in logs.output
+            )
+        )
+        self.assertEqual(
+            self.telegram.callback_answers, ["cb-ok", "cb-edit-fail"]
+        )
+        end_message = self._last_telegram_message()
+        self.assertIn("出發日期：2027-03-01。", end_message.text)
+        self.assertEqual(
+            self.service._pending_telegram_settings["telegram:123"].action,
+            "dates_end",
+        )
+        await self.service.handle_inbound(self._tg_event("2027-03-10"))
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:123"),
+            UserSearchSettings(
+                date_start=date(2027, 3, 1), date_end=date(2027, 3, 10)
+            ),
+        )
+        replies_before = len(self.telegram.replies)
+        edits_before = len(self.telegram.markup_edits)
+        await self.service.handle_inbound(
+            self._callback_event("tgd:d:2027-03-02", callback_id="cb-no-pending")
+        )
+        self.assertEqual(
+            self.telegram.callback_answer_requests[-1], "cb-no-pending"
+        )
+        self.assertEqual(len(self.telegram.replies), replies_before)
+        self.assertEqual(len(self.telegram.markup_edits), edits_before)
+
+    async def test_AC3_AC5_concurrent_navigation_and_selection_serialize(
+        self,
+    ) -> None:
+        class GatedEditTelegramClient(FakeTelegramClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.first_edit_started = asyncio.Event()
+                self.release_first_edit = asyncio.Event()
+                self.edit_calls = 0
+
+            async def edit_message_reply_markup(
+                self,
+                chat_id: str,
+                message_id: int,
+                reply_markup: dict[str, object],
+            ) -> None:
+                self.edit_calls += 1
+                if self.edit_calls == 1:
+                    self.first_edit_started.set()
+                    await self.release_first_edit.wait()
+                await super().edit_message_reply_markup(
+                    chat_id, message_id, reply_markup
+                )
+
+        gated = GatedEditTelegramClient()
+        service = TravelBotService(
+            self.settings,
+            self.provider,
+            TransportRouter({TELEGRAM_CHANNEL: gated}),
+            self.store,
+            clock=lambda: self.clock,
+        )
+        await service.handle_inbound(self._tg_event("/dates"))
+        nav_task = asyncio.create_task(
+            service.handle_inbound(
+                self._callback_event(
+                    "tgd:n:2027-02", callback_id="cb-nav", message_id=70
+                )
+            )
+        )
+        await asyncio.wait_for(gated.first_edit_started.wait(), timeout=1)
+        select_task = asyncio.create_task(
+            service.handle_inbound(
+                self._callback_event(
+                    "tgd:d:2027-02-08", callback_id="cb-select", message_id=70
+                )
+            )
+        )
+        for _ in range(10):
+            await asyncio.sleep(0)
+        self.assertEqual(gated.edit_calls, 1)
+        self.assertEqual(gated.markup_edits, [])
+        self.assertEqual(
+            service._pending_telegram_settings["telegram:123"].action,
+            "dates_start",
+        )
+        self.assertEqual(len(gated.reply_requests), 1)
+        gated.release_first_edit.set()
+        await asyncio.wait_for(
+            asyncio.gather(nav_task, select_task), timeout=1
+        )
+        self.assertEqual(len(gated.markup_edits), 2)
+        self.assertEqual(
+            [button["text"] for button in gated.markup_edits[0][2][
+                "inline_keyboard"
+            ][0]],
+            ["◀", "2027年2月", "▶"],
+        )
+        self.assertEqual(
+            gated.markup_edits[-1],
+            ("123", 70, {"inline_keyboard": []}),
+        )
+        self.assertEqual(
+            service._pending_telegram_settings["telegram:123"].action,
+            "dates_end",
+        )
+        self.assertEqual(len(gated.reply_requests), 2)
+        self.assertIn("出發日期：2027-02-08。", gated.reply_requests[-1][1][0].text)
+
     async def test_AC_A6_bare_dates_uses_date_keyboards_and_two_step_input(self) -> None:
         await self.service.handle_inbound(self._tg_event("/dates"))
         first = self._last_telegram_message()
@@ -1191,16 +1751,34 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("共 ", first.text)
         payload = message_payloads((first,))[0]
         markup = payload["reply_markup"]
-        self.assertTrue(markup["one_time_keyboard"])
-        self.assertTrue(markup["resize_keyboard"])
-        self.assertNotIn("inline_keyboard", markup)
-        expected_start_buttons = [
-            (date(2027, 1, 2) + timedelta(days=offset)).isoformat()
-            for offset in range(14)
-        ]
+        self.assertEqual(set(markup), {"inline_keyboard"})
+        self.assertNotIn("keyboard", markup)
+        calendar_rows = markup["inline_keyboard"]
         self.assertEqual(
-            self._keyboard_dates(first), expected_start_buttons
+            [button["text"] for button in calendar_rows[0]],
+            ["◀", "2027年1月", "▶"],
         )
+        self.assertEqual(
+            [button["text"] for button in calendar_rows[1]],
+            ["日", "一", "二", "三", "四", "五", "六"],
+        )
+        day_buttons = {
+            button["text"]: button
+            for row in calendar_rows[2:]
+            for button in row
+            if button["text"].isdigit()
+        }
+        self.assertEqual(sorted(int(day) for day in day_buttons), list(range(1, 32)))
+        self.assertEqual(
+            day_buttons["1"]["callback_data"], "tgd:d:2027-01-01"
+        )
+        self.assertEqual(
+            day_buttons["31"]["callback_data"], "tgd:d:2027-01-31"
+        )
+        for row in calendar_rows:
+            self.assertEqual(len(row), 7 if row is not calendar_rows[0] else 3)
+            for button in row:
+                self.assertLessEqual(len(button["callback_data"].encode("utf-8")), 64)
         self.assertEqual(
             self.store.get_user_search_settings("telegram:123"),
             UserSearchSettings(),
@@ -1287,12 +1865,15 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("天數", display.text)
         self.assertNotIn("14 天", display.text)
         self.assertNotIn("最多", display.text)
+        display_markup = message_payloads((display,))[0]["reply_markup"]
+        self.assertEqual(set(display_markup), {"inline_keyboard"})
         self.assertEqual(
-            self._keyboard_dates(display),
-            [
-                (date(2027, 1, 2) + timedelta(days=offset)).isoformat()
-                for offset in range(14)
-            ],
+            [button["text"] for button in display_markup["inline_keyboard"][0]],
+            ["◀", "2027年1月", "▶"],
+        )
+        self.assertEqual(
+            display_markup["inline_keyboard"][0][1]["callback_data"],
+            "tgd:x",
         )
         self.assertEqual(self.provider.plans, [])
         self.assertEqual(self.store.search_count(self.clock.date()), 0)
@@ -2465,6 +3046,82 @@ class TelegramNormalizeTests(unittest.TestCase):
         self.assertEqual(event.recipient.user_id, "123")
 
 
+    def test_AC5_callback_query_normalizes_private_chat_only(self) -> None:
+        update = {
+            "update_id": 5,
+            "callback_query": {
+                "id": "cb-1",
+                "from": {"id": 123},
+                "data": "tgd:d:2027-02-08",
+                "message": {
+                    "message_id": 50,
+                    "chat": {"id": 123, "type": "private"},
+                },
+            },
+        }
+        event = normalize_update(update, self.settings)
+        self.assertIsNotNone(event)
+        assert event is not None
+        self.assertEqual(event.kind, "callback")
+        self.assertEqual(event.recipient, Recipient(TELEGRAM_CHANNEL, "123"))
+        self.assertIsNotNone(event.target)
+        assert event.target is not None
+        self.assertEqual(event.target.channel, TELEGRAM_CHANNEL)
+        self.assertEqual(event.target.key, "123")
+        self.assertEqual(event.callback_query_id, "cb-1")
+        self.assertEqual(event.callback_message_id, 50)
+        self.assertEqual(event.callback_data, "tgd:d:2027-02-08")
+
+    def test_AC5_malformed_or_non_private_callback_queries_are_ignored(self) -> None:
+        def valid() -> dict:
+            return {
+                "update_id": 5,
+                "callback_query": {
+                    "id": "cb-1",
+                    "from": {"id": 123},
+                    "data": "tgd:d:2027-02-08",
+                    "message": {
+                        "message_id": 50,
+                        "chat": {"id": 123, "type": "private"},
+                    },
+                },
+            }
+
+        mutations = (
+            lambda c: c.update({"id": ""}),
+            lambda c: c.update({"id": "   "}),
+            lambda c: c.update({"id": 7}),
+            lambda c: c.pop("id"),
+            lambda c: c.pop("from"),
+            lambda c: c.update({"from": {}}),
+            lambda c: c.update({"from": {"id": None}}),
+            lambda c: c.update({"from": {"id": True}}),
+            lambda c: c.update({"from": {"id": ""}}),
+            lambda c: c.update({"data": ""}),
+            lambda c: c.update({"data": 123}),
+            lambda c: c.pop("data"),
+            lambda c: c.pop("message"),
+            lambda c: c.update({"message": []}),
+            lambda c: c["message"].pop("chat"),
+            lambda c: c["message"]["chat"].update({"type": "group"}),
+            lambda c: c["message"]["chat"].pop("type"),
+            lambda c: c["message"]["chat"].update({"id": None}),
+            lambda c: c["message"]["chat"].update({"id": True}),
+            lambda c: c["message"]["chat"].update({"id": "  "}),
+            lambda c: c["message"].pop("message_id"),
+            lambda c: c["message"].update({"message_id": True}),
+            lambda c: c["message"].update({"message_id": "50"}),
+        )
+        for mutate in mutations:
+            update = valid()
+            mutate(update["callback_query"])
+            with self.subTest(update=update):
+                self.assertIsNone(normalize_update(update, self.settings))
+        self.assertIsNone(
+            normalize_update({"update_id": 5, "callback_query": []}, self.settings)
+        )
+
+
 class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_unconfigured_without_token(self) -> None:
         client = HttpTelegramClient("")
@@ -2528,7 +3185,55 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("推播", notify_item["description"])
         self.assertIn("HH:MM", notify_item["description"])
 
-    async def test_AC_A6_get_updates_keeps_message_only_allowed_updates(
+    async def test_AC6_get_updates_allows_callbacks_and_long_poll_timeout(
+        self,
+    ) -> None:
+        requests: list[tuple[str, dict]] = []
+        timeouts: list[dict[str, float | None]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(
+                (request.url.path, json.loads(request.content))
+            )
+            timeouts.append(request.extensions["timeout"])
+            return httpx.Response(200, json={"ok": True, "result": []})
+
+        client = HttpTelegramClient(
+            "test-token", transport=httpx.MockTransport(handler)
+        )
+        try:
+            self.assertEqual(await client.get_updates(0), [])
+            self.assertEqual(await client.get_updates(7, timeout=20), [])
+        finally:
+            await client.close()
+        self.assertEqual(
+            requests,
+            [
+                (
+                    "/bottest-token/getUpdates",
+                    {
+                        "timeout": 50,
+                        "allowed_updates": ["message", "callback_query"],
+                    },
+                ),
+                (
+                    "/bottest-token/getUpdates",
+                    {
+                        "timeout": 20,
+                        "allowed_updates": ["message", "callback_query"],
+                        "offset": 7,
+                    },
+                ),
+            ],
+        )
+        for timeout_values in timeouts:
+            self.assertEqual(timeout_values["connect"], 10.0)
+            self.assertEqual(timeout_values["write"], 10.0)
+            self.assertEqual(timeout_values["pool"], 10.0)
+        self.assertEqual(timeouts[0]["read"], 60.0)
+        self.assertEqual(timeouts[1]["read"], 30.0)
+
+    async def test_AC5_answer_callback_and_edit_markup_payloads(
         self,
     ) -> None:
         requests: list[tuple[str, dict]] = []
@@ -2537,22 +3242,33 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
             requests.append(
                 (request.url.path, json.loads(request.content))
             )
-            return httpx.Response(200, json={"ok": True, "result": []})
+            return httpx.Response(200, json={"ok": True, "result": True})
 
         client = HttpTelegramClient(
             "test-token", transport=httpx.MockTransport(handler)
         )
         try:
-            self.assertEqual(await client.get_updates(0), [])
+            await client.answer_callback_query("cb-1")
+            await client.edit_message_reply_markup(
+                "123", 50, {"inline_keyboard": []}
+            )
         finally:
             await client.close()
         self.assertEqual(
             requests,
             [
                 (
-                    "/bottest-token/getUpdates",
-                    {"timeout": 50, "allowed_updates": ["message"]},
-                )
+                    "/bottest-token/answerCallbackQuery",
+                    {"callback_query_id": "cb-1"},
+                ),
+                (
+                    "/bottest-token/editMessageReplyMarkup",
+                    {
+                        "chat_id": "123",
+                        "message_id": 50,
+                        "reply_markup": {"inline_keyboard": []},
+                    },
+                ),
             ],
         )
 
@@ -2611,7 +3327,14 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
 
         client = HttpTelegramClient(secret, transport=httpx.MockTransport(handler))
         try:
-            for call in (client.set_my_commands, lambda: client.get_updates(0)):
+            for call in (
+                client.set_my_commands,
+                lambda: client.get_updates(0),
+                lambda: client.answer_callback_query("cb-1"),
+                lambda: client.edit_message_reply_markup(
+                    "123", 50, {"inline_keyboard": []}
+                ),
+            ):
                 with self.subTest(call=call):
                     try:
                         await call()
@@ -2762,6 +3485,76 @@ class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(store.get_telegram_offset(), 11)
             self.assertEqual([event.text for event in service.events], ["/query"])
             self.assertEqual(client.calls[0], 0)
+            self.assertEqual(client.set_my_commands_calls, 1)
+            self.assertEqual(client.delete_my_commands_calls, 0)
+        finally:
+            await poller.stop()
+            store.close()
+            temp_dir.cleanup()
+
+    async def test_AC5_poller_dispatches_callbacks_and_skips_malformed(
+        self,
+    ) -> None:
+        temp_dir = tempfile.TemporaryDirectory()
+        settings = make_settings(Path(temp_dir.name))
+        store = NotificationStore(":memory:")
+        service = FakeService()
+        client = FakeUpdatesClient(
+            [
+                [
+                    {
+                        "update_id": 10,
+                        "message": {
+                            "chat": {"id": 123, "type": "private"},
+                            "text": "/dates",
+                        },
+                    },
+                    {
+                        "update_id": 11,
+                        "callback_query": {
+                            "id": "cb-1",
+                            "from": {"id": 123},
+                            "data": "tgd:d:2027-02-08",
+                            "message": {
+                                "message_id": 50,
+                                "chat": {"id": 123, "type": "private"},
+                            },
+                        },
+                    },
+                    {
+                        "update_id": 12,
+                        "callback_query": {
+                            "id": "cb-group",
+                            "from": {"id": 123},
+                            "data": "tgd:d:2027-02-08",
+                            "message": {
+                                "message_id": 51,
+                                "chat": {"id": 123, "type": "group"},
+                            },
+                        },
+                    },
+                    {
+                        "update_id": 13,
+                        "callback_query": {"id": "cb-bad"},
+                    },
+                ]
+            ]
+        )
+        poller = TelegramPoller(settings, client, service, store)  # type: ignore[arg-type]
+        try:
+            await poller.start()
+            for _ in range(100):
+                if len(service.events) >= 2:
+                    break
+                await asyncio.sleep(0)
+            await asyncio.wait_for(client.commands_done.wait(), timeout=1)
+            self.assertEqual(store.get_telegram_offset(), 14)
+            self.assertEqual([event.kind for event in service.events], ["message", "callback"])
+            callback_event = service.events[1]
+            self.assertEqual(callback_event.callback_query_id, "cb-1")
+            self.assertEqual(callback_event.callback_message_id, 50)
+            self.assertEqual(callback_event.callback_data, "tgd:d:2027-02-08")
+            self.assertEqual(callback_event.recipient, Recipient(TELEGRAM_CHANNEL, "123"))
             self.assertEqual(client.set_my_commands_calls, 1)
             self.assertEqual(client.delete_my_commands_calls, 0)
         finally:

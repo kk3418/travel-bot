@@ -66,10 +66,13 @@ class InboundEvent:
 
     recipient: Recipient
     target: ReplyTarget | None
-    kind: str  # "message" | "welcome" | "postback" | "unfollow"
+    kind: str  # "message" | "welcome" | "postback" | "unfollow" | "callback"
     text: str = ""
     postback_data: str = ""
     postback_date: date | None = None
+    callback_query_id: str = ""
+    callback_message_id: int | None = None
+    callback_data: str = ""
 
 
 class ChatTransport(Protocol):
