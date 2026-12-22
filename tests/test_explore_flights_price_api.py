@@ -1097,12 +1097,12 @@ class ExploreFlightsPriceCrossMidnightTests(unittest.IsolatedAsyncioTestCase):
                 self.started = asyncio.Event()
                 self.release = asyncio.Event()
 
-            async def search(self, plan, *, now):
-                self.plans.append(plan)
+            async def search(self, criteria, *, now):
+                self.plans.append(criteria)
                 if len(self.plans) == 1:
                     self.started.set()
                     await self.release.wait()
-                return (make_date_result(plan.date_start, status="no_results"),)
+                return (make_date_result(criteria.date_start, status="no_results"),)
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

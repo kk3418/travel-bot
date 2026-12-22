@@ -4379,30 +4379,30 @@ class NotifyDailyPushTests(_NotifyTestBase):
             def __init__(self) -> None:
                 self.plans = []
 
-            async def search(self, plan, *, now):
-                self.plans.append(plan)
-                if plan.destination == "KIX":
+            async def search(self, criteria, *, now):
+                self.plans.append(criteria)
+                if criteria.destination == "KIX":
                     return (
                         make_date_result(
-                            plan.date_start,
+                            criteria.date_start,
                             status="error",
                             error_message="upstream exploded",
                         ),
                     )
-                if plan.destination == "NRT":
+                if criteria.destination == "NRT":
                     return (
                         make_date_result(
-                            plan.date_start, status="no_results"
+                            criteria.date_start, status="no_results"
                         ),
                     )
                 return (
                     make_date_result(
-                        plan.date_start,
-                        return_date=plan.date_end,
+                        criteria.date_start,
+                        return_date=criteria.date_end,
                         offers=(
                             make_offer(
-                                departure_date=plan.date_start,
-                                return_date=plan.date_end,
+                                departure_date=criteria.date_start,
+                                return_date=criteria.date_end,
                             ),
                         ),
                     ),
