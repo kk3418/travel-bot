@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from typing import Callable
 
@@ -83,6 +83,11 @@ from .criteria import (
     resolve_criteria,
     validate_criteria,
 )
+from .delivery import (
+    DeliveryActions,
+    RunResult,
+    deliver_claimed_users,
+)
 from .models import (
     DateSearchResult,
     SearchCriteria,
@@ -94,12 +99,6 @@ from .provider import FlightProvider, FlightProviderError, FlightSourceNotConfig
 from .store import NOTIFY_TIME_PATTERN, NotificationStore, mask_user_id
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class RunResult:
-    status: str
-    matches: int = 0
 
 
 class TravelBotService:
@@ -1202,7 +1201,8 @@ class TravelBotService:
         current: datetime,
     ) -> RunResult:
         try:
-            return await self._deliver_claimed_users(
+            return await deliver_claimed_users(
+                self._delivery_actions(),
                 claimed,
                 local_date=local_date,
                 hhmm=hhmm,
@@ -1211,6 +1211,29 @@ class TravelBotService:
         except asyncio.CancelledError:
             self._clear_claimed_rows(claimed, local_date)
             raise
+
+    def _delivery_actions(self) -> DeliveryActions:
+        """Bind the delivery state machine to this service, per run.
+
+        Fresh per delivery so tests can override e.g.
+        ``format_push_messages`` between runs and the machine sees the
+        override.
+        """
+        return DeliveryActions(
+            provider_configured=lambda: self.provider.configured,
+            channel_configured=self.transport.configured,
+            build_criteria=self._criteria_from_overrides,
+            search=lambda criteria_factory: self.search(
+                manual=False,
+                criteria_factory=criteria_factory,
+                enforce_rate_limit=False,
+            ),
+            format_push_messages=self.format_push_messages,
+            push_batches=self._push_message_batches,
+            finish_states=self._finish_states_for,
+            now=self.now,
+            store=self.store,
+        )
 
     async def run_daily_search(
         self, now: datetime | None = None, *, scheduled: bool = True
@@ -1229,255 +1252,6 @@ class TravelBotService:
             current=current,
         )
 
-    async def _deliver_claimed_users(
-        self,
-        claimed: tuple[str, ...],
-        *,
-        local_date: date,
-        hhmm: str,
-        current: datetime,
-    ) -> RunResult:
-        if not claimed:
-            return RunResult(status="no_due_users")
-        if not self.provider.configured:
-            self._finish_states_for(claimed, local_date, "source_unconfigured")
-            return RunResult(status="source_unconfigured")
-
-        registered = set(self.store.list_recipients())
-        groups: dict[
-            tuple[object, ...],
-            tuple[SearchCriteria, UserSearchSettings, list[Recipient]],
-        ] = {}
-        for key in claimed:
-            recipient = self._recipient_from_key(key)
-            setting = self.store.get_notify_setting(key)
-            if (
-                recipient is None
-                or not self.transport.configured(recipient.channel)
-                or not setting.enabled
-                or setting.daily_time != hhmm
-                or setting.start_date is None
-                or setting.start_date > local_date
-                or (recipient.channel, recipient.user_id) not in registered
-            ):
-                self.store.delete_daily_push_state_if_claimed(
-                    key, local_date
-                )
-                continue
-            overrides = self.store.get_user_search_settings(key)
-            criteria = self._criteria_from_overrides(
-                overrides, today=local_date, user_id=key
-            )
-            normalized = self.store.get_user_search_settings(key)
-            group_key = criteria.as_key()
-            if group_key in groups:
-                groups[group_key][2].append(recipient)
-            else:
-                groups[group_key] = (criteria, normalized, [recipient])
-        if not groups:
-            return RunResult(status="no_due_users")
-
-        delivered_users = 0
-        failed_users = 0
-        delivered_offers = 0
-        failed_dates_seen = False
-        failure_kinds: list[str] = []
-
-        for criteria, overrides, members in groups.values():
-            group_label = (
-                f"daily push {criteria.destination} "
-                f"{criteria.date_start.isoformat()}..{criteria.date_end.isoformat()} "
-                f"airlines={','.join(criteria.airlines)}"
-            )
-            try:
-                outcome = await self.search(
-                    manual=False,
-                    criteria_factory=lambda today, overrides=overrides, members=members: (
-                        self._criteria_from_overrides(
-                            overrides, today=today, user_id=members[0].key
-                        )
-                    ),
-                    enforce_rate_limit=False,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("%s search failed.", group_label)
-                self._finish_states_for(
-                    [recipient.key for recipient in members],
-                    local_date,
-                    "failed",
-                )
-                failure_kinds.append("failed")
-                continue
-
-            if outcome.status in {
-                "error",
-                "unconfigured",
-                "quota_exhausted",
-                "no_results",
-            }:
-                status_map = {
-                    "error": "provider_error",
-                    "unconfigured": "source_unconfigured",
-                    "quota_exhausted": "quota_exhausted",
-                    "no_results": "no_matches",
-                }
-                kind = status_map[outcome.status]
-                failure_kinds.append(kind)
-                self._finish_states_for(
-                    [recipient.key for recipient in members],
-                    local_date,
-                    kind,
-                )
-                continue
-
-            group_delivered = 0
-            group_offers = 0
-            any_messages = False
-            for channel, channel_members in _group_by_channel(members).items():
-                try:
-                    messages = self.format_push_messages(channel, outcome)
-                except Exception:
-                    logger.exception(
-                        "%s formatting failed for %s.", group_label, channel
-                    )
-                    failure_kinds.append("failed")
-                    self._finish_states_for(
-                        [recipient.key for recipient in channel_members],
-                        local_date,
-                        "failed",
-                    )
-                    continue
-                if not messages:
-                    logger.error(
-                        "%s: no matching fare message fits the %s message limits.",
-                        group_label,
-                        channel,
-                    )
-                    failure_kinds.append("message_too_long")
-                    self._finish_states_for(
-                        [recipient.key for recipient in channel_members],
-                        local_date,
-                        "message_too_long",
-                    )
-                    continue
-                any_messages = True
-                group_offers += sum(
-                    len(message.offers) for message in messages
-                )
-                for recipient in channel_members:
-                    # Pre-push re-check: unfollow/reset/disable/time changes
-                    # may happen while the provider search is in flight.
-                    setting = self.store.get_notify_setting(recipient.key)
-                    state = self.store.get_daily_push_state(
-                        recipient.key, local_date
-                    )
-                    current_registered = self.store.is_recipient_registered(
-                        recipient.channel, recipient.user_id
-                    )
-                    if not (
-                        setting.enabled
-                        and self.transport.configured(recipient.channel)
-                        and setting.daily_time == hhmm
-                        and setting.start_date is not None
-                        and setting.start_date <= local_date
-                        and current_registered
-                        and state == "claimed"
-                    ):
-                        self.store.delete_daily_push_state_if_claimed(
-                            recipient.key, local_date
-                        )
-                        continue
-                    push_now = self.now()
-                    if not self.store.update_daily_push_state(
-                        recipient.key, local_date, "pushing", push_now
-                    ):
-                        continue
-                    try:
-                        pushed = await self._push_message_batches(
-                            recipient,
-                            messages,
-                            context=(
-                                f"{group_label} -> "
-                                f"{mask_user_id(recipient.key)}"
-                            ),
-                        )
-                    except asyncio.CancelledError:
-                        # State stays "pushing" so an uncertain in-flight
-                        # delivery is not repeated later the same day.
-                        raise
-                    except Exception:
-                        logger.exception(
-                            "%s push failed unexpectedly.", group_label
-                        )
-                        pushed = False
-                    finish_now = self.now()
-                    if pushed:
-                        group_delivered += 1
-                        delivered_users += 1
-                        updated = self.store.update_daily_push_state(
-                            recipient.key,
-                            local_date,
-                            "notified",
-                            finish_now,
-                        )
-                        if updated:
-                            finish_date = finish_now.date()
-                            if finish_date != local_date:
-                                # A 23:59 push completing after midnight
-                                # counts as the new local day's one push too.
-                                self.store.record_daily_push_state(
-                                    recipient.key,
-                                    finish_date,
-                                    "notified",
-                                    finish_now,
-                                )
-                    else:
-                        failed_users += 1
-                        self.store.update_daily_push_state(
-                            recipient.key,
-                            local_date,
-                            "delivery_error",
-                            finish_now,
-                        )
-            if group_delivered == 0 and any_messages:
-                failure_kinds.append("delivery_error")
-            elif group_delivered > 0:
-                delivered_offers += group_offers
-                if outcome.failed_dates:
-                    failed_dates_seen = True
-
-        if delivered_users > 0:
-            status = (
-                "notified_partial"
-                if failed_users or failure_kinds or failed_dates_seen
-                else "notified"
-            )
-        elif failure_kinds and all(
-            kind == "quota_exhausted" for kind in failure_kinds
-        ):
-            status = "quota_exhausted"
-        elif failure_kinds and all(
-            kind == "no_matches" for kind in failure_kinds
-        ):
-            status = "no_matches"
-        elif failure_kinds and all(
-            kind == "provider_error" for kind in failure_kinds
-        ):
-            status = "provider_error"
-        elif failure_kinds and all(
-            kind == "source_unconfigured" for kind in failure_kinds
-        ):
-            status = "source_unconfigured"
-        elif failure_kinds and all(
-            kind == "message_too_long" for kind in failure_kinds
-        ):
-            status = "message_too_long"
-        else:
-            status = "delivery_error"
-        return RunResult(status=status, matches=delivered_offers)
-
     def _finish_states_for(
         self,
         keys: list[str] | tuple[str, ...],
@@ -1487,13 +1261,6 @@ class TravelBotService:
         now = self.now()
         for key in keys:
             self.store.update_daily_push_state(key, local_date, status, now)
-
-    @staticmethod
-    def _recipient_from_key(key: str) -> Recipient | None:
-        channel, separator, user_id = key.partition(":")
-        if not separator or not channel or not user_id:
-            return None
-        return Recipient(channel, user_id)
 
     async def _push_message_batches(
         self,
@@ -1520,15 +1287,6 @@ class TravelBotService:
             Recipient(channel, user_id)
             for channel, user_id in self.store.list_recipients()
         )
-
-def _group_by_channel(
-    recipients: list[Recipient],
-) -> dict[str, list[Recipient]]:
-    """Group recipients by channel so each channel composes/pushes its own."""
-    by_channel: dict[str, list[Recipient]] = {}
-    for recipient in recipients:
-        by_channel.setdefault(recipient.channel, []).append(recipient)
-    return by_channel
 
 
 def _is_notify_time(value: object) -> bool:
