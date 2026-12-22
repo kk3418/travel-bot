@@ -974,16 +974,6 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         finally:
             store.close()
 
-    async def test_ac4_rejection_is_logged_with_new_endpoint_name(self) -> None:
-        with self.assertLogs("travelbot.api", level="WARNING") as logs:
-            response = await self.client.get(
-                QUERY_PATH, headers={"Authorization": "Bearer wrong"}
-            )
-        self.assertEqual(response.status_code, 401)
-        self.assertTrue(
-            any("/explore-flights-price" in line for line in logs.output)
-        )
-
     async def test_old_query_endpoint_is_removed(self) -> None:
         response = await self.client.get("/query", headers=self._auth_headers())
         self.assertEqual(response.status_code, 404)

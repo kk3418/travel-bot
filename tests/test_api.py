@@ -851,6 +851,14 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_AC2_old_chinese_commands_are_silent(self) -> None:
         provider = FakeFlightProvider()
         self.app.state.service.provider = provider
+        saved_settings = UserSearchSettings(
+            destination="KIX",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 21),
+        )
+        self.store.save_user_search_settings(
+            "line:U-allowed", saved_settings, NOW
+        )
         for index, text in enumerate(
             (
                 "立即查詢",
@@ -863,6 +871,8 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                 "/天數 8",
                 "/日期 2027-02-08 2027-02-21",
                 "/重設",
+                "/days",
+                "/days 6",
                 "/start",
             )
         ):
@@ -870,7 +880,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.line.reply_requests, [])
         self.assertEqual(
             self.store.get_user_search_settings("line:U-allowed"),
-            UserSearchSettings(),
+            saved_settings,
         )
         self.assertEqual(provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
