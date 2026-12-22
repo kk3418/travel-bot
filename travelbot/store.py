@@ -22,6 +22,10 @@ SearchClaimResult = Literal["claimed", "quota_exhausted", "rate_limited"]
 # tables (recipient registry, rate-limit events, metadata) so existing v3
 # databases keep their user settings and budgets.
 _SCHEMA_VERSION = 3
+# Some names below (schedule_runs, notified_offers, schedule_route_runs,
+# user_trip_days) are #26/#27 leftovers that fresh databases no longer
+# create; they stay listed so a future version bump still drops them from
+# legacy databases.
 _KNOWN_TABLES = (
     "schedule_runs",
     "notified_offers",
@@ -39,11 +43,6 @@ _KNOWN_TABLES = (
     "user_daily_push_state",
 )
 _SCHEMA = """
-CREATE TABLE IF NOT EXISTS schedule_runs (
-    local_date TEXT PRIMARY KEY,
-    status TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS webhook_events (
     event_id TEXT PRIMARY KEY,
     seen_at TEXT NOT NULL
@@ -56,7 +55,6 @@ CREATE TABLE IF NOT EXISTS source_budget_daily (
 CREATE TABLE IF NOT EXISTS user_search_settings (
     user_id TEXT PRIMARY KEY,
     destination TEXT,
-    trip_days INTEGER,
     date_start TEXT,
     date_end TEXT,
     updated_at TEXT NOT NULL
@@ -119,7 +117,7 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 class NotificationStore:
-    """SQLite store for schedule idempotency, webhook dedup, and search quota."""
+    """SQLite store for webhook dedup, search quota, and per-user settings."""
 
     def __init__(self, path: Path | str) -> None:
         self.path = str(path)
@@ -160,51 +158,6 @@ class NotificationStore:
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             )
         }
-
-    def claim_schedule_run(self, local_date: date, now: datetime) -> bool:
-        """Claim at most one scheduled attempt per local calendar day.
-
-        A run interrupted by shutdown is recorded as ``interrupted`` and may
-        be reclaimed on the next start; a completed/errored run is not.
-        """
-        with self._lock:
-            cursor = self._connection.execute(
-                """
-                INSERT OR IGNORE INTO schedule_runs(local_date, status, updated_at)
-                VALUES (?, 'running', ?)
-                """,
-                (local_date.isoformat(), now.isoformat()),
-            )
-            if cursor.rowcount == 1:
-                return True
-            cursor = self._connection.execute(
-                """
-                UPDATE schedule_runs
-                SET status = 'running', updated_at = ?
-                WHERE local_date = ? AND status = 'interrupted'
-                """,
-                (now.isoformat(), local_date.isoformat()),
-            )
-            return cursor.rowcount == 1
-
-    def finish_schedule_run(self, local_date: date, status: str, now: datetime) -> None:
-        with self._lock:
-            self._connection.execute(
-                """
-                UPDATE schedule_runs
-                SET status = ?, updated_at = ?
-                WHERE local_date = ?
-                """,
-                (status, now.isoformat(), local_date.isoformat()),
-            )
-
-    def schedule_status(self, local_date: date) -> str | None:
-        with self._lock:
-            row = self._connection.execute(
-                "SELECT status FROM schedule_runs WHERE local_date = ?",
-                (local_date.isoformat(),),
-            ).fetchone()
-            return None if row is None else str(row["status"])
 
     def claim_search(
         self,
@@ -457,11 +410,10 @@ class NotificationStore:
                 self._connection.execute(
                     """
                     INSERT INTO user_search_settings(
-                        user_id, destination, trip_days, date_start, date_end, updated_at
-                    ) VALUES (?, ?, NULL, ?, ?, ?)
+                        user_id, destination, date_start, date_end, updated_at
+                    ) VALUES (?, ?, ?, ?, ?)
                     ON CONFLICT(user_id) DO UPDATE SET
                         destination = excluded.destination,
-                        trip_days = NULL,
                         date_start = excluded.date_start,
                         date_end = excluded.date_end,
                         updated_at = excluded.updated_at

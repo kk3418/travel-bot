@@ -15,10 +15,6 @@ class SearchCriteria:
     date_end: date
     airlines: tuple[str, ...]
 
-    @property
-    def search_days(self) -> int:
-        return (self.date_end - self.date_start).days + 1
-
     def as_key(self) -> tuple[object, ...]:
         return (
             self.origin,
