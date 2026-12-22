@@ -45,26 +45,6 @@ class UserSearchSettings:
 
 
 @dataclass(frozen=True)
-class SearchPlan:
-    """The single route and one round-trip date pair to search."""
-
-    origin: str
-    destination: str
-    date_start: date
-    date_end: date
-    airlines: tuple[str, ...]
-
-    @property
-    def departure_dates(self) -> tuple[date, ...]:
-        return (self.date_start,)
-
-    def return_date(self, departure_date: date) -> date:
-        if departure_date != self.date_start:
-            raise ValueError("SearchPlan only contains the single date_start.")
-        return self.date_end
-
-
-@dataclass(frozen=True)
 class FlightOffer:
     """One bookable round-trip fare visible in Google Flights.
 

@@ -15,7 +15,6 @@ from travelbot.models import (
     DateSearchResult,
     FlightOffer,
     SearchCriteria,
-    SearchPlan,
 )
 
 
@@ -156,11 +155,11 @@ class FakeFlightProvider:
         self.results = results
         self.configured = configured
         self.error = error
-        self.plans: list[SearchPlan] = []
+        self.plans: list[SearchCriteria] = []
         self.nows: list[datetime] = []
 
     async def search(
-        self, plan: SearchPlan, *, now: datetime
+        self, plan: SearchCriteria, *, now: datetime
     ) -> tuple[DateSearchResult, ...]:
         self.plans.append(plan)
         self.nows.append(now)
@@ -168,10 +167,7 @@ class FakeFlightProvider:
             raise self.error
         if self.results is not None:
             return self.results
-        return tuple(
-            make_date_result(departure_date)
-            for departure_date in plan.departure_dates
-        )
+        return (make_date_result(plan.date_start),)
 
 
 class FakeLineClient:

@@ -2,34 +2,13 @@ from __future__ import annotations
 
 from datetime import date
 
-from .config import Settings
-from .criteria import validate_criteria
 from .models import (
     DateSearchResult,
     FlightOffer,
-    SearchCriteria,
     SearchOutcome,
-    SearchPlan,
 )
 
 MAX_RESULT_OFFERS = 20
-
-
-def build_search_plan(
-    settings: Settings,
-    criteria: SearchCriteria,
-    *,
-    today: date | None = None,
-) -> SearchPlan:
-    """Build the single round-trip plan for one departure/return date pair."""
-    validate_criteria(criteria, today=today)
-    return SearchPlan(
-        origin=criteria.origin,
-        destination=criteria.destination,
-        date_start=criteria.date_start,
-        date_end=criteria.date_end,
-        airlines=criteria.airlines,
-    )
 
 
 def select_outcome(

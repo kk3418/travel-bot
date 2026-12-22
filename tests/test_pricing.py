@@ -2,13 +2,11 @@ from __future__ import annotations
 
 import unittest
 from datetime import date, time
-from pathlib import Path
 
 from tests.helpers import (
     make_criteria,
     make_date_result,
     make_offer,
-    make_settings,
 )
 from travelbot.bot.line import (
     build_offer_bubble,
@@ -19,37 +17,34 @@ from travelbot.bot.line import (
 )
 from travelbot.bot.telegram import compose_telegram
 from travelbot.bot.message import CarouselMessage
-from travelbot.criteria import SearchValidationError
+from travelbot.criteria import SearchValidationError, validate_criteria
 from travelbot.models import SearchOutcome
-from travelbot.pricing import (
-    build_search_plan,
-    select_outcome,
-)
+from travelbot.pricing import select_outcome
 
 
-class SearchPlanTests(unittest.TestCase):
-    def test_AC1_plan_contains_only_the_single_round_trip_pair(self) -> None:
-        settings = make_settings(Path("/tmp"))
+class CriteriaValidationTests(unittest.TestCase):
+    """The plan layer is gone: criteria itself is what the provider gets.
+
+    These tests pin the validation that ``build_search_plan`` used to run
+    (``validate_criteria``); ``TravelBotService.search`` now runs the same
+    check on every criteria it resolves before touching the provider.
+    """
+
+    def test_AC1_criteria_carries_the_single_round_trip_pair(self) -> None:
         criteria = make_criteria(
             date_start=date(2027, 2, 8),
             date_end=date(2027, 3, 1),
         )
-        plan = build_search_plan(settings, criteria, today=date(2027, 2, 1))
-        self.assertEqual(plan.origin, "TPE")
-        self.assertEqual(plan.destination, "FUK")
-        self.assertEqual(plan.airlines, ("BR", "CI", "CX", "IT", "JL", "JX"))
-        self.assertEqual(plan.departure_dates, (date(2027, 2, 8),))
-        self.assertEqual(plan.date_start, date(2027, 2, 8))
-        self.assertEqual(plan.date_end, date(2027, 3, 1))
-        self.assertEqual(
-            plan.return_date(date(2027, 2, 8)), date(2027, 3, 1)
-        )
+        validate_criteria(criteria, today=date(2027, 2, 1))
+        self.assertEqual(criteria.origin, "TPE")
+        self.assertEqual(criteria.destination, "FUK")
+        self.assertEqual(criteria.airlines, ("BR", "CI", "CX", "IT", "JL", "JX"))
+        self.assertEqual(criteria.date_start, date(2027, 2, 8))
+        self.assertEqual(criteria.date_end, date(2027, 3, 1))
 
     def test_AC3_rejects_past_start_and_reversed_dates(self) -> None:
-        settings = make_settings(Path("/tmp"))
         with self.assertRaises(SearchValidationError) as raised:
-            build_search_plan(
-                settings,
+            validate_criteria(
                 make_criteria(
                     date_start=date(2027, 2, 8),
                     date_end=date(2027, 2, 7),
@@ -58,8 +53,7 @@ class SearchPlanTests(unittest.TestCase):
             )
         self.assertEqual(raised.exception.field, "date_start")
         with self.assertRaises(SearchValidationError) as raised:
-            build_search_plan(
-                settings,
+            validate_criteria(
                 make_criteria(
                     date_start=date(2027, 1, 31),
                     date_end=date(2027, 2, 7),
@@ -69,17 +63,13 @@ class SearchPlanTests(unittest.TestCase):
         self.assertEqual(raised.exception.field, "date_start")
 
     def test_AC2_accepts_departure_today_and_same_day_return(self) -> None:
-        settings = make_settings(Path("/tmp"))
-        plan = build_search_plan(
-            settings,
-            make_criteria(
-                date_start=date(2027, 2, 1),
-                date_end=date(2027, 2, 1),
-            ),
-            today=date(2027, 2, 1),
+        criteria = make_criteria(
+            date_start=date(2027, 2, 1),
+            date_end=date(2027, 2, 1),
         )
-        self.assertEqual(plan.departure_dates, (date(2027, 2, 1),))
-        self.assertEqual(plan.date_end, date(2027, 2, 1))
+        validate_criteria(criteria, today=date(2027, 2, 1))
+        self.assertEqual(criteria.date_start, date(2027, 2, 1))
+        self.assertEqual(criteria.date_end, date(2027, 2, 1))
 
 
 class SelectOutcomeTests(unittest.TestCase):

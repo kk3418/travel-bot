@@ -12,7 +12,7 @@ from fast_flights import FlightQuery, Passengers, Query, create_query
 from fast_flights.exceptions import FlightsNotFound
 from fast_flights.parser import parse as parse_fast_flights
 
-from .models import DateSearchResult, FlightOffer, SearchPlan
+from .models import DateSearchResult, FlightOffer, SearchCriteria
 
 logger = logging.getLogger(__name__)
 
@@ -65,36 +65,30 @@ class FastFlightsProvider:
 
     async def search(
         self,
-        plan: SearchPlan,
+        criteria: SearchCriteria,
         *,
         now: datetime,
     ) -> tuple[DateSearchResult, ...]:
-        results: list[DateSearchResult] = []
-        for departure_date in plan.departure_dates:
-            results.append(await self._search_date(plan, departure_date, now))
-        statuses = [result.status for result in results]
+        result = await self._search_date(criteria, now)
         logger.info(
-            "fast-flights search %s->%s: %d date(s), %d ok, %d no_results, %d errors",
-            plan.origin,
-            plan.destination,
-            len(results),
-            statuses.count("ok"),
-            statuses.count("no_results"),
-            statuses.count("error"),
+            "fast-flights search %s->%s: 1 date, %s",
+            criteria.origin,
+            criteria.destination,
+            result.status,
         )
-        return tuple(results)
+        return (result,)
 
     async def close(self) -> None:
         return None
 
     async def _search_date(
         self,
-        plan: SearchPlan,
-        departure_date: date,
+        criteria: SearchCriteria,
         queried_at: datetime,
     ) -> DateSearchResult:
-        return_date = plan.return_date(departure_date)
-        query = build_query(plan, departure_date, return_date)
+        departure_date = criteria.date_start
+        return_date = criteria.date_end
+        query = build_query(criteria, departure_date, return_date)
         last_error: Exception | None = None
         for attempt in range(self._max_attempts):
             try:
@@ -117,7 +111,7 @@ class FastFlightsProvider:
                     # "no flights", not as a source failure.
                     logger.debug(
                         "fast-flights no-result payload for %s on %s: %s",
-                        plan.origin,
+                        criteria.origin,
                         departure_date,
                         error,
                     )
@@ -128,7 +122,7 @@ class FastFlightsProvider:
                     )
                 offers = self._parse_offers(
                     parsed,
-                    plan=plan,
+                    criteria=criteria,
                     departure_date=departure_date,
                     return_date=return_date,
                     query=query,
@@ -153,7 +147,7 @@ class FastFlightsProvider:
                         "fast-flights attempt %s/%s failed for %s on %s: %s",
                         attempt + 1,
                         self._max_attempts,
-                        plan.origin,
+                        criteria.origin,
                         departure_date,
                         error,
                     )
@@ -183,7 +177,7 @@ class FastFlightsProvider:
         self,
         parsed: Any,
         *,
-        plan: SearchPlan,
+        criteria: SearchCriteria,
         departure_date: date,
         return_date: date,
         query: Query,
@@ -201,7 +195,7 @@ class FastFlightsProvider:
                 name_to_code[name] = code
                 code_to_name.setdefault(code, name)
 
-        allowed = set(plan.airlines)
+        allowed = set(criteria.airlines)
         offers: list[FlightOffer] = []
         seen: set[tuple[str, time, time, int]] = set()
         booking_url = query.url()
@@ -254,7 +248,7 @@ class FastFlightsProvider:
                     break
                 if index == 0:
                     if (
-                        from_code != plan.origin
+                        from_code != criteria.origin
                         or departure_date_value != departure_date
                     ):
                         valid = False
@@ -292,7 +286,7 @@ class FastFlightsProvider:
                 )
             if not valid or not segment_details:
                 continue
-            if segment_details[-1]["to_code"] != plan.destination:
+            if segment_details[-1]["to_code"] != criteria.destination:
                 continue
             departure_time = segment_details[0]["departure_time"]
             arrival_time = segment_details[-1]["arrival_time"]
@@ -304,7 +298,7 @@ class FastFlightsProvider:
             if visible_codes is None:
                 logger.warning(
                     "Dropping itinerary with unverifiable airlines for %s on %s: %s",
-                    plan.origin,
+                    criteria.origin,
                     departure_date,
                     getattr(item, "airlines", None),
                 )
@@ -312,7 +306,7 @@ class FastFlightsProvider:
             if not visible_codes or not visible_codes <= allowed:
                 logger.warning(
                     "Dropping itinerary outside airline allowlist for %s on %s: %s",
-                    plan.origin,
+                    criteria.origin,
                     departure_date,
                     sorted(visible_codes),
                 )
@@ -328,8 +322,8 @@ class FastFlightsProvider:
             seen.add(key)
             offers.append(
                 FlightOffer(
-                    origin=plan.origin,
-                    destination=plan.destination,
+                    origin=criteria.origin,
+                    destination=criteria.destination,
                     departure_date=departure_date,
                     return_date=return_date,
                     airline=airline,
@@ -378,22 +372,24 @@ class FastFlightsProvider:
         return frozenset(codes)
 
 
-def build_query(plan: SearchPlan, departure_date: date, return_date: date) -> Query:
+def build_query(
+    criteria: SearchCriteria, departure_date: date, return_date: date
+) -> Query:
     return create_query(
         flights=[
             FlightQuery(
                 date=departure_date.isoformat(),
-                from_airport=plan.origin,
-                to_airport=plan.destination,
+                from_airport=criteria.origin,
+                to_airport=criteria.destination,
                 max_stops=1,
-                airlines=list(plan.airlines),
+                airlines=list(criteria.airlines),
             ),
             FlightQuery(
                 date=return_date.isoformat(),
-                from_airport=plan.destination,
-                to_airport=plan.origin,
+                from_airport=criteria.destination,
+                to_airport=criteria.origin,
                 max_stops=1,
-                airlines=list(plan.airlines),
+                airlines=list(criteria.airlines),
             ),
         ],
         seat="economy",

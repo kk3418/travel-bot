@@ -419,8 +419,6 @@ class SearchTests(ServiceTestsBase):
         self.assertEqual(plan.destination, "FUK")
         self.assertEqual(plan.date_start, departure)
         self.assertEqual(plan.date_end, return_date)
-        self.assertEqual(plan.departure_dates, (departure,))
-        self.assertEqual(plan.return_date(departure), return_date)
         self.assertFalse(hasattr(plan, "trip_days"))
         self.assertEqual(
             plan.airlines, ("BR", "CI", "CX", "IT", "JL", "JX")
@@ -2029,22 +2027,21 @@ class BlockingReplyLineClient(FakeLineClient):
 
 def results_for_plan(plan):
     airline_code = plan.airlines[0] if plan.airlines else "CI"
-    return tuple(
+    return (
         make_date_result(
-            departure_date,
-            return_date=plan.return_date(departure_date),
+            plan.date_start,
+            return_date=plan.date_end,
             offers=(
                 make_offer(
                     origin=plan.origin,
                     destination=plan.destination,
-                    departure_date=departure_date,
-                    return_date=plan.return_date(departure_date),
+                    departure_date=plan.date_start,
+                    return_date=plan.date_end,
                     airline=f"航空公司 {airline_code}",
                     airline_code=airline_code,
                 ),
             ),
-        )
-        for departure_date in plan.departure_dates
+        ),
     )
 
 
@@ -2182,12 +2179,8 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
             self.assertEqual(outcome.status, "results")
             self.assertEqual(len(provider.plans), 1)
             plan = provider.plans[-1]
-            self.assertEqual(plan.departure_dates, (date(2027, 1, 1),))
             self.assertEqual(plan.date_start, date(2027, 1, 1))
             self.assertEqual(plan.date_end, date(2027, 3, 1))
-            self.assertEqual(
-                plan.return_date(date(2027, 1, 1)), date(2027, 3, 1)
-            )
         finally:
             second_store.close()
 
@@ -2233,14 +2226,8 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
                 ),
             ],
         )
-        self.assertEqual(
-            provider.plans[0].return_date(date(2027, 2, 8)),
-            date(2027, 2, 15),
-        )
-        self.assertEqual(
-            provider.plans[1].return_date(date(2027, 2, 8)),
-            date(2027, 2, 21),
-        )
+        self.assertEqual(provider.plans[0].date_end, date(2027, 2, 15))
+        self.assertEqual(provider.plans[1].date_end, date(2027, 2, 21))
         a_result = line.push_requests[0][1][0]
         b_result = line.push_requests[1][1][0]
         self.assertIn("TPE ⇄ KIX", message_text_content(a_result))
@@ -2508,10 +2495,6 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         plan = provider.plans[0]
         self.assertEqual(plan.date_start, date(2026, 12, 15))
         self.assertEqual(plan.date_end, date(2026, 12, 22))
-        self.assertEqual(plan.departure_dates, (date(2026, 12, 15),))
-        self.assertEqual(
-            plan.return_date(date(2026, 12, 15)), date(2026, 12, 22)
-        )
         self.assertIn(
             "回程 2026-12-22",
             message_text_content(line.push_requests[0][1][0]),
@@ -2954,13 +2937,12 @@ class GroupedDailyRunTests(ServiceTestsBase):
             self.assertEqual(bool(line.push_requests), push_expected)
 
         def all_no_results(plan):
-            return tuple(
+            return (
                 make_date_result(
-                    departure_date,
-                    return_date=plan.return_date(departure_date),
+                    plan.date_start,
+                    return_date=plan.date_end,
                     status="no_results",
-                )
-                for departure_date in plan.departure_dates
+                ),
             )
 
         def all_errors(plan):
@@ -3170,9 +3152,6 @@ class GroupedDailyRunTests(ServiceTestsBase):
             provider.plans[1].date_start, date(2026, 12, 16)
         )
         self.assertEqual(provider.plans[1].date_end, date(2026, 12, 23))
-        self.assertEqual(
-            provider.plans[1].departure_dates, (date(2026, 12, 16),)
-        )
         self.assertEqual(
             self.store.search_count(date(2026, 12, 14)), 1
         )
@@ -3557,8 +3536,6 @@ class DefaultCriteriaAndValidationTests(ServiceTestsBase):
         self.assertEqual(plan.destination, "FUK")
         self.assertEqual(plan.date_start, date(2026, 12, 22))
         self.assertEqual(plan.date_end, date(2026, 12, 29))
-        self.assertEqual(plan.departure_dates, (date(2026, 12, 22),))
-        self.assertEqual(plan.return_date(date(2026, 12, 22)), date(2026, 12, 29))
         self.assertEqual(
             plan.airlines, ("BR", "CI", "CX", "IT", "JL", "JX")
         )
@@ -3586,10 +3563,6 @@ class DefaultCriteriaAndValidationTests(ServiceTestsBase):
         next_plan = provider.plans[1]
         self.assertEqual(next_plan.date_start, date(2026, 12, 23))
         self.assertEqual(next_plan.date_end, date(2026, 12, 30))
-        self.assertEqual(next_plan.departure_dates, (date(2026, 12, 23),))
-        self.assertEqual(
-            next_plan.return_date(date(2026, 12, 23)), date(2026, 12, 30)
-        )
         next_offers = [
             offer
             for message in line.push_requests[-1][1]
@@ -3640,8 +3613,6 @@ class DefaultCriteriaAndValidationTests(ServiceTestsBase):
         self.assertEqual(plan.date_start, date(2027, 1, 1))
         self.assertEqual(plan.date_end, date(2027, 3, 1))
         self.assertEqual((plan.date_end - plan.date_start).days, 59)
-        self.assertEqual(plan.departure_dates, (date(2027, 1, 1),))
-        self.assertEqual(plan.return_date(date(2027, 1, 1)), date(2027, 3, 1))
         offers = [
             offer
             for message in line.push_requests[0][1]

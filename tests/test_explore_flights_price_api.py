@@ -119,8 +119,6 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         plan = self.provider.plans[0]
         self.assertEqual(plan.date_start, DEFAULT_START)
         self.assertEqual(plan.date_end, DEFAULT_END)
-        self.assertEqual(plan.departure_dates, (DEFAULT_START,))
-        self.assertEqual(plan.return_date(DEFAULT_START), DEFAULT_END)
         self.assertEqual(plan.destination, "FUK")
         self.assertEqual(sorted(plan.airlines), sorted(self.settings.airlines))
         self.assertFalse(hasattr(plan, "trip_days"))
@@ -163,8 +161,6 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan.destination, "KIX")
         self.assertEqual(plan.date_start, EXPLICIT_START)
         self.assertEqual(plan.date_end, explicit_end)
-        self.assertEqual(plan.departure_dates, (EXPLICIT_START,))
-        self.assertEqual(plan.return_date(EXPLICIT_START), explicit_end)
         self.assertEqual(plan.airlines, ("BR", "CI", "JL"))
         self.assertEqual(self.settings.destination, "FUK")
         self.assertEqual(
@@ -203,7 +199,6 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan.destination, "KIX")
         self.assertEqual(plan.date_start, DEFAULT_START)
         self.assertEqual(plan.date_end, DEFAULT_END)
-        self.assertEqual(plan.departure_dates, (DEFAULT_START,))
         self.assertEqual(sorted(plan.airlines), sorted(self.settings.airlines))
 
         response = await self.client.get(
@@ -232,8 +227,6 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan.destination, "FUK")
         self.assertEqual(plan.date_start, DEFAULT_START)
         self.assertEqual(plan.date_end, explicit_end)
-        self.assertEqual(plan.departure_dates, (DEFAULT_START,))
-        self.assertEqual(plan.return_date(DEFAULT_START), explicit_end)
 
     async def test_ac10_partial_date_params_fallback_then_validate(self) -> None:
         for params in (
@@ -359,7 +352,6 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         plan = self.provider.plans[0]
         self.assertEqual(plan.date_start, EXPLICIT_START)
         self.assertEqual(plan.date_end, EXPLICIT_END)
-        self.assertEqual(plan.departure_dates, (EXPLICIT_START,))
         self.assertFalse(hasattr(plan, "trip_days"))
 
         for trip_days in ("6", "1", "15", "abc", "1.5", "+6"):
@@ -419,8 +411,6 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         plan = self.provider.plans[0]
         self.assertEqual(plan.date_start, LONG_START)
         self.assertEqual(plan.date_end, LONG_END)
-        self.assertEqual(plan.departure_dates, (LONG_START,))
-        self.assertEqual(plan.return_date(LONG_START), LONG_END)
         self.assertEqual(plan.airlines, ("BR", "CI", "JL"))
         self.assertEqual(
             self.store.get_user_search_settings("line:U-1"), saved
@@ -1112,12 +1102,7 @@ class ExploreFlightsPriceCrossMidnightTests(unittest.IsolatedAsyncioTestCase):
                 if len(self.plans) == 1:
                     self.started.set()
                     await self.release.wait()
-                return tuple(
-                    make_date_result(
-                        departure_date, status="no_results"
-                    )
-                    for departure_date in plan.departure_dates
-                )
+                return (make_date_result(plan.date_start, status="no_results"),)
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -1184,10 +1169,6 @@ class ExploreFlightsPriceCrossMidnightTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(
                     provider.plans[1].date_end, date(2026, 12, 23)
-                )
-                self.assertEqual(
-                    provider.plans[1].departure_dates,
-                    (date(2026, 12, 16),),
                 )
                 self.assertEqual(store.search_count(date(2026, 12, 14)), 1)
                 self.assertEqual(store.search_count(date(2026, 12, 15)), 1)
