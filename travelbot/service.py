@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-import calendar
 import logging
-import re
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from typing import Callable
@@ -18,12 +16,53 @@ from .bot.base import (
     TransportRouter,
 )
 from .bot.commands import CommandError, SlashCommand, parse_slash_command
+from .bot.line import (
+    _LINE_DATES_END_PICKER_DATA,
+    _LINE_DATES_END_PICKER_LABEL,
+    _LINE_DATES_START_PICKER_DATA,
+    _LINE_DATES_START_PICKER_LABEL,
+    _LINE_INTERACTIVE_MAX_END_DATE,
+    _LINE_INTERACTIVE_MAX_START_DATE,
+    _LINE_INTERACTIVE_MIN_DATE,
+)
 from .bot.message import (
     CarouselMessage,
     LineDatePickerAction,
     LineMenu,
     Message,
     StatusMessage,
+)
+from .bot.telegram import (
+    _TELEGRAM_CALENDAR_DAY_PREFIX,
+    _TELEGRAM_CALENDAR_MAX_MONTHS,
+    _TELEGRAM_CALENDAR_NAV_PREFIX,
+    _TELEGRAM_CALENDAR_NOOP,
+    _TELEGRAM_REMOVE_KEYBOARD,
+    _add_calendar_months,
+    _calendar_month,
+    _force_reply_markup,
+    _parse_calendar_day,
+    _parse_calendar_month,
+    _telegram_airline_keyboard,
+    _telegram_calendar_keyboard,
+    _telegram_date_keyboard,
+)
+# Message templates live in bot.texts; re-exported here because callers
+# (api.py) and tests import them from travelbot.service.
+from .bot.texts import (
+    AIRLINES_ADD_PROMPT,
+    AIRLINES_AT_LEAST_ONE_MESSAGE,
+    GLOBAL_ERROR_MESSAGE,
+    NO_PUSH_CONTENT_MESSAGE,
+    QUERY_IN_PROGRESS_MESSAGE,
+    QUOTA_EXHAUSTED_MESSAGE,
+    RATE_LIMITED_MESSAGE,
+    SOURCE_UNCONFIGURED_MESSAGE,
+    TELEGRAM_DATES_END_PROMPT_TEMPLATE,
+    TELEGRAM_DATES_START_PROMPT_TEMPLATE,
+    TELEGRAM_DESTINATION_PROMPT_TEMPLATE,
+    TELEGRAM_WELCOME_MESSAGE_TEMPLATE,
+    WELCOME_MESSAGE_TEMPLATE,
 )
 from .config import Settings
 from .criteria import (
@@ -50,52 +89,6 @@ from .provider import FlightProvider, FlightProviderError, FlightSourceNotConfig
 from .store import NOTIFY_TIME_PATTERN, NotificationStore, mask_user_id
 
 logger = logging.getLogger(__name__)
-SOURCE_UNCONFIGURED_MESSAGE = "目前尚未設定可用查價來源，無法查詢機票"
-QUERY_IN_PROGRESS_MESSAGE = "查詢中，完成後會再傳送結果。"
-NO_PUSH_CONTENT_MESSAGE = "今日無符合條件的推播內容。"
-QUOTA_EXHAUSTED_MESSAGE = "查價額度已用盡，請明天再試。"
-RATE_LIMITED_MESSAGE = "查詢次數過多，請稍後再試。"
-GLOBAL_ERROR_MESSAGE = "查詢暫時無法完成，請稍後再試。"
-WELCOME_MESSAGE_TEMPLATE = (
-    "歡迎使用機票提醒 bot！\n"
-    "目前航線：{origin} ⇄ {destination}\n"
-    "可用指令：\n"
-    "/query — 立即查詢目前設定\n"
-    "/destination [3碼IATA] — 查看或設定目的地\n"
-    "/airlines — 查看或設定航空公司清單\n"
-    "/dates [出發日] [回程日] — 查看或設定出發與回程日期\n"
-    "/notify [HH:MM|off] — 查看或設定每日推播時間（24 小時制）\n"
-    "/reset — 清除個人設定，回復預設"
-)
-TELEGRAM_WELCOME_MESSAGE_TEMPLATE = WELCOME_MESSAGE_TEMPLATE
-TELEGRAM_DESTINATION_PROMPT_TEMPLATE = (
-    "目前旅遊目的地：{destination}（出發地：{origin}）。\n"
-    "請回覆新的目的地（3 碼 IATA，例如 KIX）。"
-)
-TELEGRAM_DATES_START_PROMPT_TEMPLATE = (
-    "目前出發日期：{date_start}（回程日期：{date_end}）。\n"
-    "請選擇或回覆出發日期（YYYY-MM-DD）。"
-)
-TELEGRAM_DATES_END_PROMPT_TEMPLATE = (
-    "出發日期：{date_start}。\n"
-    "請選擇或回覆回程日期（YYYY-MM-DD）。"
-)
-AIRLINES_ADD_PROMPT = "請回覆要新增的航空公司代碼（2 碼英數，例如 CI）。"
-AIRLINES_AT_LEAST_ONE_MESSAGE = "至少需保留 1 家航空公司。"
-_TELEGRAM_REMOVE_KEYBOARD: dict[str, object] = {"remove_keyboard": True}
-_LINE_INTERACTIVE_MIN_DATE = date(1900, 1, 1)
-_LINE_INTERACTIVE_MAX_START_DATE = date(2100, 12, 30)
-_LINE_INTERACTIVE_MAX_END_DATE = date(2100, 12, 31)
-_LINE_DATES_START_PICKER_DATA = "line_settings:dates_start"
-_LINE_DATES_END_PICKER_DATA = "line_settings:dates_end"
-_LINE_DATES_START_PICKER_LABEL = "選擇出發日期"
-_LINE_DATES_END_PICKER_LABEL = "選擇回程日期"
-_TELEGRAM_DATE_BUTTON_DAYS = 14
-_TELEGRAM_CALENDAR_MAX_MONTHS = 12
-_TELEGRAM_CALENDAR_NAV_PREFIX = "tgd:n:"
-_TELEGRAM_CALENDAR_DAY_PREFIX = "tgd:d:"
-_TELEGRAM_CALENDAR_NOOP = "tgd:x"
-_TELEGRAM_CALENDAR_WEEKDAYS = ("日", "一", "二", "三", "四", "五", "六")
 
 
 @dataclass(frozen=True)
@@ -108,142 +101,6 @@ class _PendingTelegramSetting:
 class _PendingLineSetting:
     action: str
     date_start: date | None = None
-
-
-def _force_reply_markup(placeholder: str) -> dict[str, object]:
-    return {
-        "force_reply": True,
-        "input_field_placeholder": placeholder,
-    }
-
-
-def _telegram_date_keyboard(start_date: date) -> dict[str, object]:
-    buttons: list[dict[str, str]] = []
-    for offset in range(_TELEGRAM_DATE_BUTTON_DAYS):
-        try:
-            value = start_date + timedelta(days=offset)
-        except OverflowError:
-            break
-        buttons.append({"text": value.isoformat()})
-    rows = [buttons[index : index + 4] for index in range(0, len(buttons), 4)]
-    return {
-        "keyboard": rows,
-        "one_time_keyboard": True,
-        "resize_keyboard": True,
-    }
-
-
-def _add_calendar_months(day: date, months: int) -> date:
-    total = day.year * 12 + (day.month - 1) + months
-    year, month_zero = divmod(total, 12)
-    month = month_zero + 1
-    if year < 1 or year > 9999:
-        raise OverflowError("resulting date is out of range")
-    last_day = calendar.monthrange(year, month)[1]
-    return date(year, month, min(day.day, last_day))
-
-
-def _calendar_month(day: date) -> date:
-    return date(day.year, day.month, 1)
-
-
-def _shift_calendar_month(month: date, delta: int) -> date:
-    try:
-        return _add_calendar_months(month, delta)
-    except (OverflowError, ValueError):
-        return month
-
-
-def _parse_calendar_month(data: str) -> date | None:
-    if not data.startswith(_TELEGRAM_CALENDAR_NAV_PREFIX):
-        return None
-    raw = data[len(_TELEGRAM_CALENDAR_NAV_PREFIX) :]
-    match = re.fullmatch(r"(\d{4})-(\d{2})", raw)
-    if match is None:
-        return None
-    year = int(match.group(1))
-    month = int(match.group(2))
-    if not 1 <= month <= 12:
-        return None
-    try:
-        return date(year, month, 1)
-    except ValueError:
-        return None
-
-
-def _parse_calendar_day(data: str) -> date | None:
-    if not data.startswith(_TELEGRAM_CALENDAR_DAY_PREFIX):
-        return None
-    raw = data[len(_TELEGRAM_CALENDAR_DAY_PREFIX) :]
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw) is None:
-        return None
-    try:
-        return date.fromisoformat(raw)
-    except ValueError:
-        return None
-
-
-def _telegram_calendar_button(text: str, data: str) -> dict[str, str]:
-    return {"text": text, "callback_data": data}
-
-
-def _telegram_calendar_keyboard(today: date, view_month: date) -> dict[str, object]:
-    max_date = _add_calendar_months(today, _TELEGRAM_CALENDAR_MAX_MONTHS)
-    view = _calendar_month(view_month)
-    prev_month = _shift_calendar_month(view, -1)
-    next_month = _shift_calendar_month(view, 1)
-    rows: list[list[dict[str, str]]] = [
-        [
-            _telegram_calendar_button(
-                "◀",
-                f"{_TELEGRAM_CALENDAR_NAV_PREFIX}{prev_month:%Y-%m}",
-            ),
-            _telegram_calendar_button(
-                f"{view.year}年{view.month}月", _TELEGRAM_CALENDAR_NOOP
-            ),
-            _telegram_calendar_button(
-                "▶",
-                f"{_TELEGRAM_CALENDAR_NAV_PREFIX}{next_month:%Y-%m}",
-            ),
-        ],
-        [
-            _telegram_calendar_button(weekday, _TELEGRAM_CALENDAR_NOOP)
-            for weekday in _TELEGRAM_CALENDAR_WEEKDAYS
-        ],
-    ]
-    first_weekday = (calendar.weekday(view.year, view.month, 1) + 1) % 7
-    cells = [
-        _telegram_calendar_button("·", _TELEGRAM_CALENDAR_NOOP)
-        for _ in range(first_weekday)
-    ]
-    days_in_month = calendar.monthrange(view.year, view.month)[1]
-    for day in range(1, days_in_month + 1):
-        current = date(view.year, view.month, day)
-        if today <= current <= max_date:
-            data = f"{_TELEGRAM_CALENDAR_DAY_PREFIX}{current.isoformat()}"
-        else:
-            data = _TELEGRAM_CALENDAR_NOOP
-        cells.append(_telegram_calendar_button(str(day), data))
-    while len(cells) % 7:
-        cells.append(_telegram_calendar_button("·", _TELEGRAM_CALENDAR_NOOP))
-    for index in range(0, len(cells), 7):
-        rows.append(cells[index : index + 7])
-    return {"inline_keyboard": rows}
-
-
-def _telegram_airline_keyboard(codes: tuple[str, ...]) -> dict[str, object]:
-    buttons = [
-        {"text": f"/airlines toggle {code}"} for code in codes
-    ] + [
-        {"text": "/airlines add"},
-        {"text": "/airlines reset"},
-    ]
-    rows = [buttons[index : index + 2] for index in range(0, len(buttons), 2)]
-    return {
-        "keyboard": rows,
-        "one_time_keyboard": True,
-        "resize_keyboard": True,
-    }
 
 
 @dataclass(frozen=True)

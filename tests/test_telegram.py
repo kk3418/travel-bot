@@ -48,6 +48,8 @@ from travelbot.bot.telegram import (
     HttpTelegramClient,
     TelegramApiError,
     TelegramPoller,
+    _add_calendar_months,
+    _telegram_calendar_keyboard,
     compose_telegram,
     message_payloads,
     normalize_update,
@@ -65,8 +67,6 @@ from travelbot.service import (
     NO_PUSH_CONTENT_MESSAGE,
     QUERY_IN_PROGRESS_MESSAGE,
     TravelBotService,
-    _add_calendar_months,
-    _telegram_calendar_keyboard,
 )
 from travelbot.store import NotificationStore
 
