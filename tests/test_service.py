@@ -33,7 +33,6 @@ from travelbot.bot.base import (
 from travelbot.bot.commands import (
     INVALID_AIRLINE_MESSAGE,
     NOTIFY_USAGE_MESSAGE,
-    NOTIFY_USAGE_MESSAGE,
     parse_slash_command,
 )
 from travelbot.bot.line import _message_objects
