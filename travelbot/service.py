@@ -47,7 +47,7 @@ from .models import (
 )
 from .pricing import MAX_RESULT_OFFERS, build_search_plan, select_outcome
 from .provider import FlightProvider, FlightProviderError, FlightSourceNotConfigured
-from .store import NotificationStore
+from .store import NOTIFY_TIME_PATTERN, NotificationStore, mask_user_id
 
 logger = logging.getLogger(__name__)
 SOURCE_UNCONFIGURED_MESSAGE = "目前尚未設定可用查價來源，無法查詢機票"
@@ -329,7 +329,7 @@ class TravelBotService:
             except ValueError:
                 logger.warning(
                     "Could not persist normalized settings for %s.",
-                    _mask_user_id(user_id),
+                    mask_user_id(user_id),
                     exc_info=True,
                 )
         overrides = normalized
@@ -342,7 +342,7 @@ class TravelBotService:
             logger.warning(
                 "Stored settings for %s conflict with current config (%s); "
                 "recovered criteria: destination=%s dates=%s..%s airlines=%s.",
-                _mask_user_id(user_id) if user_id else "daily group",
+                mask_user_id(user_id) if user_id else "daily group",
                 error,
                 recovered.destination,
                 recovered.date_start.isoformat(),
@@ -1882,7 +1882,7 @@ class TravelBotService:
                             messages,
                             context=(
                                 f"{group_label} -> "
-                                f"{_mask_user_id(recipient.key)}"
+                                f"{mask_user_id(recipient.key)}"
                             ),
                         )
                     except asyncio.CancelledError:
@@ -2013,14 +2013,5 @@ def _group_by_channel(
     return by_channel
 
 
-def _mask_user_id(user_id: str) -> str:
-    if len(user_id) <= 6:
-        return "***"
-    return f"{user_id[:3]}...{user_id[-3:]}"
-
-
-_NOTIFY_TIME_PATTERN = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
-
-
 def _is_notify_time(value: object) -> bool:
-    return isinstance(value, str) and _NOTIFY_TIME_PATTERN.fullmatch(value) is not None
+    return isinstance(value, str) and NOTIFY_TIME_PATTERN.fullmatch(value) is not None

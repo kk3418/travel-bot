@@ -33,7 +33,6 @@ from travelbot.bot.base import (
 from travelbot.bot.commands import (
     INVALID_AIRLINE_MESSAGE,
     NOTIFY_USAGE_MESSAGE,
-    TELEGRAM_NOTIFY_USAGE_MESSAGE,
     parse_slash_command,
 )
 from travelbot.bot.line import _message_objects
@@ -5518,7 +5517,7 @@ class NotifyCommandTests(ServiceTestsBase):
                 reply = await self.send_command(
                     service, telegram, TELEGRAM_CHANNEL, "123", text
                 )
-                self.assertEqual(reply, TELEGRAM_NOTIFY_USAGE_MESSAGE)
+                self.assertEqual(reply, NOTIFY_USAGE_MESSAGE)
                 self.assertEqual(
                     self.store.get_notify_setting("telegram:123"),
                     UserNotifySettings(),

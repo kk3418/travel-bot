@@ -5,23 +5,16 @@ from datetime import date
 
 from travelbot.bot.commands import (
     AIRLINES_USAGE_MESSAGE,
-    LINE_COMMAND_BUTTONS,
-    NOTIFY_USAGE_MESSAGE,
-    TELEGRAM_COMMAND_MENU,
-    TELEGRAM_NOTIFY_USAGE_MESSAGE,
     DATE_USAGE_MESSAGE,
     DESTINATION_USAGE_MESSAGE,
     HELP_USAGE_MESSAGE,
     INVALID_AIRLINE_MESSAGE,
     INVALID_DATE_MESSAGE,
+    LINE_COMMAND_BUTTONS,
+    NOTIFY_USAGE_MESSAGE,
     QUERY_USAGE_MESSAGE,
     RESET_USAGE_MESSAGE,
-    TELEGRAM_AIRLINES_USAGE_MESSAGE,
-    TELEGRAM_DATE_USAGE_MESSAGE,
-    TELEGRAM_DESTINATION_USAGE_MESSAGE,
-    TELEGRAM_INVALID_AIRLINE_MESSAGE,
-    TELEGRAM_QUERY_USAGE_MESSAGE,
-    TELEGRAM_RESET_USAGE_MESSAGE,
+    TELEGRAM_COMMAND_MENU,
     CommandError,
     SlashCommand,
     parse_slash_command,
@@ -127,7 +120,7 @@ class SlashCommandTests(unittest.TestCase):
                 self.assertEqual(str(raised.exception), NOTIFY_USAGE_MESSAGE)
         with self.assertRaises(CommandError) as raised:
             parse_slash_command("/notify 9:00", channel=TELEGRAM_CHANNEL)
-        self.assertEqual(str(raised.exception), TELEGRAM_NOTIFY_USAGE_MESSAGE)
+        self.assertEqual(str(raised.exception), NOTIFY_USAGE_MESSAGE)
 
     def test_line_command_buttons_and_telegram_menu_include_notify(self) -> None:
         self.assertEqual(
@@ -389,15 +382,15 @@ class TelegramSlashCommandTests(unittest.TestCase):
 
     def test_AC5_telegram_usage_errors_use_english_examples(self) -> None:
         cases = (
-            ("/query 8", TELEGRAM_QUERY_USAGE_MESSAGE),
-            ("/reset 8", TELEGRAM_RESET_USAGE_MESSAGE),
-            ("/destination FUK extra", TELEGRAM_DESTINATION_USAGE_MESSAGE),
-            ("/dates 2027-02-08", TELEGRAM_DATE_USAGE_MESSAGE),
+            ("/query 8", QUERY_USAGE_MESSAGE),
+            ("/reset 8", RESET_USAGE_MESSAGE),
+            ("/destination FUK extra", DESTINATION_USAGE_MESSAGE),
+            ("/dates 2027-02-08", DATE_USAGE_MESSAGE),
             (
                 "/dates 2027-02-08 2027-02-21 extra",
-                TELEGRAM_DATE_USAGE_MESSAGE,
+                DATE_USAGE_MESSAGE,
             ),
-            ("/airlines unknown", TELEGRAM_AIRLINES_USAGE_MESSAGE),
+            ("/airlines unknown", AIRLINES_USAGE_MESSAGE),
         )
         for text, expected in cases:
             with self.subTest(text=text):
@@ -411,7 +404,7 @@ class TelegramSlashCommandTests(unittest.TestCase):
                 with self.assertRaises(CommandError) as raised:
                     parse_slash_command(text, channel=TELEGRAM_CHANNEL)
                 self.assertEqual(
-                    str(raised.exception), TELEGRAM_INVALID_AIRLINE_MESSAGE
+                    str(raised.exception), INVALID_AIRLINE_MESSAGE
                 )
         for text in ("/dates 2027-2-8 2027-02-21", "/dates 2027-02-30 2027-03-01"):
             with self.subTest(text=text):

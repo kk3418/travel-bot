@@ -33,13 +33,13 @@ from travelbot.bot.base import (
     channel_key,
 )
 from travelbot.bot.commands import (
-    TELEGRAM_AIRLINES_USAGE_MESSAGE,
-    TELEGRAM_DATE_USAGE_MESSAGE,
-    TELEGRAM_DESTINATION_USAGE_MESSAGE,
-    TELEGRAM_INVALID_AIRLINE_MESSAGE,
-    TELEGRAM_NOTIFY_USAGE_MESSAGE,
-    TELEGRAM_QUERY_USAGE_MESSAGE,
-    TELEGRAM_RESET_USAGE_MESSAGE,
+    AIRLINES_USAGE_MESSAGE,
+    DATE_USAGE_MESSAGE,
+    DESTINATION_USAGE_MESSAGE,
+    INVALID_AIRLINE_MESSAGE,
+    NOTIFY_USAGE_MESSAGE,
+    QUERY_USAGE_MESSAGE,
+    RESET_USAGE_MESSAGE,
 )
 from travelbot.bot.line import _message_objects
 from travelbot.bot.message import CarouselMessage, StatusMessage
@@ -741,26 +741,26 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         cases = (
-            ("/query 8", TELEGRAM_QUERY_USAGE_MESSAGE),
-            ("/reset 8", TELEGRAM_RESET_USAGE_MESSAGE),
-            ("/destination FUK extra", TELEGRAM_DESTINATION_USAGE_MESSAGE),
-            ("/airlines unknown", TELEGRAM_AIRLINES_USAGE_MESSAGE),
-            ("/airlines add CI", TELEGRAM_AIRLINES_USAGE_MESSAGE),
-            ("/airlines reset now", TELEGRAM_AIRLINES_USAGE_MESSAGE),
-            ("/airlines toggle", TELEGRAM_AIRLINES_USAGE_MESSAGE),
-            ("/airlines toggle C", TELEGRAM_INVALID_AIRLINE_MESSAGE),
-            ("/airlines toggle C1X", TELEGRAM_INVALID_AIRLINE_MESSAGE),
-            ("/dates 2027-02-08", TELEGRAM_DATE_USAGE_MESSAGE),
+            ("/query 8", QUERY_USAGE_MESSAGE),
+            ("/reset 8", RESET_USAGE_MESSAGE),
+            ("/destination FUK extra", DESTINATION_USAGE_MESSAGE),
+            ("/airlines unknown", AIRLINES_USAGE_MESSAGE),
+            ("/airlines add CI", AIRLINES_USAGE_MESSAGE),
+            ("/airlines reset now", AIRLINES_USAGE_MESSAGE),
+            ("/airlines toggle", AIRLINES_USAGE_MESSAGE),
+            ("/airlines toggle C", INVALID_AIRLINE_MESSAGE),
+            ("/airlines toggle C1X", INVALID_AIRLINE_MESSAGE),
+            ("/dates 2027-02-08", DATE_USAGE_MESSAGE),
             (
                 "/dates 2027-02-08 2027-03-01 extra",
-                TELEGRAM_DATE_USAGE_MESSAGE,
+                DATE_USAGE_MESSAGE,
             ),
             ("/dates 2027-2-8 2027-02-21", "日期格式需為 YYYY-MM-DD。"),
-            ("/notify 9:00", TELEGRAM_NOTIFY_USAGE_MESSAGE),
-            ("/notify 24:00", TELEGRAM_NOTIFY_USAGE_MESSAGE),
-            ("/notify on", TELEGRAM_NOTIFY_USAGE_MESSAGE),
-            ("/notify 09:00 extra", TELEGRAM_NOTIFY_USAGE_MESSAGE),
-            ("/notify off extra", TELEGRAM_NOTIFY_USAGE_MESSAGE),
+            ("/notify 9:00", NOTIFY_USAGE_MESSAGE),
+            ("/notify 24:00", NOTIFY_USAGE_MESSAGE),
+            ("/notify on", NOTIFY_USAGE_MESSAGE),
+            ("/notify 09:00 extra", NOTIFY_USAGE_MESSAGE),
+            ("/notify off extra", NOTIFY_USAGE_MESSAGE),
         )
         for text, expected in cases:
             with self.subTest(text=text):
@@ -2007,11 +2007,11 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         )
 
         cases = (
-            ("/dates 2027-02-08", TELEGRAM_DATE_USAGE_MESSAGE),
-            ("/destination A B C", TELEGRAM_DESTINATION_USAGE_MESSAGE),
-            ("/airlines unknown", TELEGRAM_AIRLINES_USAGE_MESSAGE),
-            ("/airlines toggle C", TELEGRAM_INVALID_AIRLINE_MESSAGE),
-            ("/airlines add CI", TELEGRAM_AIRLINES_USAGE_MESSAGE),
+            ("/dates 2027-02-08", DATE_USAGE_MESSAGE),
+            ("/destination A B C", DESTINATION_USAGE_MESSAGE),
+            ("/airlines unknown", AIRLINES_USAGE_MESSAGE),
+            ("/airlines toggle C", INVALID_AIRLINE_MESSAGE),
+            ("/airlines add CI", AIRLINES_USAGE_MESSAGE),
         )
         for text, expected in cases:
             with self.subTest(text=text):

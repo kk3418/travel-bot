@@ -11,8 +11,9 @@ import httpx
 
 from travelbot.bot.base import LINE_CHANNEL, TELEGRAM_CHANNEL, ReplyTarget
 from travelbot.bot.commands import (
+    LINE_VOCABULARY,
     NOTIFY_USAGE_MESSAGE,
-    TELEGRAM_NOTIFY_USAGE_MESSAGE,
+    TELEGRAM_VOCABULARY,
     CommandError,
     parse_slash_command,
 )
@@ -415,8 +416,11 @@ class LineNotifyCommandParsingTests(unittest.TestCase):
                 self.assertEqual(command.notify_time, value)
         off = parse_slash_command("/notify off", channel=LINE_CHANNEL)
         self.assertEqual(off.action, "disable_notify")
+        # Cross-channel parity: LINE and Telegram share the notify usage
+        # copy; keep this as an explicit contract so a future split fails
+        # here instead of silently diverging.
         self.assertEqual(
-            TELEGRAM_NOTIFY_USAGE_MESSAGE, NOTIFY_USAGE_MESSAGE
+            LINE_VOCABULARY.notify_usage, TELEGRAM_VOCABULARY.notify_usage
         )
 
         telegram_command = parse_slash_command(
