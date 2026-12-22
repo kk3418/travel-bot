@@ -58,16 +58,15 @@ from .bot.telegram import (
 from .bot.texts import (
     AIRLINES_ADD_PROMPT,
     AIRLINES_AT_LEAST_ONE_MESSAGE,
+    DATES_END_PROMPT_TEMPLATE,
+    DATES_START_PROMPT_TEMPLATE,
+    DESTINATION_PROMPT_TEMPLATE,
     GLOBAL_ERROR_MESSAGE,
     NO_PUSH_CONTENT_MESSAGE,
     QUERY_IN_PROGRESS_MESSAGE,
     QUOTA_EXHAUSTED_MESSAGE,
     RATE_LIMITED_MESSAGE,
     SOURCE_UNCONFIGURED_MESSAGE,
-    TELEGRAM_DATES_END_PROMPT_TEMPLATE,
-    TELEGRAM_DATES_START_PROMPT_TEMPLATE,
-    TELEGRAM_DESTINATION_PROMPT_TEMPLATE,
-    TELEGRAM_WELCOME_MESSAGE_TEMPLATE,
     WELCOME_MESSAGE_TEMPLATE,
 )
 from .config import Settings
@@ -558,7 +557,7 @@ class TravelBotService:
         try:
             today = self.now().date()
             if action == "help":
-                message = self._welcome_message(recipient.channel)
+                message = self._welcome_message()
             elif action == "reset":
                 # Clear first so /reset also works when a config change made
                 # the stored overrides invalid.
@@ -920,7 +919,7 @@ class TravelBotService:
                     event.callback_message_id,
                     {"inline_keyboard": []},
                 )
-                message = TELEGRAM_DATES_END_PROMPT_TEMPLATE.format(
+                message = DATES_END_PROMPT_TEMPLATE.format(
                     date_start=selected.isoformat(),
                 )
                 delivered = await self._reply_telegram_status(
@@ -977,19 +976,15 @@ class TravelBotService:
                 postback_date=event.postback_date,
             )
 
-    def _welcome_message(self, channel: str) -> str:
-        template = (
-            TELEGRAM_WELCOME_MESSAGE_TEMPLATE
-            if channel == TELEGRAM_CHANNEL
-            else WELCOME_MESSAGE_TEMPLATE
-        )
-        return template.format(
+    def _welcome_message(self) -> str:
+        # LINE and Telegram share the same welcome copy.
+        return WELCOME_MESSAGE_TEMPLATE.format(
             origin=self.settings.origin,
             destination=self.settings.destination,
         )
 
     async def handle_follow(self, target: ReplyTarget) -> None:
-        message = self._welcome_message(target.channel)
+        message = self._welcome_message()
         try:
             await self.transport.reply(target, (StatusMessage(message),))
         except TransportError:

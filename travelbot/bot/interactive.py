@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import date, datetime
-from typing import TYPE_CHECKING, Awaitable, Callable
+from typing import TYPE_CHECKING, Awaitable, Callable, Protocol, runtime_checkable
 
 from ..criteria import (
     SearchValidationError,
@@ -33,9 +33,9 @@ from ..models import SearchCriteria
 from .base import Recipient, ReplyTarget
 from .texts import (
     AIRLINES_ADD_PROMPT,
-    TELEGRAM_DATES_END_PROMPT_TEMPLATE,
-    TELEGRAM_DATES_START_PROMPT_TEMPLATE,
-    TELEGRAM_DESTINATION_PROMPT_TEMPLATE,
+    DATES_END_PROMPT_TEMPLATE,
+    DATES_START_PROMPT_TEMPLATE,
+    DESTINATION_PROMPT_TEMPLATE,
 )
 
 if TYPE_CHECKING:
@@ -47,6 +47,20 @@ if TYPE_CHECKING:
 # The flow never inspects it; the injected send_status hook knows how
 # to attach it to the channel's message shape.
 PromptPayload = object
+
+
+@runtime_checkable
+class AirlinesMenuSender(Protocol):
+    """The channel's airlines-menu delivery hook (service injects it)."""
+
+    async def __call__(
+        self,
+        target: ReplyTarget,
+        recipient: Recipient,
+        criteria: SearchCriteria,
+        *,
+        prefix: str = "",
+    ) -> bool: ...
 
 
 @dataclass(frozen=True)
@@ -110,7 +124,7 @@ class ChannelBinding:
     send_status: Callable[
         [ReplyTarget, str, PromptPayload], Awaitable[bool]
     ]
-    send_airlines_menu: Callable[..., Awaitable[bool]]
+    send_airlines_menu: AirlinesMenuSender
 
 
 class InteractiveSettingFlow:
@@ -145,14 +159,14 @@ class InteractiveSettingFlow:
         criteria = self._effective_criteria(recipient, today)
         if action == "get_destination":
             pending = PendingSetting("destination")
-            message = TELEGRAM_DESTINATION_PROMPT_TEMPLATE.format(
+            message = DESTINATION_PROMPT_TEMPLATE.format(
                 destination=criteria.destination,
                 origin=criteria.origin,
             )
             payload: PromptPayload = self._binding.destination_prompt_payload
         elif action == "get_dates":
             pending = PendingSetting("dates_start")
-            message = TELEGRAM_DATES_START_PROMPT_TEMPLATE.format(
+            message = DATES_START_PROMPT_TEMPLATE.format(
                 date_start=criteria.date_start.isoformat(),
                 date_end=criteria.date_end.isoformat(),
             )
@@ -269,7 +283,7 @@ class InteractiveSettingFlow:
                     )
                 next_pending = PendingSetting("dates_end", date_start=start)
                 self._pending[key] = next_pending
-                message = TELEGRAM_DATES_END_PROMPT_TEMPLATE.format(
+                message = DATES_END_PROMPT_TEMPLATE.format(
                     date_start=start.isoformat(),
                 )
                 payload = self._binding.dates_end_prompt_payload(start)

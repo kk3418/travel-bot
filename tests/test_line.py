@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import unittest
+import unittest.mock
 from datetime import date
 
 import httpx
@@ -539,6 +540,24 @@ class LineResultCompositionTests(unittest.TestCase):
         self.assertEqual(len(messages), 1)
         self.assertIsInstance(messages[0], StatusMessage)
         self.assertIn("已略過", messages[0].text)
+
+    def test_flex_degradation_keeps_cheapest_first_prefix(self) -> None:
+        # Simulate a payload budget that only fits one bubble: the first
+        # page pops four offers from the tail, pagination stops there, and
+        # the result is one message holding the cheapest offer while the
+        # 19 dropped offers are counted in the warning log.
+        outcome = SearchOutcome(status="results", offers=self._offers(20))
+        with unittest.mock.patch(
+            "travelbot.bot.line.flex_payload_fits",
+            side_effect=lambda payload: len(payload["contents"]) <= 1,
+        ), self.assertLogs("travelbot.bot.line", level="WARNING") as logs:
+            messages = compose_carousel(outcome)
+        self.assertEqual(len(messages), 1)
+        self.assertIsInstance(messages[0], CarouselMessage)
+        self.assertEqual(
+            messages[0].offers, (self._offers(20)[0],)
+        )
+        self.assertIn("Skipped 19 offers", logs.output[0])
 
 
 class LineMenuRenderingTests(unittest.TestCase):

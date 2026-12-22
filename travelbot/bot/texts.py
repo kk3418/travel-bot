@@ -1,10 +1,10 @@
 """Channel-neutral message templates (moved from ``service.py``).
 
-Pure copy with no logic; ``service.py`` re-exports these names so
-callers and tests that import them from ``travelbot.service`` keep
-working. The ``TELEGRAM_``-prefixed prompt templates predate the merged
-LINE/Telegram interactive flow and are shared by both channels despite
-the name.
+Pure copy with no logic. ``service.py`` re-exports these names so
+callers that import them from ``travelbot.service`` keep working; the
+prompt templates are shared by both channels (they were historically
+named with a ``TELEGRAM_`` prefix that predated the merged
+LINE/Telegram interactive flow).
 """
 
 SOURCE_UNCONFIGURED_MESSAGE = "目前尚未設定可用查價來源，無法查詢機票"
@@ -24,16 +24,15 @@ WELCOME_MESSAGE_TEMPLATE = (
     "/notify [HH:MM|off] — 查看或設定每日推播時間（24 小時制）\n"
     "/reset — 清除個人設定，回復預設"
 )
-TELEGRAM_WELCOME_MESSAGE_TEMPLATE = WELCOME_MESSAGE_TEMPLATE
-TELEGRAM_DESTINATION_PROMPT_TEMPLATE = (
+DESTINATION_PROMPT_TEMPLATE = (
     "目前旅遊目的地：{destination}（出發地：{origin}）。\n"
     "請回覆新的目的地（3 碼 IATA，例如 KIX）。"
 )
-TELEGRAM_DATES_START_PROMPT_TEMPLATE = (
+DATES_START_PROMPT_TEMPLATE = (
     "目前出發日期：{date_start}（回程日期：{date_end}）。\n"
     "請選擇或回覆出發日期（YYYY-MM-DD）。"
 )
-TELEGRAM_DATES_END_PROMPT_TEMPLATE = (
+DATES_END_PROMPT_TEMPLATE = (
     "出發日期：{date_start}。\n"
     "請選擇或回覆回程日期（YYYY-MM-DD）。"
 )
