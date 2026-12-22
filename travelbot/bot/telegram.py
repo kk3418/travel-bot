@@ -19,6 +19,7 @@ from .base import (
     TransportError,
 )
 from .commands import TELEGRAM_COMMAND_MENU
+from .compose import paginate_with_tail_degradation
 from .message import CarouselMessage, Message, StatusMessage
 
 if TYPE_CHECKING:
@@ -168,26 +169,16 @@ def compose_telegram(outcome: SearchOutcome) -> tuple[Message, ...]:
         if len(offer_text(offer)) <= TELEGRAM_MAX_TEXT_CHARS
     )
     dropped = len(top) - len(deliverable)
-    pages: list[tuple[FlightOffer, ...]] = []
-    for start in range(0, len(deliverable), TELEGRAM_OFFERS_PER_MESSAGE):
-        if len(pages) >= TELEGRAM_MAX_MESSAGES:
-            break
-        original = list(
-            deliverable[start : start + TELEGRAM_OFFERS_PER_MESSAGE]
-        )
-        fitted = list(original)
-        while fitted and (
-            len(carousel_text(CarouselMessage(offers=tuple(fitted))))
-            > TELEGRAM_MAX_TEXT_CHARS
-        ):
-            fitted.pop()
-            dropped += 1
-        if len(fitted) < len(original):
-            dropped += max(0, len(deliverable) - (start + len(original)))
-            if fitted:
-                pages.append(tuple(fitted))
-            break
-        pages.append(tuple(fitted))
+    pages, loop_dropped = paginate_with_tail_degradation(
+        deliverable,
+        per_page=TELEGRAM_OFFERS_PER_MESSAGE,
+        max_pages=TELEGRAM_MAX_MESSAGES,
+        page_fits=lambda page: (
+            len(carousel_text(CarouselMessage(offers=page)))
+            <= TELEGRAM_MAX_TEXT_CHARS
+        ),
+    )
+    dropped += loop_dropped
     if not pages:
         return (
             StatusMessage(

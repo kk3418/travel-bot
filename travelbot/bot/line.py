@@ -11,6 +11,7 @@ import httpx
 
 from ..models import FlightOffer, SearchOutcome
 from .base import ReplyTarget, TransportError
+from .compose import paginate_with_tail_degradation
 from .commands import LINE_COMMAND_BUTTONS
 from .message import (
     CarouselMessage,
@@ -458,31 +459,20 @@ def compose_carousel(outcome: SearchOutcome) -> tuple[Message, ...]:
             ),
         )
 
-    selected: list[FlightOffer] = []
-    for start in range(0, len(top), CAROUSEL_OFFERS_PER_MESSAGE):
-        if len(selected) >= CAROUSEL_MAX_OFFERS:
-            break
-        original = list(top[start : start + CAROUSEL_OFFERS_PER_MESSAGE])
-        chunk = list(original)
-        while chunk and not flex_payload_fits(
-            build_offer_carousel(
-                tuple(build_offer_bubble(offer) for offer in chunk)
-            )
-        ):
-            chunk.pop()
-            dropped += 1
-        if len(chunk) < len(original):
-            # Tail degradation: stop once a page has to drop offers so the
-            # result remains a cheapest-first prefix.
-            dropped += max(
-                0, len(top) - (start + len(original))
-            )
-            if chunk:
-                selected.extend(chunk)
-            break
-        selected.extend(chunk)
+    def flex_page_fits(page: tuple[FlightOffer, ...]) -> bool:
+        return flex_payload_fits(
+            build_offer_carousel(tuple(build_offer_bubble(offer) for offer in page))
+        )
 
-    if not selected:
+    offer_pages, loop_dropped = paginate_with_tail_degradation(
+        top,
+        per_page=CAROUSEL_OFFERS_PER_MESSAGE,
+        max_pages=CAROUSEL_MAX_MESSAGES,
+        page_fits=flex_page_fits,
+    )
+    dropped += loop_dropped
+
+    if not offer_pages:
         return (
             StatusMessage(
                 OVERSIZED_OFFER_WARNING.format(
@@ -495,15 +485,7 @@ def compose_carousel(outcome: SearchOutcome) -> tuple[Message, ...]:
             "Skipped %s offers that did not fit the LINE message limits.",
             dropped,
         )
-    pages: list[CarouselMessage] = []
-    for start in range(0, len(selected), CAROUSEL_OFFERS_PER_MESSAGE):
-        chunk_offers = tuple(selected[start : start + CAROUSEL_OFFERS_PER_MESSAGE])
-        if not chunk_offers:
-            continue
-        pages.append(
-            CarouselMessage(
-                offers=chunk_offers,
-                failed_dates=outcome.failed_dates,
-            )
-        )
-    return tuple(pages)
+    return tuple(
+        CarouselMessage(offers=page, failed_dates=outcome.failed_dates)
+        for page in offer_pages
+    )
