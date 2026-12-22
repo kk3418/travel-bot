@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
 import html
 import logging
-from datetime import datetime
+import re
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -203,6 +205,154 @@ def compose_telegram(outcome: SearchOutcome) -> tuple[Message, ...]:
         CarouselMessage(offers=page, failed_dates=outcome.failed_dates)
         for page in pages
     )
+
+
+# --- Interactive setting keyboards (moved from service.py) ---
+
+# Payload that dismisses the reply/inline keyboard after a dates flow ends.
+_TELEGRAM_REMOVE_KEYBOARD: dict[str, object] = {"remove_keyboard": True}
+_TELEGRAM_DATE_BUTTON_DAYS = 14
+_TELEGRAM_CALENDAR_MAX_MONTHS = 12
+_TELEGRAM_CALENDAR_NAV_PREFIX = "tgd:n:"
+_TELEGRAM_CALENDAR_DAY_PREFIX = "tgd:d:"
+_TELEGRAM_CALENDAR_NOOP = "tgd:x"
+_TELEGRAM_CALENDAR_WEEKDAYS = ("日", "一", "二", "三", "四", "五", "六")
+
+
+def _force_reply_markup(placeholder: str) -> dict[str, object]:
+    return {
+        "force_reply": True,
+        "input_field_placeholder": placeholder,
+    }
+
+
+def _telegram_date_keyboard(start_date: date) -> dict[str, object]:
+    buttons: list[dict[str, str]] = []
+    for offset in range(_TELEGRAM_DATE_BUTTON_DAYS):
+        try:
+            value = start_date + timedelta(days=offset)
+        except OverflowError:
+            break
+        buttons.append({"text": value.isoformat()})
+    rows = [buttons[index : index + 4] for index in range(0, len(buttons), 4)]
+    return {
+        "keyboard": rows,
+        "one_time_keyboard": True,
+        "resize_keyboard": True,
+    }
+
+
+def _add_calendar_months(day: date, months: int) -> date:
+    total = day.year * 12 + (day.month - 1) + months
+    year, month_zero = divmod(total, 12)
+    month = month_zero + 1
+    if year < 1 or year > 9999:
+        raise OverflowError("resulting date is out of range")
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, min(day.day, last_day))
+
+
+def _calendar_month(day: date) -> date:
+    return date(day.year, day.month, 1)
+
+
+def _shift_calendar_month(month: date, delta: int) -> date:
+    try:
+        return _add_calendar_months(month, delta)
+    except (OverflowError, ValueError):
+        return month
+
+
+def _parse_calendar_month(data: str) -> date | None:
+    if not data.startswith(_TELEGRAM_CALENDAR_NAV_PREFIX):
+        return None
+    raw = data[len(_TELEGRAM_CALENDAR_NAV_PREFIX) :]
+    match = re.fullmatch(r"(\d{4})-(\d{2})", raw)
+    if match is None:
+        return None
+    year = int(match.group(1))
+    month = int(match.group(2))
+    if not 1 <= month <= 12:
+        return None
+    try:
+        return date(year, month, 1)
+    except ValueError:
+        return None
+
+
+def _parse_calendar_day(data: str) -> date | None:
+    if not data.startswith(_TELEGRAM_CALENDAR_DAY_PREFIX):
+        return None
+    raw = data[len(_TELEGRAM_CALENDAR_DAY_PREFIX) :]
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw) is None:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _telegram_calendar_button(text: str, data: str) -> dict[str, str]:
+    return {"text": text, "callback_data": data}
+
+
+def _telegram_calendar_keyboard(today: date, view_month: date) -> dict[str, object]:
+    max_date = _add_calendar_months(today, _TELEGRAM_CALENDAR_MAX_MONTHS)
+    view = _calendar_month(view_month)
+    prev_month = _shift_calendar_month(view, -1)
+    next_month = _shift_calendar_month(view, 1)
+    rows: list[list[dict[str, str]]] = [
+        [
+            _telegram_calendar_button(
+                "◀",
+                f"{_TELEGRAM_CALENDAR_NAV_PREFIX}{prev_month:%Y-%m}",
+            ),
+            _telegram_calendar_button(
+                f"{view.year}年{view.month}月", _TELEGRAM_CALENDAR_NOOP
+            ),
+            _telegram_calendar_button(
+                "▶",
+                f"{_TELEGRAM_CALENDAR_NAV_PREFIX}{next_month:%Y-%m}",
+            ),
+        ],
+        [
+            _telegram_calendar_button(weekday, _TELEGRAM_CALENDAR_NOOP)
+            for weekday in _TELEGRAM_CALENDAR_WEEKDAYS
+        ],
+    ]
+    first_weekday = (calendar.weekday(view.year, view.month, 1) + 1) % 7
+    cells = [
+        _telegram_calendar_button("·", _TELEGRAM_CALENDAR_NOOP)
+        for _ in range(first_weekday)
+    ]
+    days_in_month = calendar.monthrange(view.year, view.month)[1]
+    for day in range(1, days_in_month + 1):
+        current = date(view.year, view.month, day)
+        if today <= current <= max_date:
+            data = f"{_TELEGRAM_CALENDAR_DAY_PREFIX}{current.isoformat()}"
+        else:
+            data = _TELEGRAM_CALENDAR_NOOP
+        cells.append(_telegram_calendar_button(str(day), data))
+    while len(cells) % 7:
+        cells.append(_telegram_calendar_button("·", _TELEGRAM_CALENDAR_NOOP))
+    for index in range(0, len(cells), 7):
+        rows.append(cells[index : index + 7])
+    return {"inline_keyboard": rows}
+
+
+def _telegram_airline_keyboard(codes: tuple[str, ...]) -> dict[str, object]:
+    buttons = [
+        {"text": f"/airlines toggle {code}"} for code in codes
+    ] + [
+        {"text": "/airlines add"},
+        {"text": "/airlines reset"},
+    ]
+    rows = [buttons[index : index + 2] for index in range(0, len(buttons), 2)]
+    return {
+        "keyboard": rows,
+        "one_time_keyboard": True,
+        "resize_keyboard": True,
+    }
 
 
 class HttpTelegramClient:

@@ -34,6 +34,16 @@ LINE_DATEPICKER_MAX_LABEL_UNITS = 20
 LINE_DATEPICKER_MAX_DATA_CHARS = 300
 LINE_DATEPICKER_MIN_DATE = date(1900, 1, 1)
 LINE_DATEPICKER_MAX_DATE = date(2100, 12, 31)
+# Interactive date-setting flow (moved from service.py). The start picker tops
+# out one day before the return picker so a latest-possible start can still
+# get a return date inside the supported range.
+_LINE_INTERACTIVE_MIN_DATE = LINE_DATEPICKER_MIN_DATE
+_LINE_INTERACTIVE_MAX_START_DATE = date(2100, 12, 30)
+_LINE_INTERACTIVE_MAX_END_DATE = LINE_DATEPICKER_MAX_DATE
+_LINE_DATES_START_PICKER_DATA = "line_settings:dates_start"
+_LINE_DATES_END_PICKER_DATA = "line_settings:dates_end"
+_LINE_DATES_START_PICKER_LABEL = "選擇出發日期"
+_LINE_DATES_END_PICKER_LABEL = "選擇回程日期"
 # One search result is split into at most this many LINE flex messages, each
 # with at most this many offer bubbles (5 * 4 = 20 offers total).
 CAROUSEL_OFFERS_PER_MESSAGE = 5
