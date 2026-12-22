@@ -1,0 +1,43 @@
+# HTTP 查詢 API
+
+`GET /explore-flights-price` 回傳與 LINE／Telegram `/query` 同一管線的 JSON 結果（舊 `GET /query` 已移除）。參數皆選填，fallback：`destination` → config `destination`、`airlines` → config `airlines`、`date_start` → 當日動態預設出發日（明天）、`date_end` → 當日動態預設回程日（出發 +7 天）。API 不讀寫個人設定；相同有效條件與聊天查詢共用快取、短時限流與每日額度。
+
+## 參數
+
+| 參數 | 說明 |
+| --- | --- |
+| `destination` | IATA 3 碼（trim 後轉大寫），不得等於 config `origin`。 |
+| `airlines` | 選填，逗號分隔的 2 碼航空代碼（trim／轉大寫／去重）；覆寫 config 預設清單。空值或含非法代碼回 400 `field=airlines`。 |
+| `date_start` | 出發日，嚴格 `YYYY-MM-DD`；今天起可查，早於今天回 400。 |
+| `date_end` | 回程日，嚴格 `YYYY-MM-DD`；不得早於 `date_start`（同日允許）；無 14 天區間上限。 |
+
+- 舊參數 `trip_days` 忽略（不報錯、不影響日期語意）；未知參數忽略；重複參數取最後一個。
+- 參數先合併生效（含 fallback 預設日期）再驗證；只帶單邊 `date_start`／`date_end` 時另一邊用當日動態預設，合併結果不合法同樣回 400，因此自訂區間通常需同時帶 `date_start` 與 `date_end`。
+
+## 驗證順序與狀態
+
+1. `.env` 未設 `HTTP_QUERY_TOKEN` → **503**
+2. 未帶或錯誤 `Authorization: Bearer` → **401**
+3. 參數驗證失敗 → **400**（`{"error":"invalid_query_parameters","message":"...","field":"..."}`，不呼叫 provider、不計額度、不送 LINE）
+4. 合法查詢先看當日快取，快取命中直接回 200；需要實際搜尋時若短時限流已達上限回 **HTTP 429** `{"error":"rate_limited","message":"查詢次數過多，請稍後再試。"}`（不呼叫 provider、不扣每日額度、不新增搜尋事件）
+5. 每日額度用盡維持 HTTP 200 `status=quota_exhausted`；其餘一律回 200，用 `status` 區分。
+
+## 回應契約
+
+- 成功／其他狀態的 `status` 為 `results`／`quota_exhausted`／`unconfigured`／`no_results`／`error`；非 `results` 附可讀 `message`（`error` 另附 `error_message`）。
+- `results` 的 `offers` 最多 20 筆（依總價排序取最便宜），欄位含 `origin`／`destination`／`departure_date`／`return_date`／`airline`／`airline_code`／`departure_time`／`arrival_time`／`duration_minutes`／`total_price_twd`／`booking_url`／`source`／`queried_at`。
+- `failed_dates` 為查價失敗的日期（ISO 字串），不在 `offers` 也不在 `failed_dates` 代表查價完成但無符合航班。
+- 查詢只讀結果，不送 LINE 訊息；同日同條件（含 airlines）快取直接回傳、不計額度也不受限流影響；HTTP 搜尋與聊天查詢共用同一個全域短時限流與每日額度。
+
+## 呼叫範例
+
+```sh
+HTTP_QUERY_TOKEN=<32 字元以上隨機字串>
+curl -H "Authorization: Bearer <HTTP_QUERY_TOKEN>" \
+  "http://127.0.0.1:8080/explore-flights-price?destination=kix&date_start=2027-02-08&date_end=2027-02-15&airlines=CI,BR"
+# 經 ngrok 對外時另加 -H "ngrok-skip-browser-warning: 1"
+```
+
+## iPhone 捷徑（Shortcuts／Siri）
+
+新增捷徑 →「取得 URL 內容」：URL 填 `https://<你的-ngrok-domain>/explore-flights-price`（可加 query 參數，如 `destination`、`date_start`、`date_end`、`airlines`），方法 `GET`，Headers 加 `Authorization: Bearer <HTTP_QUERY_TOKEN>` 與 `ngrok-skip-browser-warning: 1`；執行後用「取得字典值」取 `status`／`offers`（若回 HTTP 429 表示短時查詢次數過多，稍後再試）。一次查詢只查單一來回日期組合（一次 Google Flights 請求，最多回 20 筆），可能數十秒，捷徑過長可能逾時；同日相同條件的每日推播或個人查詢會暖快取。
