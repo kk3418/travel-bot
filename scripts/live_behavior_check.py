@@ -42,7 +42,7 @@ from travelbot.criteria import default_date_range
 from travelbot.fast_flights_provider import FastFlightsProvider
 from travelbot.models import (
     DateSearchResult,
-    SearchPlan,
+    SearchCriteria,
     UserSearchSettings,
 )
 from travelbot.service import TravelBotService
@@ -80,11 +80,11 @@ class RecordingLine:
 
 
 class RecordingProvider:
-    """Delegates to the real provider, recording the plan and per-date results."""
+    """Delegates to the real provider, recording the criteria and results."""
 
     def __init__(self, inner: FastFlightsProvider) -> None:
         self.inner = inner
-        self.plans: list[SearchPlan] = []
+        self.plans: list[SearchCriteria] = []
         self.results: tuple[DateSearchResult, ...] = ()
 
     @property
@@ -92,7 +92,7 @@ class RecordingProvider:
         return self.inner.configured
 
     async def search(
-        self, plan: SearchPlan, *, now: datetime
+        self, plan: SearchCriteria, *, now: datetime
     ) -> tuple[DateSearchResult, ...]:
         self.plans.append(plan)
         self.results = await self.inner.search(plan, now=now)
@@ -175,8 +175,8 @@ async def run_daily_live() -> bool:
     default_start, default_end = default_date_range(NOW.date())
     assert default_start == date(2026, 12, 15)
     assert default_end == date(2026, 12, 22)
-    assert plan.departure_dates == (default_start,)
-    assert plan.return_date(default_start) == default_end
+    assert plan.date_start == default_start
+    assert plan.date_end == default_end
     if result.status not in {"notified", "notified_partial"}:
         return False
     pushes_by_user: dict[str, list[Message]] = {}
@@ -270,19 +270,18 @@ class PlanOnlyProvider:
     configured = True
 
     def __init__(self) -> None:
-        self.plans: list[SearchPlan] = []
+        self.plans: list[SearchCriteria] = []
 
     async def search(
-        self, plan: SearchPlan, *, now: datetime
+        self, plan: SearchCriteria, *, now: datetime
     ) -> tuple[DateSearchResult, ...]:
         self.plans.append(plan)
-        return tuple(
+        return (
             DateSearchResult(
-                departure_date=departure_date,
-                return_date=plan.return_date(departure_date),
+                departure_date=plan.date_start,
+                return_date=plan.date_end,
                 status="no_results",
-            )
-            for departure_date in plan.departure_dates
+            ),
         )
 
     async def close(self) -> None:

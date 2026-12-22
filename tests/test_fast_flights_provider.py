@@ -18,10 +18,10 @@ from fast_flights.parser import ResultList
 from fast_flights.pb.flights_pb2 import Info, Passenger, Seat
 
 from travelbot.fast_flights_provider import FastFlightsProvider, build_query
-from travelbot.models import SearchPlan
+from travelbot.models import SearchCriteria
 
 NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
-PLAN = SearchPlan(
+CRITERIA = SearchCriteria(
     origin="TPE",
     destination="FUK",
     date_start=date(2027, 2, 8),
@@ -86,7 +86,7 @@ def make_result_list(
 
 class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
     async def test_build_query_has_two_legs_and_allowlist(self) -> None:
-        query = build_query(PLAN, date(2027, 2, 8), date(2027, 2, 13))
+        query = build_query(CRITERIA, date(2027, 2, 8), date(2027, 2, 13))
         info = Info.FromString(query.to_bytes())
         self.assertEqual(info.trip, 1)
         self.assertEqual(info.seat, Seat.ECONOMY)
@@ -108,7 +108,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("tfs=", query.url())
 
     def test_build_query_supports_dynamic_destination_and_return_date(self) -> None:
-        plan = SearchPlan(
+        plan = SearchCriteria(
             origin="TPE",
             destination="KIX",
             date_start=date(2027, 2, 8),
@@ -116,7 +116,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             airlines=("CI", "BR"),
         )
         query = build_query(
-            plan, date(2027, 2, 8), plan.return_date(date(2027, 2, 8))
+            plan, date(2027, 2, 8), plan.date_end
         )
         info = Info.FromString(query.to_bytes())
         self.assertEqual(info.trip, 1)
@@ -137,7 +137,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
-        results = await provider.search(PLAN, now=NOW)
+        results = await provider.search(CRITERIA, now=NOW)
         self.assertEqual(len(results), 1)
         result = results[0]
         self.assertEqual(result.status, "ok")
@@ -167,7 +167,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
-        results = await provider.search(PLAN, now=NOW)
+        results = await provider.search(CRITERIA, now=NOW)
         offer = results[0].offers[0]
         self.assertEqual(offer.departure_time, time(0, 31))
         self.assertEqual(offer.arrival_time, time(0, 55))
@@ -191,7 +191,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
-        results = await provider.search(PLAN, now=NOW)
+        results = await provider.search(CRITERIA, now=NOW)
         offers = results[0].offers
         self.assertEqual([offer.airline_code for offer in offers], ["IT"])
         self.assertEqual(offers[0].total_price_twd, 16000)
@@ -212,7 +212,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
-        results = await provider.search(PLAN, now=NOW)
+        results = await provider.search(CRITERIA, now=NOW)
         self.assertEqual(results[0].status, "no_results")
 
     async def test_search_deduplicates_identical_offers(self) -> None:
@@ -223,7 +223,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
-        results = await provider.search(PLAN, now=NOW)
+        results = await provider.search(CRITERIA, now=NOW)
         self.assertEqual(len(results[0].offers), 1)
 
     async def test_empty_or_missing_metadata_is_no_results(self) -> None:
@@ -233,7 +233,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
-        results = await provider.search(PLAN, now=NOW)
+        results = await provider.search(CRITERIA, now=NOW)
         self.assertEqual(results[0].status, "no_results")
 
     async def test_parser_type_error_is_no_results_without_retry(self) -> None:
@@ -250,7 +250,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
-        results = await provider.search(PLAN, now=NOW)
+        results = await provider.search(CRITERIA, now=NOW)
         self.assertEqual(results[0].status, "no_results")
         self.assertEqual(calls, 1)
 
@@ -269,7 +269,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             retry_delay_seconds=0,
             max_attempts=2,
         )
-        results = await provider.search(PLAN, now=NOW)
+        results = await provider.search(CRITERIA, now=NOW)
         self.assertEqual(results[0].status, "error")
         self.assertEqual(calls, 2)
 
@@ -290,7 +290,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             retry_delay_seconds=0,
             max_attempts=2,
         )
-        results = await provider.search(PLAN, now=NOW)
+        results = await provider.search(CRITERIA, now=NOW)
         self.assertEqual(results[0].status, "ok")
         self.assertEqual(calls, 2)
 
@@ -320,7 +320,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         with patch(
             "travelbot.fast_flights_provider.asyncio.sleep", side_effect=fake_sleep
         ):
-            results = await provider.search(PLAN, now=NOW)
+            results = await provider.search(CRITERIA, now=NOW)
 
         self.assertEqual(len(results), 1)
         self.assertEqual(len(sleeps), 1)
@@ -347,7 +347,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         with patch(
             "travelbot.fast_flights_provider.asyncio.sleep", side_effect=fail_sleep
         ):
-            await provider.search(PLAN, now=NOW)
+            await provider.search(CRITERIA, now=NOW)
         self.assertEqual(draws, 0)
 
     def test_default_jitter_stays_within_expected_bounds(self) -> None:
@@ -404,7 +404,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             [itinerary],
             airlines=[("LJ", "Jin Air"), ("IT", "台灣虎航"), ("CI", "中華航空")],
         )
-        plan = SearchPlan(
+        plan = SearchCriteria(
             origin="TPE",
             destination="FUK",
             date_start=date(2027, 2, 8),
@@ -465,7 +465,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
-        results = await provider.search(PLAN, now=NOW)
+        results = await provider.search(CRITERIA, now=NOW)
         self.assertEqual(results[0].status, "no_results")
 
     async def test_nonstop_airport_and_date_mismatches_are_skipped(self) -> None:
@@ -483,7 +483,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
-        results = await provider.search(PLAN, now=NOW)
+        results = await provider.search(CRITERIA, now=NOW)
         self.assertEqual(results[0].status, "no_results")
 
 

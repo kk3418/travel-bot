@@ -45,7 +45,7 @@ from .models import (
     SearchOutcome,
     UserSearchSettings,
 )
-from .pricing import MAX_RESULT_OFFERS, build_search_plan, select_outcome
+from .pricing import MAX_RESULT_OFFERS, select_outcome
 from .provider import FlightProvider, FlightProviderError, FlightSourceNotConfigured
 from .store import NotificationStore
 
@@ -394,32 +394,20 @@ class TravelBotService:
         current = self.now()
         local_date = current.date()
         effective = resolve_for(local_date)
-        cached = self._cached_outcome(local_date, effective)
-        if cached is not None:
-            return cached
-
-        if not self.provider.configured:
-            return SearchOutcome(status="unconfigured")
-
-        plan = build_search_plan(self.settings, effective, today=local_date)
-        if not plan.departure_dates:
-            return SearchOutcome(status="no_results")
+        prechecked = self._precheck_outcome(local_date, effective)
+        if prechecked is not None:
+            return prechecked
 
         async with self._search_lock:
             # A long search can cross midnight while this request waits for
-            # the lock. Recompute the date, dynamic default criteria, and plan
-            # so the cache and quota always belong to the current local day.
+            # the lock. Recompute the date and dynamic default criteria so
+            # the cache and quota always belong to the current local day.
             current = self.now()
             local_date = current.date()
             effective = resolve_for(local_date)
-            cached = self._cached_outcome(local_date, effective)
-            if cached is not None:
-                return cached
-            plan = build_search_plan(self.settings, effective, today=local_date)
-            if not plan.departure_dates:
-                return SearchOutcome(status="no_results")
-            if not self.provider.configured:
-                return SearchOutcome(status="unconfigured")
+            prechecked = self._precheck_outcome(local_date, effective)
+            if prechecked is not None:
+                return prechecked
             claim = self.store.claim_search(
                 local_date,
                 current,
@@ -436,7 +424,9 @@ class TravelBotService:
             if claim == "rate_limited":
                 return SearchOutcome(status="rate_limited")
             try:
-                provider_results = await self.provider.search(plan, now=current)
+                provider_results = await self.provider.search(
+                    effective, now=current
+                )
             except FlightSourceNotConfigured:
                 return SearchOutcome(status="unconfigured")
             except Exception as error:
@@ -444,23 +434,20 @@ class TravelBotService:
                 return SearchOutcome(status="error", error_message=str(error))
 
             by_date = {
-                result.departure_date: result
-                for result in provider_results
-                if result.departure_date in plan.departure_dates
+                item.departure_date: item
+                for item in provider_results
+                if item.departure_date == effective.date_start
             }
-            normalized: list[DateSearchResult] = []
-            for departure_date in plan.departure_dates:
-                result = by_date.get(departure_date)
-                if result is None:
-                    result = DateSearchResult(
-                        departure_date=departure_date,
-                        return_date=plan.return_date(departure_date),
-                        status="error",
-                        error_message="Provider omitted a requested date.",
-                    )
-                normalized.append(result)
+            result = by_date.get(effective.date_start)
+            if result is None:
+                result = DateSearchResult(
+                    departure_date=effective.date_start,
+                    return_date=effective.date_end,
+                    status="error",
+                    error_message="Provider omitted a requested date.",
+                )
             outcome = select_outcome(
-                tuple(normalized), max_offers=MAX_RESULT_OFFERS
+                (result,), max_offers=MAX_RESULT_OFFERS
             )
             if outcome.status == "results":
                 self._cache[self._cache_key(local_date, effective)] = outcome
@@ -479,6 +466,17 @@ class TravelBotService:
         for key in stale:
             del self._cache[key]
         return self._cache.get(self._cache_key(local_date, criteria))
+
+    def _precheck_outcome(
+        self, local_date: date, criteria: SearchCriteria
+    ) -> SearchOutcome | None:
+        """Cache hit or unconfigured source, without claiming any quota."""
+        cached = self._cached_outcome(local_date, criteria)
+        if cached is not None:
+            return cached
+        if not self.provider.configured:
+            return SearchOutcome(status="unconfigured")
+        return None
 
     def _log_skip_once(
         self, key: str, local_date: date, message: str, *args: object
@@ -529,27 +527,10 @@ class TravelBotService:
         current = self.now()
         local_date = current.date()
         criteria = criteria_factory(local_date)
-        cached = self._cached_outcome(local_date, criteria)
-        if cached is not None:
+        prechecked = self._precheck_outcome(local_date, criteria)
+        if prechecked is not None:
             await self._reply_outcome(
-                target, recipient, cached
-            )
-            return
-
-        if not self.provider.configured:
-            await self._reply_outcome(
-                target,
-                recipient,
-                SearchOutcome(status="unconfigured"),
-            )
-            return
-
-        plan = build_search_plan(self.settings, criteria, today=local_date)
-        if not plan.departure_dates:
-            await self._reply_outcome(
-                target,
-                recipient,
-                SearchOutcome(status="no_results"),
+                target, recipient, prechecked
             )
             return
 
