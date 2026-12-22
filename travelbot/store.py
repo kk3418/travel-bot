@@ -106,7 +106,9 @@ CREATE TABLE IF NOT EXISTS user_daily_push_state (
 _AIRPORT_PATTERN = re.compile(r"^[A-Z]{3}$")
 _AIRLINE_PATTERN = re.compile(r"^[A-Z0-9]{2}$")
 _DATE_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
-_NOTIFY_TIME_PATTERN = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+# Shared HH:MM validation (24-hour, strict two-digit) used by command
+# parsing, service-level checks and store persistence.
+NOTIFY_TIME_PATTERN = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
 _TELEGRAM_OFFSET_KEY = "offset"
 _LEGACY_IMPORT_KEY = "legacy_allowlist_imported"
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -410,7 +412,7 @@ class NotificationStore:
             ):
                 logger.warning(
                     "Ignoring invalid stored destination for %s: %r",
-                    _mask_user_id(user_id),
+                    mask_user_id(user_id),
                     destination,
                 )
                 destination = None
@@ -529,7 +531,7 @@ class NotificationStore:
         except (TypeError, ValueError):
             logger.warning(
                 "Ignoring invalid stored notify enabled flag for %s: %r",
-                _mask_user_id(user_id),
+                mask_user_id(user_id),
                 raw_enabled,
             )
             return UserNotifySettings()
@@ -539,13 +541,13 @@ class NotificationStore:
         raw_start = row["start_date"]
         if (
             not isinstance(raw_time, str)
-            or not _NOTIFY_TIME_PATTERN.fullmatch(raw_time)
+            or not NOTIFY_TIME_PATTERN.fullmatch(raw_time)
             or not isinstance(raw_start, str)
             or not _DATE_PATTERN.fullmatch(raw_start)
         ):
             logger.warning(
                 "Ignoring invalid stored notify setting for %s: %r %r",
-                _mask_user_id(user_id),
+                mask_user_id(user_id),
                 raw_time,
                 raw_start,
             )
@@ -555,7 +557,7 @@ class NotificationStore:
         except ValueError:
             logger.warning(
                 "Ignoring invalid stored notify setting for %s: %r %r",
-                _mask_user_id(user_id),
+                mask_user_id(user_id),
                 raw_time,
                 raw_start,
             )
@@ -573,7 +575,7 @@ class NotificationStore:
         start_date: date,
         now: datetime,
     ) -> None:
-        if not isinstance(daily_time, str) or not _NOTIFY_TIME_PATTERN.fullmatch(
+        if not isinstance(daily_time, str) or not NOTIFY_TIME_PATTERN.fullmatch(
             daily_time
         ):
             raise ValueError("daily_time must use strict HH:MM (24-hour).")
@@ -644,7 +646,7 @@ class NotificationStore:
         allowed_channels: Iterable[str] | None = None,
     ) -> tuple[str, ...]:
         """Atomically claim enabled, registered, due users for local_date/time."""
-        if not isinstance(hhmm, str) or not _NOTIFY_TIME_PATTERN.fullmatch(hhmm):
+        if not isinstance(hhmm, str) or not NOTIFY_TIME_PATTERN.fullmatch(hhmm):
             raise ValueError("hhmm must use strict HH:MM (24-hour).")
         channels = (
             None
@@ -843,7 +845,7 @@ def _parse_stored_date_range(
     ):
         logger.warning(
             "Ignoring invalid stored date range for %s: %r..%r",
-            _mask_user_id(user_id),
+            mask_user_id(user_id),
             raw_start,
             raw_end,
         )
@@ -854,7 +856,7 @@ def _parse_stored_date_range(
     except ValueError:
         logger.warning(
             "Ignoring invalid stored date range for %s: %r..%r",
-            _mask_user_id(user_id),
+            mask_user_id(user_id),
             raw_start,
             raw_end,
         )
@@ -862,7 +864,7 @@ def _parse_stored_date_range(
     if start > end:
         logger.warning(
             "Ignoring invalid stored date range for %s: %r..%r",
-            _mask_user_id(user_id),
+            mask_user_id(user_id),
             raw_start,
             raw_end,
         )
@@ -897,7 +899,7 @@ def _parse_stored_airlines(
     if not isinstance(raw, str) or not raw.strip():
         logger.warning(
             "Ignoring invalid stored airlines for %s: %r",
-            _mask_user_id(user_id),
+            mask_user_id(user_id),
             raw,
         )
         return None
@@ -908,7 +910,7 @@ def _parse_stored_airlines(
     if not isinstance(decoded, list) or not decoded:
         logger.warning(
             "Ignoring invalid stored airlines for %s: %r",
-            _mask_user_id(user_id),
+            mask_user_id(user_id),
             raw,
         )
         return None
@@ -917,7 +919,7 @@ def _parse_stored_airlines(
         if not isinstance(item, str) or not _AIRLINE_PATTERN.fullmatch(item):
             logger.warning(
                 "Ignoring invalid stored airlines for %s: %r",
-                _mask_user_id(user_id),
+                mask_user_id(user_id),
                 raw,
             )
             return None
@@ -925,7 +927,8 @@ def _parse_stored_airlines(
     return tuple(sorted(codes))
 
 
-def _mask_user_id(user_id: str) -> str:
+def mask_user_id(user_id: str) -> str:
+    """Mask a platform user id for logging (shared with the service layer)."""
     if len(user_id) <= 6:
         return "***"
     return f"{user_id[:3]}...{user_id[-3:]}"

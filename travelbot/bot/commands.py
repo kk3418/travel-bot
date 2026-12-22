@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from datetime import date
 
@@ -9,6 +8,7 @@ from ..criteria import (
     normalize_airline_code,
     parse_date_value,
 )
+from ..store import NOTIFY_TIME_PATTERN
 from .base import LINE_CHANNEL, TELEGRAM_CHANNEL
 
 
@@ -25,7 +25,6 @@ AIRLINES_COMMAND = "/airlines"
 NOTIFY_COMMAND = "/notify"
 RESET_COMMAND = "/reset"
 HELP_COMMAND = "/help"
-_NOTIFY_TIME_PATTERN = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
 
 QUERY_USAGE_MESSAGE = f"請直接傳送「{QUERY_COMMAND}」執行立即查詢。"
 DESTINATION_USAGE_MESSAGE = (
@@ -59,41 +58,6 @@ LINE_COMMAND_BUTTONS: tuple[tuple[str, str], ...] = (
     ("航空", AIRLINES_COMMAND),
     ("推播", NOTIFY_COMMAND),
     ("重設", RESET_COMMAND),
-)
-
-TELEGRAM_QUERY_COMMAND = "/query"
-TELEGRAM_DESTINATION_COMMAND = "/destination"
-TELEGRAM_DATES_COMMAND = "/dates"
-TELEGRAM_AIRLINES_COMMAND = "/airlines"
-TELEGRAM_NOTIFY_COMMAND = "/notify"
-TELEGRAM_RESET_COMMAND = "/reset"
-
-TELEGRAM_QUERY_USAGE_MESSAGE = (
-    f"請直接傳送「{TELEGRAM_QUERY_COMMAND}」執行立即查詢。"
-)
-TELEGRAM_DESTINATION_USAGE_MESSAGE = (
-    f"用法：{TELEGRAM_DESTINATION_COMMAND} <3碼IATA>，例如："
-    f"{TELEGRAM_DESTINATION_COMMAND} FUK。"
-)
-TELEGRAM_DATE_USAGE_MESSAGE = (
-    f"用法：{TELEGRAM_DATES_COMMAND} <出發日> <回程日>，"
-    f"例如：{TELEGRAM_DATES_COMMAND} 2027-02-08 2027-02-15。"
-)
-TELEGRAM_AIRLINES_USAGE_MESSAGE = (
-    f"用法：{TELEGRAM_AIRLINES_COMMAND} 查看清單，或 "
-    f"{TELEGRAM_AIRLINES_COMMAND} toggle <2碼代碼>、"
-    f"{TELEGRAM_AIRLINES_COMMAND} add、{TELEGRAM_AIRLINES_COMMAND} reset。"
-)
-TELEGRAM_INVALID_AIRLINE_MESSAGE = (
-    "航空公司代碼需為 2 碼英數，例如：/airlines toggle CI。"
-)
-TELEGRAM_NOTIFY_USAGE_MESSAGE = (
-    "用法：/notify 查看目前推播狀態、"
-    "/notify HH:MM（24 小時制，例如 09:00）開啟並設定每日推播時間，"
-    "或 /notify off 關閉。"
-)
-TELEGRAM_RESET_USAGE_MESSAGE = (
-    f"請直接傳送「{TELEGRAM_RESET_COMMAND}」，即可清除個人設定。"
 )
 
 # Registered with Telegram's setMyCommands (command names must be Latin).
@@ -146,21 +110,24 @@ LINE_VOCABULARY = CommandVocabulary(
     help_usage=HELP_USAGE_MESSAGE,
 )
 
+# Telegram shares the English command tokens and usage copy with LINE; the
+# only channel difference is LINE's extra /help command (see
+# LINE_COMMAND_BUTTONS above and the help fields below).
 TELEGRAM_VOCABULARY = CommandVocabulary(
-    query=TELEGRAM_QUERY_COMMAND,
-    destination=TELEGRAM_DESTINATION_COMMAND,
-    dates=TELEGRAM_DATES_COMMAND,
-    airlines=TELEGRAM_AIRLINES_COMMAND,
-    notify=TELEGRAM_NOTIFY_COMMAND,
-    reset=TELEGRAM_RESET_COMMAND,
-    query_usage=TELEGRAM_QUERY_USAGE_MESSAGE,
-    destination_usage=TELEGRAM_DESTINATION_USAGE_MESSAGE,
-    date_usage=TELEGRAM_DATE_USAGE_MESSAGE,
+    query=QUERY_COMMAND,
+    destination=DESTINATION_COMMAND,
+    dates=DATE_COMMAND,
+    airlines=AIRLINES_COMMAND,
+    notify=NOTIFY_COMMAND,
+    reset=RESET_COMMAND,
+    query_usage=QUERY_USAGE_MESSAGE,
+    destination_usage=DESTINATION_USAGE_MESSAGE,
+    date_usage=DATE_USAGE_MESSAGE,
     invalid_date=INVALID_DATE_MESSAGE,
-    airlines_usage=TELEGRAM_AIRLINES_USAGE_MESSAGE,
-    invalid_airline=TELEGRAM_INVALID_AIRLINE_MESSAGE,
-    notify_usage=TELEGRAM_NOTIFY_USAGE_MESSAGE,
-    reset_usage=TELEGRAM_RESET_USAGE_MESSAGE,
+    airlines_usage=AIRLINES_USAGE_MESSAGE,
+    invalid_airline=INVALID_AIRLINE_MESSAGE,
+    notify_usage=NOTIFY_USAGE_MESSAGE,
+    reset_usage=RESET_USAGE_MESSAGE,
 )
 
 VOCABULARIES = {
@@ -216,7 +183,7 @@ def parse_slash_command(
         if len(parts) == 2:
             if parts[1] == "off":
                 return SlashCommand("disable_notify")
-            if _NOTIFY_TIME_PATTERN.fullmatch(parts[1]):
+            if NOTIFY_TIME_PATTERN.fullmatch(parts[1]):
                 return SlashCommand("set_notify", notify_time=parts[1])
         raise CommandError(vocabulary.notify_usage)
 

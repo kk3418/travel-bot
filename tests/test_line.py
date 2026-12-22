@@ -12,7 +12,7 @@ import httpx
 from travelbot.bot.base import LINE_CHANNEL, TELEGRAM_CHANNEL, ReplyTarget
 from travelbot.bot.commands import (
     NOTIFY_USAGE_MESSAGE,
-    TELEGRAM_NOTIFY_USAGE_MESSAGE,
+    NOTIFY_USAGE_MESSAGE,
     CommandError,
     parse_slash_command,
 )
@@ -416,7 +416,7 @@ class LineNotifyCommandParsingTests(unittest.TestCase):
         off = parse_slash_command("/notify off", channel=LINE_CHANNEL)
         self.assertEqual(off.action, "disable_notify")
         self.assertEqual(
-            TELEGRAM_NOTIFY_USAGE_MESSAGE, NOTIFY_USAGE_MESSAGE
+            NOTIFY_USAGE_MESSAGE, NOTIFY_USAGE_MESSAGE
         )
 
         telegram_command = parse_slash_command(
