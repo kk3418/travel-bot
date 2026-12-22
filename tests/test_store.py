@@ -58,29 +58,6 @@ class NotificationStoreTests(unittest.TestCase):
     def store(self) -> NotificationStore:
         return NotificationStore(self.path)
 
-    def test_schedule_attempt_is_claimed_only_once_per_local_day(self) -> None:
-        store = self.store()
-        try:
-            local_date = date(2026, 12, 14)
-            self.assertTrue(store.claim_schedule_run(local_date, self.now))
-            self.assertFalse(store.claim_schedule_run(local_date, self.now))
-            store.finish_schedule_run(local_date, "notified", self.now)
-            self.assertEqual(store.schedule_status(local_date), "notified")
-        finally:
-            store.close()
-
-    def test_interrupted_schedule_can_be_reclaimed(self) -> None:
-        store = self.store()
-        try:
-            local_date = date(2026, 12, 14)
-            self.assertTrue(store.claim_schedule_run(local_date, self.now))
-            store.finish_schedule_run(local_date, "interrupted", self.now)
-            self.assertTrue(store.claim_schedule_run(local_date, self.now))
-            store.finish_schedule_run(local_date, "notified", self.now)
-            self.assertFalse(store.claim_schedule_run(local_date, self.now))
-        finally:
-            store.close()
-
     def test_webhook_event_is_idempotent(self) -> None:
         store = self.store()
         try:
@@ -147,7 +124,6 @@ class NotificationStoreTests(unittest.TestCase):
             self.assertEqual(
                 tables,
                 {
-                    "schedule_runs",
                     "webhook_events",
                     "source_budget_daily",
                     "user_search_settings",
@@ -177,8 +153,6 @@ class NotificationStoreTests(unittest.TestCase):
             self.assertEqual(
                 store.claim_search(self.now.date(), self.now), "claimed"
             )
-            self.assertTrue(store.claim_schedule_run(self.now.date(), self.now))
-            self.assertFalse(store.claim_schedule_run(self.now.date(), self.now))
         finally:
             store.close()
 
@@ -194,7 +168,6 @@ class NotificationStoreTests(unittest.TestCase):
             self.assertEqual(
                 tables,
                 {
-                    "schedule_runs",
                     "webhook_events",
                     "source_budget_daily",
                     "user_search_settings",
@@ -306,8 +279,8 @@ class UserSearchSettingsStoreTests(unittest.TestCase):
             with store._lock:
                 store._connection.execute(
                     "INSERT INTO user_search_settings "
-                    "(user_id, destination, trip_days, date_start, date_end, updated_at) "
-                    "VALUES ('U-bad', 'bad', 99, '2027-02-22', '2027-02-08', ?)",
+                    "(user_id, destination, date_start, date_end, updated_at) "
+                    "VALUES ('U-bad', 'bad', '2027-02-22', '2027-02-08', ?)",
                     (self.now.isoformat(),),
                 )
             with store._lock:
