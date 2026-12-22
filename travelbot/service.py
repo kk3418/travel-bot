@@ -16,6 +16,12 @@ from .bot.base import (
     TransportRouter,
 )
 from .bot.commands import CommandError, SlashCommand, parse_slash_command
+from .bot.interactive import (
+    ChannelBinding,
+    DateBoundaries,
+    InteractiveSettingFlow,
+    PendingSetting,
+)
 from .bot.line import (
     _LINE_DATES_END_PICKER_DATA,
     _LINE_DATES_END_PICKER_LABEL,
@@ -72,7 +78,6 @@ from .criteria import (
     normalize_airlines,
     normalize_destination,
     normalize_stored_overrides,
-    parse_date_value,
     recover_effective_criteria,
     repair_user_settings,
     resolve_criteria,
@@ -89,18 +94,6 @@ from .provider import FlightProvider, FlightProviderError, FlightSourceNotConfig
 from .store import NOTIFY_TIME_PATTERN, NotificationStore, mask_user_id
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class _PendingTelegramSetting:
-    action: str
-    date_start: date | None = None
-
-
-@dataclass(frozen=True)
-class _PendingLineSetting:
-    action: str
-    date_start: date | None = None
 
 
 @dataclass(frozen=True)
@@ -126,9 +119,76 @@ class TravelBotService:
         self._search_lock = asyncio.Lock()
         self._cache: dict[tuple[object, ...], SearchOutcome] = {}
         self._skip_log_dates: dict[str, date] = {}
-        self._pending_telegram_settings: dict[str, _PendingTelegramSetting] = {}
+        self._pending_telegram_settings: dict[str, PendingSetting] = {}
         self._telegram_callback_locks: dict[str, asyncio.Lock] = {}
-        self._pending_line_settings: dict[str, _PendingLineSetting] = {}
+        self._pending_line_settings: dict[str, PendingSetting] = {}
+        # The two channels share one interactive-setting state machine
+        # (bot/interactive.py); only the delivery hooks, date boundaries and
+        # prompt payloads below differ. The pending dicts stay separate and
+        # service-owned so their existing access pattern is unchanged.
+        effective = lambda recipient, today: self.effective_criteria(
+            recipient, today=today
+        )
+        self._telegram_flow = InteractiveSettingFlow(
+            settings=self.settings,
+            store=self.store,
+            now=self.now,
+            effective_criteria=effective,
+            pending=self._pending_telegram_settings,
+            binding=ChannelBinding(
+                label="Telegram",
+                # Free-text dates: only the "not before today" rule applies.
+                boundaries=DateBoundaries(),
+                destination_prompt_payload=_force_reply_markup(
+                    "3碼IATA，例如 KIX"
+                ),
+                dates_start_prompt_payload=lambda today: (
+                    _telegram_calendar_keyboard(today, _calendar_month(today))
+                ),
+                airline_add_prompt_payload=_force_reply_markup(
+                    "2碼航空代碼，例如 CI"
+                ),
+                # Return date offered as a 14-day one-time reply keyboard.
+                dates_end_prompt_payload=_telegram_date_keyboard,
+                terminal_dates_payload=_TELEGRAM_REMOVE_KEYBOARD,
+                send_status=self._reply_telegram_status,
+                send_airlines_menu=self._send_airlines_menu,
+            ),
+        )
+        self._line_flow = InteractiveSettingFlow(
+            settings=self.settings,
+            store=self.store,
+            now=self.now,
+            effective_criteria=effective,
+            pending=self._pending_line_settings,
+            binding=ChannelBinding(
+                label="LINE",
+                # Picker range: start tops out 2100-12-30 so a latest-possible
+                # start can still get a return date by 2100-12-31.
+                boundaries=DateBoundaries(
+                    min_date=_LINE_INTERACTIVE_MIN_DATE,
+                    max_start_date=_LINE_INTERACTIVE_MAX_START_DATE,
+                    max_end_date=_LINE_INTERACTIVE_MAX_END_DATE,
+                ),
+                destination_prompt_payload=None,
+                dates_start_prompt_payload=lambda today: LineDatePickerAction(
+                    label=_LINE_DATES_START_PICKER_LABEL,
+                    data=_LINE_DATES_START_PICKER_DATA,
+                    max_date=_LINE_INTERACTIVE_MAX_START_DATE,
+                ),
+                airline_add_prompt_payload=None,
+                dates_end_prompt_payload=lambda start: LineDatePickerAction(
+                    label=_LINE_DATES_END_PICKER_LABEL,
+                    data=_LINE_DATES_END_PICKER_DATA,
+                    initial=start,
+                    min_date=start,
+                    max_date=_LINE_INTERACTIVE_MAX_END_DATE,
+                ),
+                terminal_dates_payload=None,
+                send_status=self._reply_line_status,
+                send_airlines_menu=self._send_airlines_menu,
+            ),
+        )
         self._background_tasks: set[asyncio.Task[object]] = set()
         self._active_claims: dict[
             asyncio.Task[object], tuple[tuple[str, ...], date]
@@ -471,24 +531,26 @@ class TravelBotService:
         action = command.action
         if action in {"get_destination", "get_dates"}:
             if recipient.channel == TELEGRAM_CHANNEL:
-                await self._start_telegram_setting_prompt(
+                await self._telegram_flow.start_prompt(
                     target, recipient, action
                 )
                 return
             if recipient.channel == LINE_CHANNEL:
-                await self._start_line_setting_prompt(
-                    target, recipient, action
-                )
+                await self._line_flow.start_prompt(target, recipient, action)
                 return
         if action in {"get_notify", "set_notify", "disable_notify"}:
             await self._handle_notify_action(target, recipient, command)
             return
         if action == "add_airlines":
             if recipient.channel == TELEGRAM_CHANNEL:
-                await self._start_telegram_airline_add_prompt(target, recipient)
+                await self._telegram_flow.start_airline_add_prompt(
+                    target, recipient
+                )
                 return
             if recipient.channel == LINE_CHANNEL:
-                await self._start_line_airline_add_prompt(target, recipient)
+                await self._line_flow.start_airline_add_prompt(
+                    target, recipient
+                )
                 return
         if action in {"get_airlines", "toggle_airlines", "reset_airlines"}:
             await self._handle_airlines_action(target, recipient, command)
@@ -753,37 +815,6 @@ class TravelBotService:
             logger.warning("Airlines menu reply failed.", exc_info=True)
             return False
 
-    async def _start_telegram_airline_add_prompt(
-        self,
-        target: ReplyTarget,
-        recipient: Recipient,
-    ) -> None:
-        key = recipient.key
-        pending = _PendingTelegramSetting("airline_add")
-        self._pending_telegram_settings[key] = pending
-        delivered = await self._reply_telegram_status(
-            target,
-            AIRLINES_ADD_PROMPT,
-            _force_reply_markup("2碼航空代碼，例如 CI"),
-        )
-        if (
-            not delivered
-            and self._pending_telegram_settings.get(key) is pending
-        ):
-            self._pending_telegram_settings.pop(key, None)
-
-    async def _start_line_airline_add_prompt(
-        self,
-        target: ReplyTarget,
-        recipient: Recipient,
-    ) -> None:
-        key = recipient.key
-        pending = _PendingLineSetting("airline_add")
-        self._pending_line_settings[key] = pending
-        delivered = await self._reply_line_status(target, AIRLINES_ADD_PROMPT)
-        if not delivered and self._pending_line_settings.get(key) is pending:
-            self._pending_line_settings.pop(key, None)
-
     async def _reply_telegram_status(
         self,
         target: ReplyTarget,
@@ -798,42 +829,6 @@ class TravelBotService:
         except TransportError:
             logger.warning("Telegram setting reply failed.", exc_info=True)
             return False
-
-    async def _start_telegram_setting_prompt(
-        self,
-        target: ReplyTarget,
-        recipient: Recipient,
-        action: str,
-    ) -> None:
-        key = recipient.key
-        today = self.now().date()
-        criteria = self.effective_criteria(recipient, today=today)
-        if action == "get_destination":
-            pending = _PendingTelegramSetting("destination")
-            message = TELEGRAM_DESTINATION_PROMPT_TEMPLATE.format(
-                destination=criteria.destination,
-                origin=criteria.origin,
-            )
-            reply_markup = _force_reply_markup("3碼IATA，例如 KIX")
-        elif action == "get_dates":
-            pending = _PendingTelegramSetting("dates_start")
-            message = TELEGRAM_DATES_START_PROMPT_TEMPLATE.format(
-                date_start=criteria.date_start.isoformat(),
-                date_end=criteria.date_end.isoformat(),
-            )
-            reply_markup = _telegram_calendar_keyboard(
-                today, _calendar_month(today)
-            )
-        else:
-            raise ValueError(f"Unknown Telegram setting action: {action}")
-        # Set pending before awaiting so a concurrent reply in the same batch
-        # sees it; if the prompt itself fails to send, drop it again.
-        self._pending_telegram_settings[key] = pending
-        delivered = await self._reply_telegram_status(
-            target, message, reply_markup
-        )
-        if not delivered and self._pending_telegram_settings.get(key) is pending:
-            self._pending_telegram_settings.pop(key, None)
 
     def _telegram_transport(self) -> object | None:
         if TELEGRAM_CHANNEL not in self.transport:
@@ -916,7 +911,7 @@ class TravelBotService:
                 selected = _parse_calendar_day(data)
                 if selected is None or selected < today or selected > max_date:
                     return
-                next_pending = _PendingTelegramSetting(
+                next_pending = PendingSetting(
                     "dates_end", date_start=selected
                 )
                 self._pending_telegram_settings[key] = next_pending
@@ -938,133 +933,6 @@ class TravelBotService:
                     self._pending_telegram_settings.pop(key, None)
                 return
 
-    async def _handle_pending_telegram_setting(
-        self,
-        target: ReplyTarget,
-        recipient: Recipient,
-        pending: _PendingTelegramSetting,
-        text: str,
-    ) -> None:
-        key = recipient.key
-        today = self.now().date()
-        reply_markup: dict[str, object] | None = None
-        try:
-            if pending.action == "destination":
-                self._pending_telegram_settings.pop(key, None)
-                current_settings = self.store.get_user_search_settings(key)
-                baseline = repair_user_settings(
-                    self.settings, current_settings, today=today
-                )
-                destination = normalize_destination(
-                    text, origin=self.settings.origin
-                )
-                candidate = replace(baseline, destination=destination)
-                criteria = resolve_criteria(
-                    self.settings, candidate, today=today
-                )
-                self.store.save_user_search_settings(
-                    key, candidate, self.now()
-                )
-                message = (
-                    f"已將旅遊目的地設為 {criteria.destination}"
-                    f"（{criteria.origin} ⇄ {criteria.destination}）。"
-                )
-            elif pending.action == "airline_add":
-                self._pending_telegram_settings.pop(key, None)
-                current_settings = self.store.get_user_search_settings(key)
-                baseline = repair_user_settings(
-                    self.settings, current_settings, today=today
-                )
-                code = normalize_airline_code(text)
-                current_criteria = self.effective_criteria(
-                    recipient, today=today
-                )
-                if code in current_criteria.airlines:
-                    await self._send_airlines_menu(
-                        target,
-                        recipient,
-                        current_criteria,
-                        prefix=f"航空公司 {code} 已在清單中。\n",
-                    )
-                    return
-                candidate = replace(
-                    baseline,
-                    airlines=normalize_airlines(
-                        (*current_criteria.airlines, code)
-                    ),
-                )
-                criteria = resolve_criteria(
-                    self.settings, candidate, today=today
-                )
-                self.store.save_user_search_settings(
-                    key, candidate, self.now()
-                )
-                await self._send_airlines_menu(
-                    target,
-                    recipient,
-                    criteria,
-                    prefix=f"已新增航空公司 {code}。\n",
-                )
-                return
-            elif pending.action == "dates_start":
-                start = parse_date_value(text, field="date_start")
-                if start < today:
-                    raise SearchValidationError(
-                        "出發日不得早於今天。", field="date_start"
-                    )
-                next_pending = _PendingTelegramSetting(
-                    "dates_end", date_start=start
-                )
-                self._pending_telegram_settings[key] = next_pending
-                message = TELEGRAM_DATES_END_PROMPT_TEMPLATE.format(
-                    date_start=start.isoformat(),
-                )
-                reply_markup = _telegram_date_keyboard(start)
-                delivered = await self._reply_telegram_status(
-                    target, message, reply_markup
-                )
-                if (
-                    not delivered
-                    and self._pending_telegram_settings.get(key) is next_pending
-                ):
-                    self._pending_telegram_settings.pop(key, None)
-                return
-            elif pending.action == "dates_end":
-                self._pending_telegram_settings.pop(key, None)
-                end = parse_date_value(text, field="date_end")
-                if pending.date_start is None:
-                    raise ValueError("Missing start date for pending dates.")
-                current_settings = self.store.get_user_search_settings(key)
-                baseline = repair_user_settings(
-                    self.settings, current_settings, today=today
-                )
-                candidate = replace(
-                    baseline,
-                    date_start=pending.date_start,
-                    date_end=end,
-                )
-                criteria = resolve_criteria(
-                    self.settings, candidate, today=today
-                )
-                self.store.save_user_search_settings(
-                    key, candidate, self.now()
-                )
-                message = (
-                    f"已將出發日期設為 {criteria.date_start.isoformat()}、"
-                    f"回程日期設為 {criteria.date_end.isoformat()}。"
-                )
-                reply_markup = _TELEGRAM_REMOVE_KEYBOARD
-            else:
-                raise ValueError(
-                    f"Unknown pending Telegram setting: {pending.action}"
-                )
-        except SearchValidationError as error:
-            self._pending_telegram_settings.pop(key, None)
-            if pending.action in ("dates_start", "dates_end"):
-                reply_markup = _TELEGRAM_REMOVE_KEYBOARD
-            message = str(error)
-        await self._reply_telegram_status(target, message, reply_markup)
-
     async def _reply_line_status(
         self,
         target: ReplyTarget,
@@ -1085,197 +953,6 @@ class TravelBotService:
             logger.warning("LINE setting reply failed.", exc_info=True)
             return False
 
-    async def _start_line_setting_prompt(
-        self,
-        target: ReplyTarget,
-        recipient: Recipient,
-        action: str,
-    ) -> None:
-        key = recipient.key
-        today = self.now().date()
-        criteria = self.effective_criteria(recipient, today=today)
-        line_date_picker: LineDatePickerAction | None = None
-        if action == "get_destination":
-            pending = _PendingLineSetting("destination")
-            message = TELEGRAM_DESTINATION_PROMPT_TEMPLATE.format(
-                destination=criteria.destination,
-                origin=criteria.origin,
-            )
-        elif action == "get_dates":
-            pending = _PendingLineSetting("dates_start")
-            message = TELEGRAM_DATES_START_PROMPT_TEMPLATE.format(
-                date_start=criteria.date_start.isoformat(),
-                date_end=criteria.date_end.isoformat(),
-            )
-            line_date_picker = LineDatePickerAction(
-                label=_LINE_DATES_START_PICKER_LABEL,
-                data=_LINE_DATES_START_PICKER_DATA,
-                max_date=_LINE_INTERACTIVE_MAX_START_DATE,
-            )
-        else:
-            raise ValueError(f"Unknown LINE setting action: {action}")
-        self._pending_line_settings[key] = pending
-        delivered = await self._reply_line_status(
-            target, message, line_date_picker
-        )
-        if not delivered and self._pending_line_settings.get(key) is pending:
-            self._pending_line_settings.pop(key, None)
-
-    async def _handle_pending_line_setting(
-        self,
-        target: ReplyTarget,
-        recipient: Recipient,
-        pending: _PendingLineSetting,
-        *,
-        text: str | None = None,
-        postback_date: date | None = None,
-    ) -> None:
-        key = recipient.key
-        today = self.now().date()
-        try:
-            if pending.action == "destination":
-                self._pending_line_settings.pop(key, None)
-                current_settings = self.store.get_user_search_settings(key)
-                baseline = repair_user_settings(
-                    self.settings, current_settings, today=today
-                )
-                destination = normalize_destination(
-                    text or "", origin=self.settings.origin
-                )
-                candidate = replace(baseline, destination=destination)
-                criteria = resolve_criteria(
-                    self.settings, candidate, today=today
-                )
-                self.store.save_user_search_settings(
-                    key, candidate, self.now()
-                )
-                message = (
-                    f"已將旅遊目的地設為 {criteria.destination}"
-                    f"（{criteria.origin} ⇄ {criteria.destination}）。"
-                )
-            elif pending.action == "airline_add":
-                self._pending_line_settings.pop(key, None)
-                current_settings = self.store.get_user_search_settings(key)
-                baseline = repair_user_settings(
-                    self.settings, current_settings, today=today
-                )
-                code = normalize_airline_code(text or "")
-                current_criteria = self.effective_criteria(
-                    recipient, today=today
-                )
-                if code in current_criteria.airlines:
-                    await self._send_airlines_menu(
-                        target,
-                        recipient,
-                        current_criteria,
-                        prefix=f"航空公司 {code} 已在清單中。\n",
-                    )
-                    return
-                candidate = replace(
-                    baseline,
-                    airlines=normalize_airlines(
-                        (*current_criteria.airlines, code)
-                    ),
-                )
-                criteria = resolve_criteria(
-                    self.settings, candidate, today=today
-                )
-                self.store.save_user_search_settings(
-                    key, candidate, self.now()
-                )
-                await self._send_airlines_menu(
-                    target,
-                    recipient,
-                    criteria,
-                    prefix=f"已新增航空公司 {code}。\n",
-                )
-                return
-            elif pending.action == "dates_start":
-                start = (
-                    postback_date
-                    if postback_date is not None
-                    else parse_date_value(text or "", field="date_start")
-                )
-                if not (
-                    _LINE_INTERACTIVE_MIN_DATE
-                    <= start
-                    <= _LINE_INTERACTIVE_MAX_START_DATE
-                ):
-                    raise SearchValidationError(
-                        "日期超出可選範圍。", field="date_start"
-                    )
-                if start < today:
-                    raise SearchValidationError(
-                        "出發日不得早於今天。", field="date_start"
-                    )
-                next_pending = _PendingLineSetting(
-                    "dates_end", date_start=start
-                )
-                self._pending_line_settings[key] = next_pending
-                message = TELEGRAM_DATES_END_PROMPT_TEMPLATE.format(
-                    date_start=start.isoformat(),
-                )
-                line_date_picker = LineDatePickerAction(
-                    label=_LINE_DATES_END_PICKER_LABEL,
-                    data=_LINE_DATES_END_PICKER_DATA,
-                    initial=start,
-                    min_date=start,
-                    max_date=_LINE_INTERACTIVE_MAX_END_DATE,
-                )
-                delivered = await self._reply_line_status(
-                    target, message, line_date_picker
-                )
-                if (
-                    not delivered
-                    and self._pending_line_settings.get(key) is next_pending
-                ):
-                    self._pending_line_settings.pop(key, None)
-                return
-            elif pending.action == "dates_end":
-                self._pending_line_settings.pop(key, None)
-                end = (
-                    postback_date
-                    if postback_date is not None
-                    else parse_date_value(text or "", field="date_end")
-                )
-                if not (
-                    _LINE_INTERACTIVE_MIN_DATE
-                    <= end
-                    <= _LINE_INTERACTIVE_MAX_END_DATE
-                ):
-                    raise SearchValidationError(
-                        "日期超出可選範圍。", field="date_end"
-                    )
-                if pending.date_start is None:
-                    raise ValueError("Missing start date for pending dates.")
-                current_settings = self.store.get_user_search_settings(key)
-                baseline = repair_user_settings(
-                    self.settings, current_settings, today=today
-                )
-                candidate = replace(
-                    baseline,
-                    date_start=pending.date_start,
-                    date_end=end,
-                )
-                criteria = resolve_criteria(
-                    self.settings, candidate, today=today
-                )
-                self.store.save_user_search_settings(
-                    key, candidate, self.now()
-                )
-                message = (
-                    f"已將出發日期設為 {criteria.date_start.isoformat()}、"
-                    f"回程日期設為 {criteria.date_end.isoformat()}。"
-                )
-            else:
-                raise ValueError(
-                    f"Unknown pending LINE setting: {pending.action}"
-                )
-        except SearchValidationError as error:
-            self._pending_line_settings.pop(key, None)
-            message = str(error)
-        await self._reply_line_status(target, message)
-
     async def _handle_line_postback(
         self,
         target: ReplyTarget,
@@ -1293,7 +970,7 @@ class TravelBotService:
             pending.action == "dates_end"
             and event.postback_data == _LINE_DATES_END_PICKER_DATA
         ):
-            await self._handle_pending_line_setting(
+            await self._line_flow.handle_pending(
                 target,
                 recipient,
                 pending,
@@ -1376,8 +1053,11 @@ class TravelBotService:
                 )
                 if pending is not None:
                     try:
-                        await self._handle_pending_telegram_setting(
-                            event.target, event.recipient, pending, stripped
+                        await self._telegram_flow.handle_pending(
+                            event.target,
+                            event.recipient,
+                            pending,
+                            text=stripped,
                         )
                     except Exception:
                         logger.exception(
@@ -1393,7 +1073,7 @@ class TravelBotService:
                 )
                 if pending is not None:
                     try:
-                        await self._handle_pending_line_setting(
+                        await self._line_flow.handle_pending(
                             event.target,
                             event.recipient,
                             pending,
