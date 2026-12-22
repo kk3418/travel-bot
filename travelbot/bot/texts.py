@@ -1,9 +1,9 @@
 """Channel-neutral message templates (moved from ``service.py``).
 
-Pure copy with no logic; ``service.py`` re-exports these names so
-callers and tests that import them from ``travelbot.service`` keep
-working. The prompt templates are shared by both channels (they were
-historically named with a ``TELEGRAM_`` prefix that predated the merged
+Pure copy with no logic. ``service.py`` re-exports these names so
+callers that import them from ``travelbot.service`` keep working; the
+prompt templates are shared by both channels (they were historically
+named with a ``TELEGRAM_`` prefix that predated the merged
 LINE/Telegram interactive flow).
 """
 

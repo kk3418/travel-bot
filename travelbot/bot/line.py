@@ -444,6 +444,10 @@ def compose_carousel(outcome: SearchOutcome) -> tuple[Message, ...]:
     limits so the pipeline never produces content LINE would reject. Returns
     1-4 ``CarouselMessage`` pages (at most 5 offers each), or an oversized
     warning ``StatusMessage`` when every offer is dropped.
+
+    Invariant: ``CAROUSEL_MAX_OFFERS`` must equal
+    ``CAROUSEL_OFFERS_PER_MESSAGE * CAROUSEL_MAX_MESSAGES`` — it pre-slices
+    the input so the paginator's max-pages guard never has to truncate.
     """
     deliverable = [
         offer

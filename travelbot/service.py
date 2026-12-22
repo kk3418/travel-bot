@@ -557,7 +557,7 @@ class TravelBotService:
         try:
             today = self.now().date()
             if action == "help":
-                message = self._welcome_message(recipient.channel)
+                message = self._welcome_message()
             elif action == "reset":
                 # Clear first so /reset also works when a config change made
                 # the stored overrides invalid.
@@ -976,7 +976,7 @@ class TravelBotService:
                 postback_date=event.postback_date,
             )
 
-    def _welcome_message(self, channel: str) -> str:
+    def _welcome_message(self) -> str:
         # LINE and Telegram share the same welcome copy.
         return WELCOME_MESSAGE_TEMPLATE.format(
             origin=self.settings.origin,
@@ -984,7 +984,7 @@ class TravelBotService:
         )
 
     async def handle_follow(self, target: ReplyTarget) -> None:
-        message = self._welcome_message(target.channel)
+        message = self._welcome_message()
         try:
             await self.transport.reply(target, (StatusMessage(message),))
         except TransportError:
