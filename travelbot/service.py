@@ -95,7 +95,7 @@ from .models import (
     UserSearchSettings,
 )
 from .pricing import MAX_RESULT_OFFERS, select_outcome
-from .provider import FlightProvider, FlightProviderError, FlightSourceNotConfigured
+from .provider import FlightProvider, FlightSourceNotConfigured
 from .store import NOTIFY_TIME_PATTERN, NotificationStore, mask_user_id
 
 logger = logging.getLogger(__name__)
