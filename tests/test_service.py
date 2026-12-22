@@ -119,20 +119,20 @@ class PairOfferProvider:
         self.plans = []
         self.calls = 0
 
-    async def search(self, plan, *, now):
-        self.plans.append(plan)
+    async def search(self, criteria, *, now):
+        self.plans.append(criteria)
         self.calls += 1
         return (
             make_date_result(
-                plan.date_start,
-                return_date=plan.date_end,
-                offers=self.offers_for_plan(plan),
+                criteria.date_start,
+                return_date=criteria.date_end,
+                offers=self.offers_for_plan(criteria),
             ),
         )
 
 
 class AirlineFilteringProvider:
-    """Filters candidate offers using plan.airlines, like the real provider."""
+    """Filters candidate offers using criteria.airlines, like the real provider."""
 
     configured = True
 
@@ -141,26 +141,26 @@ class AirlineFilteringProvider:
         self.plans = []
         self.calls = 0
 
-    async def search(self, plan, *, now):
-        self.plans.append(plan)
+    async def search(self, criteria, *, now):
+        self.plans.append(criteria)
         self.calls += 1
         offers = tuple(
             make_offer(
-                origin=plan.origin,
-                destination=plan.destination,
-                departure_date=plan.date_start,
-                return_date=plan.date_end,
+                origin=criteria.origin,
+                destination=criteria.destination,
+                departure_date=criteria.date_start,
+                return_date=criteria.date_end,
                 airline=airline,
                 airline_code=code,
                 total_price_twd=price,
             )
             for code, airline, price in self.candidates
-            if code in plan.airlines
+            if code in criteria.airlines
         )
         return (
             make_date_result(
-                plan.date_start,
-                return_date=plan.date_end,
+                criteria.date_start,
+                return_date=criteria.date_end,
                 offers=offers,
             ),
         )
@@ -310,7 +310,7 @@ class CountingProvider:
         self.first_started = asyncio.Event()
         self.release_first = asyncio.Event()
 
-    async def search(self, plan, *, now):
+    async def search(self, criteria, *, now):
         self.calls += 1
         self.active += 1
         self.max_active = max(self.max_active, self.active)
@@ -336,7 +336,7 @@ class FailOnceProvider:
         self.first_started = asyncio.Event()
         self.release_first = asyncio.Event()
 
-    async def search(self, plan, *, now):
+    async def search(self, criteria, *, now):
         self.calls += 1
         self.active += 1
         self.max_active = max(self.max_active, self.active)
@@ -361,7 +361,7 @@ class BlockingProvider:
         self.started = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def search(self, plan, *, now):
+    async def search(self, criteria, *, now):
         self.calls += 1
         self.started.set()
         await self.release.wait()
@@ -1475,7 +1475,7 @@ class SlowFakeFlightProvider:
         self.started = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def search(self, plan, *, now):
+    async def search(self, criteria, *, now):
         self.started.set()
         await self.release.wait()
         return self.results
@@ -1965,10 +1965,10 @@ class PlanAwareProvider:
         self.plans = []
         self.calls = 0
 
-    async def search(self, plan, *, now):
+    async def search(self, criteria, *, now):
         self.calls += 1
-        self.plans.append(plan)
-        return self.behavior(plan)
+        self.plans.append(criteria)
+        return self.behavior(criteria)
 
 
 class GatedPlanProvider:
@@ -1981,13 +1981,13 @@ class GatedPlanProvider:
         self.first_started = asyncio.Event()
         self.release_first = asyncio.Event()
 
-    async def search(self, plan, *, now):
+    async def search(self, criteria, *, now):
         self.calls += 1
-        self.plans.append(plan)
+        self.plans.append(criteria)
         if self.calls == 1:
             self.first_started.set()
             await self.release_first.wait()
-        return self.behavior(plan)
+        return self.behavior(criteria)
 
 
 class FirstReplyBlockingLineClient(FakeLineClient):
@@ -3040,12 +3040,12 @@ class GroupedDailyRunTests(ServiceTestsBase):
                 self.started = asyncio.Event()
                 self.release = asyncio.Event()
 
-            async def search(self, plan, *, now):
-                self.plans.append(plan)
+            async def search(self, criteria, *, now):
+                self.plans.append(criteria)
                 if len(self.plans) == 1:
                     self.started.set()
                     await self.release.wait()
-                return results_for_plan(plan)
+                return results_for_plan(criteria)
 
         provider = BlockingProvider()
         service, provider, line = self.make_service(
@@ -3112,12 +3112,12 @@ class GroupedDailyRunTests(ServiceTestsBase):
                 self.started = asyncio.Event()
                 self.release = asyncio.Event()
 
-            async def search(self, plan, *, now):
-                self.plans.append(plan)
+            async def search(self, criteria, *, now):
+                self.plans.append(criteria)
                 if len(self.plans) == 1:
                     self.started.set()
                     await self.release.wait()
-                return results_for_plan(plan)
+                return results_for_plan(criteria)
 
         provider = MidnightProvider()
         service, provider, line = self.make_service(provider)
@@ -3924,19 +3924,19 @@ class DefaultCriteriaAndValidationTests(ServiceTestsBase):
                 self.started = asyncio.Event()
                 self.release = asyncio.Event()
 
-            async def search(self, plan, *, now):
-                self.plans.append(plan)
+            async def search(self, criteria, *, now):
+                self.plans.append(criteria)
                 if len(self.plans) == 1:
                     self.started.set()
                     await self.release.wait()
                 return (
                     make_date_result(
-                        plan.date_start,
-                        return_date=plan.date_end,
+                        criteria.date_start,
+                        return_date=criteria.date_end,
                         offers=make_offers_for(
                             1,
-                            departure_date=plan.date_start,
-                            return_date=plan.date_end,
+                            departure_date=criteria.date_start,
+                            return_date=criteria.date_end,
                         ),
                     ),
                 )
@@ -4942,13 +4942,13 @@ class ResultCompositionServiceTests(ServiceTestsBase):
                 self.plans = []
                 self.calls = 0
 
-            async def search(self, plan, *, now):
-                self.plans.append(plan)
+            async def search(self, criteria, *, now):
+                self.plans.append(criteria)
                 self.calls += 1
                 return (
                     make_date_result(
-                        plan.date_start,
-                        return_date=plan.date_end,
+                        criteria.date_start,
+                        return_date=criteria.date_end,
                         status="error",
                         error_message="blocked",
                     ),

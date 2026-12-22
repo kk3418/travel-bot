@@ -53,19 +53,19 @@ class SearchSettingsProvider:
     def __init__(self) -> None:
         self.plans = []
 
-    async def search(self, plan, *, now):
-        self.plans.append(plan)
-        code = plan.airlines[0]
+    async def search(self, criteria, *, now):
+        self.plans.append(criteria)
+        code = criteria.airlines[0]
         return (
             make_date_result(
-                plan.date_start,
-                return_date=plan.date_end,
+                criteria.date_start,
+                return_date=criteria.date_end,
                 offers=(
                     make_offer(
-                        origin=plan.origin,
-                        destination=plan.destination,
-                        departure_date=plan.date_start,
-                        return_date=plan.date_end,
+                        origin=criteria.origin,
+                        destination=criteria.destination,
+                        departure_date=criteria.date_start,
+                        return_date=criteria.date_end,
                         airline=code,
                         airline_code=code,
                     ),

@@ -159,15 +159,15 @@ class FakeFlightProvider:
         self.nows: list[datetime] = []
 
     async def search(
-        self, plan: SearchCriteria, *, now: datetime
+        self, criteria: SearchCriteria, *, now: datetime
     ) -> tuple[DateSearchResult, ...]:
-        self.plans.append(plan)
+        self.plans.append(criteria)
         self.nows.append(now)
         if self.error is not None:
             raise self.error
         if self.results is not None:
             return self.results
-        return (make_date_result(plan.date_start),)
+        return (make_date_result(criteria.date_start),)
 
 
 class FakeLineClient:

@@ -92,10 +92,10 @@ class RecordingProvider:
         return self.inner.configured
 
     async def search(
-        self, plan: SearchCriteria, *, now: datetime
+        self, criteria: SearchCriteria, *, now: datetime
     ) -> tuple[DateSearchResult, ...]:
-        self.plans.append(plan)
-        self.results = await self.inner.search(plan, now=now)
+        self.plans.append(criteria)
+        self.results = await self.inner.search(criteria, now=now)
         return self.results
 
     async def close(self) -> None:
@@ -273,13 +273,13 @@ class PlanOnlyProvider:
         self.plans: list[SearchCriteria] = []
 
     async def search(
-        self, plan: SearchCriteria, *, now: datetime
+        self, criteria: SearchCriteria, *, now: datetime
     ) -> tuple[DateSearchResult, ...]:
-        self.plans.append(plan)
+        self.plans.append(criteria)
         return (
             DateSearchResult(
-                departure_date=plan.date_start,
-                return_date=plan.date_end,
+                departure_date=criteria.date_start,
+                return_date=criteria.date_end,
                 status="no_results",
             ),
         )
