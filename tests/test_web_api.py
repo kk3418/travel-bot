@@ -901,6 +901,7 @@ class LineWebStaticPageTests(LineWebApiTestBase):
         self.assertEqual(response.headers["x-content-type-options"], "nosniff")
         html = response.text
         for marker in (
+            'id="bootStatus"',
             'id="destinationInput"',
             'id="startDate"',
             'id="endDate"',
@@ -909,10 +910,16 @@ class LineWebStaticPageTests(LineWebApiTestBase):
             'id="notifyTime"',
             'id="queryButton"',
             'id="resetSettingsButton"',
+            "<style>",
+            "<script>",
+            "TravelBotLogic",
+            "ngrok-skip-browser-warning",
+            "正在載入設定，請稍候…",
         ):
             self.assertIn(marker, html)
         self.assertNotIn("U-user", html)
-        self.assertNotIn("<script>", html)
+        self.assertNotIn("/line/settings/assets/", html)
+        self.assertIn("sha256-", response.headers["content-security-policy"])
 
         for asset, content_type in (
             ("settings.css", "text/css"),

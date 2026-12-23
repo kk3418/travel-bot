@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import logging
 from dataclasses import replace
@@ -62,8 +64,8 @@ def register_line_web_routes(
 ) -> None:
     @app.get("/line/settings", response_class=HTMLResponse)
     async def line_settings_page() -> HTMLResponse:
-        html = (WEB_DIR / "settings.html").read_text(encoding="utf-8")
-        return HTMLResponse(html, headers=dict(STATIC_HEADERS))
+        html, headers = _inline_settings_page()
+        return HTMLResponse(html, headers=headers)
 
     @app.get("/line/settings/assets/{asset_name}")
     async def line_settings_asset(asset_name: str) -> Response:
@@ -323,6 +325,36 @@ def register_line_web_routes(
         except Exception:
             logger.exception("Could not run LINE web query.")
             return _internal_error()
+
+
+def _inline_settings_page() -> tuple[str, dict[str, str]]:
+    """Inline CSS/JS so ngrok's browser warning cannot intercept subresources."""
+    html = (WEB_DIR / "settings.html").read_text(encoding="utf-8")
+    css = (WEB_DIR / "settings.css").read_text(encoding="utf-8")
+    logic = (WEB_DIR / "logic.js").read_text(encoding="utf-8")
+    settings_js = (WEB_DIR / "settings.js").read_text(encoding="utf-8")
+    script = logic + "\n" + settings_js
+    if "</script" in script.lower() or "</style" in css.lower():
+        raise RuntimeError("Inline settings assets contain a closing tag.")
+    html = html.replace(
+        "<!-- INLINE_SETTINGS_STYLE -->", f"<style>{css}</style>"
+    ).replace(
+        "<!-- INLINE_SETTINGS_SCRIPT -->", f"<script>{script}</script>"
+    )
+    headers = dict(STATIC_HEADERS)
+    headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        f"script-src {_csp_hash(script)}; "
+        f"style-src {_csp_hash(css)}; "
+        "img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
+        "form-action 'self'; frame-ancestors 'none'"
+    )
+    return html, headers
+
+
+def _csp_hash(content: str) -> str:
+    digest = hashlib.sha256(content.encode("utf-8")).digest()
+    return f"'sha256-{base64.b64encode(digest).decode('ascii')}'"
 
 
 def _authenticated_recipient(
