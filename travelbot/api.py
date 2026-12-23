@@ -33,17 +33,19 @@ from .bot.base import (
 )
 from .bot.line import HttpLineClient, verify_signature
 from .bot.telegram import HttpTelegramClient, TelegramPoller
-from .models import FlightOffer, SearchCriteria, SearchOutcome
+from .models import SearchCriteria
 from .provider import FlightProvider
 from .scheduler import DailyScheduler
-from .service import (
-    GLOBAL_ERROR_MESSAGE,
-    QUOTA_EXHAUSTED_MESSAGE,
-    RATE_LIMITED_MESSAGE,
-    SOURCE_UNCONFIGURED_MESSAGE,
-    TravelBotService,
+from .serialization import (
+    QUERY_NO_RESULTS_MESSAGE,
+    QUERY_STATUS_MESSAGES,
+    serialize_offer as _serialize_offer,
+    serialize_outcome as _serialize_outcome,
 )
+from .service import RATE_LIMITED_MESSAGE, TravelBotService
 from .store import NotificationStore
+from .web_api import register_line_web_routes
+from .web_auth import LineWebAuth
 
 logger = logging.getLogger(__name__)
 MAX_WEBHOOK_BODY_BYTES = 1_000_000
@@ -51,14 +53,6 @@ MAX_WEBHOOK_BODY_BYTES = 1_000_000
 QUERY_TOKEN_UNCONFIGURED_MESSAGE = (
     "HTTP 查詢未設定 token；請在 .env 設定 HTTP_QUERY_TOKEN 後重啟服務。"
 )
-QUERY_NO_RESULTS_MESSAGE = "查無符合條件的機票。"
-QUERY_STATUS_MESSAGES = {
-    "quota_exhausted": QUOTA_EXHAUSTED_MESSAGE,
-    "rate_limited": RATE_LIMITED_MESSAGE,
-    "unconfigured": SOURCE_UNCONFIGURED_MESSAGE,
-    "no_results": QUERY_NO_RESULTS_MESSAGE,
-    "error": GLOBAL_ERROR_MESSAGE,
-}
 
 
 def create_app(
@@ -70,14 +64,23 @@ def create_app(
     clock: Callable[[], datetime] | None = None,
 ) -> FastAPI:
     notification_store = store or NotificationStore(settings.state_path)
+    web_auth = LineWebAuth(notification_store)
     if provider is None:
         flight_provider: FlightProvider = FastFlightsProvider()
     else:
         flight_provider = provider
 
     telegram_client: HttpTelegramClient | None = None
+    service_holder: dict[str, TravelBotService] = {}
+
+    def line_settings_url(user_id: str) -> str:
+        return service_holder["service"].line_settings_url(user_id)
+
     if transport is None:
-        line_client = HttpLineClient(settings.line_channel_access_token)
+        line_client = HttpLineClient(
+            settings.line_channel_access_token,
+            settings_url_factory=line_settings_url,
+        )
         telegram_client = HttpTelegramClient(settings.telegram_bot_token)
         router = TransportRouter(
             {LINE_CHANNEL: line_client, TELEGRAM_CHANNEL: telegram_client}
@@ -89,8 +92,14 @@ def create_app(
         router = TransportRouter({LINE_CHANNEL: transport})
 
     service = TravelBotService(
-        settings, flight_provider, router, notification_store, clock=clock
+        settings,
+        flight_provider,
+        router,
+        notification_store,
+        clock=clock,
+        web_auth=web_auth,
     )
+    service_holder["service"] = service
     scheduler = DailyScheduler(settings, service)
 
     telegram_poller: TelegramPoller | None = None
@@ -132,6 +141,7 @@ def create_app(
     app.state.settings = settings
     app.state.service = service
     app.state.store = notification_store
+    app.state.web_auth = web_auth
     app.state.provider = flight_provider
 
     @app.get("/health")
@@ -250,6 +260,9 @@ def create_app(
             )
         return JSONResponse(_serialize_outcome(outcome))
 
+    register_line_web_routes(
+        app, settings, service, notification_store, web_auth
+    )
     return app
 
 
@@ -318,43 +331,6 @@ def _authorized(authorization: str | None, token: str) -> bool:
     )
 
 
-def _serialize_offer(offer: FlightOffer) -> dict[str, object]:
-    return {
-        "origin": offer.origin,
-        "destination": offer.destination,
-        "departure_date": offer.departure_date.isoformat(),
-        "return_date": offer.return_date.isoformat(),
-        "airline": offer.airline,
-        "airline_code": offer.airline_code,
-        "departure_time": offer.departure_time.isoformat(),
-        "arrival_time": offer.arrival_time.isoformat(),
-        "duration_minutes": offer.duration_minutes,
-        "total_price_twd": offer.total_price_twd,
-        "booking_url": offer.booking_url,
-        "source": offer.source,
-        "queried_at": offer.queried_at.isoformat(),
-    }
-
-
-def _serialize_outcome(outcome: SearchOutcome) -> dict[str, object]:
-    """One JSON body for every search outcome.
-
-    Dates that appear neither in ``offers`` nor in ``failed_dates`` were
-    searched successfully but had no qualifying flight.
-    """
-    payload: dict[str, object] = {
-        "status": outcome.status,
-        "offers": [_serialize_offer(offer) for offer in outcome.offers],
-        "failed_dates": [failed.isoformat() for failed in outcome.failed_dates],
-    }
-    message = QUERY_STATUS_MESSAGES.get(outcome.status)
-    if message is not None:
-        payload["message"] = message
-    if outcome.error_message:
-        payload["error_message"] = outcome.error_message
-    return payload
-
-
 def _line_event_to_inbound(
     event: dict[str, Any],
     settings: Settings,
@@ -419,13 +395,17 @@ def _line_event_to_inbound(
     target: ReplyTarget | None = None
     if event_type in {"follow", "unfollow"}:
         if has_reply_token:
-            target = ReplyTarget(reply_token, channel=LINE_CHANNEL)
+            target = ReplyTarget(
+                reply_token, channel=LINE_CHANNEL, user_id=sender_id
+            )
     else:
         # Message and postback events are only usable with a reply token;
         # reject them before consuming their webhookEventId.
         if not has_reply_token:
             return None
-        target = ReplyTarget(reply_token, channel=LINE_CHANNEL)
+        target = ReplyTarget(
+            reply_token, channel=LINE_CHANNEL, user_id=sender_id
+        )
 
     if isinstance(event_id, str) and event_id:
         if not store.claim_webhook_event(event_id, datetime.now(settings.timezone)):

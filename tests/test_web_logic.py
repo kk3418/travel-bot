@@ -1,0 +1,120 @@
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+LOGIC_JS = ROOT / "travelbot" / "web" / "logic.js"
+
+
+class WebLogicNodeTests(unittest.TestCase):
+    """AC-2/3/4/5/7 front-end pure logic checked with Node."""
+
+    def test_logic_js_functions(self) -> None:
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is required for JS logic tests")
+        script = r"""
+const assert = require("assert");
+const L = require(process.argv[1]);
+
+assert.strictEqual(L.parseIsoDate("2026-12-23"), Date.UTC(2026, 11, 23));
+assert.strictEqual(L.parseIsoDate("2026-02-30"), null);
+assert.strictEqual(L.parseIsoDate("2026-2-3"), null);
+assert.strictEqual(L.addDays("2026-12-23", 180), "2027-06-21");
+assert.strictEqual(L.addDays("2027-02-28", 1), "2027-03-01");
+
+const startOptions = L.buildDateOptions("2026-12-23", "2027-06-21");
+assert.strictEqual(startOptions.length, 181);
+assert.strictEqual(startOptions[0], "2026-12-23");
+assert.strictEqual(startOptions[startOptions.length - 1], "2027-06-21");
+const returnOptions = L.buildDateOptions("2027-02-08", "2027-03-10");
+assert.strictEqual(returnOptions.length, 31);
+assert.deepStrictEqual(L.buildDateOptions("2027-02-08", "2027-02-07"), []);
+
+assert.strictEqual(L.adjustReturnDate("2027-02-08", "2027-02-01"), "2027-02-08");
+assert.strictEqual(L.adjustReturnDate("2027-02-08", "2027-02-15"), "2027-02-15");
+assert.strictEqual(L.adjustReturnDate("2027-02-08", "2027-04-01"), "2027-03-10");
+
+const airports = [
+  { code: "FUK", zh: "福岡機場", en: "Fukuoka Airport" },
+  { code: "KIX", zh: "關西國際機場", en: "Kansai International Airport" },
+  { code: "FCO", zh: "羅馬菲烏米奇諾機場", en: "Leonardo da Vinci-Fiumicino Airport" },
+];
+assert.deepStrictEqual(L.filterAirports(airports, "fuk").map(a => a.code), ["FUK"]);
+assert.deepStrictEqual(L.filterAirports(airports, "福岡").map(a => a.code), ["FUK"]);
+assert.deepStrictEqual(L.filterAirports(airports, "KANSAI").map(a => a.code), ["KIX"]);
+assert.deepStrictEqual(L.filterAirports(airports, "羅馬").map(a => a.code), ["FCO"]);
+assert.deepStrictEqual(L.filterAirports(airports, "fuk 福岡").map(a => a.code), ["FUK"]);
+assert.strictEqual(L.filterAirports(airports, "").length, 3);
+assert.strictEqual(L.filterAirports(airports, "zzz").length, 0);
+
+assert.strictEqual(L.resolveAirlineName({code:"CI", zh:"中華航空", en:"China Airlines"}), "中華航空");
+assert.strictEqual(L.resolveAirlineName({code:"U2", zh:null, en:"easyJet"}), "easyJet");
+assert.strictEqual(L.resolveAirlineName({code:"ZZ", zh:null, en:null}), "ZZ");
+assert.strictEqual(L.formatAirlineLabel({code:"CI", zh:"中華航空", en:"China Airlines"}), "中華航空（CI）");
+assert.strictEqual(L.formatAirlineLabel({code:"U2", zh:null, en:"easyJet"}), "easyJet（U2）");
+assert.strictEqual(L.formatAirlineLabel({code:"ZZ", zh:null, en:null}), "ZZ");
+
+assert.strictEqual(L.isValidNotifyTime("00:00"), true);
+assert.strictEqual(L.isValidNotifyTime("23:59"), true);
+assert.strictEqual(L.isValidNotifyTime("9:00"), false);
+assert.strictEqual(L.isValidNotifyTime("24:00"), false);
+assert.strictEqual(L.isValidNotifyTime("23:60"), false);
+
+assert.strictEqual(L.formatDuration(210), "3 小時 30 分");
+assert.strictEqual(L.formatDuration(120), "2 小時");
+assert.strictEqual(L.formatDuration(45), "45 分");
+assert.strictEqual(L.formatPriceTwd(16780), "NT$16,780");
+assert.strictEqual(L.formatPriceTwd(1234567), "NT$1,234,567");
+
+assert.strictEqual(L.safeHttpUrl("https://www.google.com/travel/flights?x=1"), "https://www.google.com/travel/flights?x=1");
+assert.strictEqual(L.safeHttpUrl("http://example.test/a"), "http://example.test/a");
+assert.strictEqual(L.safeHttpUrl("javascript:alert(1)"), null);
+assert.strictEqual(L.safeHttpUrl("data:text/html,hi"), null);
+assert.strictEqual(L.safeHttpUrl("not a url"), null);
+assert.strictEqual(L.safeHttpUrl(""), null);
+
+assert.strictEqual(
+  L.offerAirlineLabel({airline:"台灣虎航", airline_code:"IT"}, []),
+  "台灣虎航（IT）"
+);
+assert.strictEqual(
+  L.offerAirlineLabel({airline:"", airline_code:"CI"}, [{code:"CI", zh:"中華航空", en:"China Airlines"}]),
+  "中華航空（CI）"
+);
+assert.strictEqual(
+  L.offerAirlineLabel({airline:"", airline_code:"ZZ"}, []),
+  "ZZ"
+);
+console.log("OK");
+"""
+        result = subprocess.run(
+            [node, "-e", script, str(LOGIC_JS)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("OK", result.stdout)
+
+    def test_settings_page_has_no_inline_script_or_html_injection_apis(self) -> None:
+        html = (ROOT / "travelbot" / "web" / "settings.html").read_text(
+            encoding="utf-8"
+        )
+        script = (ROOT / "travelbot" / "web" / "settings.js").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("<script>", html)
+        self.assertNotIn("onclick=", html)
+        self.assertNotIn("innerHTML", script)
+        self.assertNotIn("eval(", script)
+        self.assertIn('src="/line/settings/assets/logic.js"', html)
+        self.assertIn('src="/line/settings/assets/settings.js"', html)
+
+
+if __name__ == "__main__":
+    unittest.main()

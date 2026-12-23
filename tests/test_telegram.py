@@ -16,11 +16,12 @@ from tests.helpers import (
     FakeFlightProvider,
     FakeLineClient,
     FakeTelegramClient,
-    expected_line_command_quick_reply_items,
+    expected_line_quick_reply_items,
     make_date_result,
     make_offer,
     make_settings,
     register_recipients,
+    render_line_message,
 )
 from travelbot.api import _line_event_to_inbound, create_app
 from travelbot.bot.base import (
@@ -41,7 +42,6 @@ from travelbot.bot.commands import (
     QUERY_USAGE_MESSAGE,
     RESET_USAGE_MESSAGE,
 )
-from travelbot.bot.line import _message_objects
 from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.bot.telegram import (
     TELEGRAM_MAX_TEXT_CHARS,
@@ -67,6 +67,7 @@ from travelbot.service import (
     NO_PUSH_CONTENT_MESSAGE,
     QUERY_IN_PROGRESS_MESSAGE,
     TravelBotService,
+    notify_start_date,
 )
 from travelbot.store import NotificationStore
 
@@ -266,7 +267,7 @@ class TelegramRenderTests(unittest.TestCase):
             message_payloads((message,)),
             [{"text": "請回覆", "reply_markup": markup}],
         )
-        line_object = _message_objects((message,))[0]
+        line_object = render_line_message(message)
         self.assertEqual(line_object["type"], "text")
         self.assertEqual(line_object["text"], "請回覆")
         self.assertNotIn("reply_markup", line_object)
@@ -719,21 +720,19 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
         line_text = self.line.replies[-1][1].text
         self.assertIn("歡迎", line_text)
         self.assertIn("TPE ⇄ FUK", line_text)
-        for command in (
-            "/query",
+        self.assertIn("/query", line_text)
+        self.assertIn("/help", line_text)
+        self.assertIn("立即查詢", line_text)
+        self.assertIn("設定", line_text)
+        for removed in (
             "/destination",
             "/airlines",
             "/dates",
             "/notify",
             "/reset",
+            "/days",
         ):
-            self.assertIn(command, line_text)
-        self.assertIn("/notify [HH:MM|off]", line_text)
-        self.assertIn("24 小時制", line_text)
-        self.assertNotIn("/days", line_text)
-        self.assertIn("出發日", line_text)
-        self.assertIn("回程日", line_text)
-        self.assertNotIn("最多 14 天", line_text)
+            self.assertNotIn(removed, line_text)
         for chinese in ("/查詢", "/目的地", "/天數", "/日期", "/重設"):
             self.assertNotIn(chinese, line_text)
 
@@ -845,14 +844,33 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
 
-    async def test_AC2_line_english_commands_work_unchanged(self) -> None:
+    async def test_AC_ADD6_line_help_returns_settings_link_and_old_commands_are_ignored(
+        self,
+    ) -> None:
         await self.service.handle_inbound(self._line_event("/destination kix"))
-        await self.service.handle_inbound(self._line_event("/destination"))
+        self.assertEqual(self.line.replies, [])
         self.assertEqual(
-            self.store.get_user_search_settings("line:U-1").destination, "KIX"
+            self.store.get_user_search_settings("line:U-1"),
+            UserSearchSettings(),
         )
-        self.assertIn("KIX", self.line.replies[-1][1].text)
-        self.assertIn("目前旅遊目的地", self.line.replies[-1][1].text)
+        await self.service.handle_inbound(self._line_event("/help"))
+        self.assertEqual(len(self.line.replies), 1)
+        reply = self.line.replies[-1][1]
+        self.assertIsInstance(reply, StatusMessage)
+        self.assertTrue(
+            reply.line_help_uri.startswith(
+                "https://line-settings.example.test/line/settings#token="
+            )
+        )
+        payload = render_line_message(reply)
+        self.assertEqual(payload["type"], "flex")
+        self.assertEqual(
+            payload["contents"]["body"]["contents"][1]["action"]["type"],
+            "uri",
+        )
+        self.assertEqual(
+            payload["quickReply"]["items"][0]["action"]["text"], "/query"
+        )
 
     async def test_AC2_AC3_private_start_and_message_register_recipient(
         self,
@@ -2325,78 +2343,6 @@ class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.provider.plans, [])
 
-    async def test_ADD2_line_bare_commands_are_interactive_without_telegram_markup(
-        self,
-    ) -> None:
-        await self.service.handle_inbound(self._line_event("/destination"))
-        reply = self.line.replies[-1][1]
-        self.assertIn("目前旅遊目的地", reply.text)
-        self.assertIn("3 碼 IATA", reply.text)
-        self.assertIsNone(reply.reply_markup)
-        self.assertIsNone(reply.line_date_picker)
-        await self.service.handle_inbound(self._line_event("KIX"))
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-1").destination, "KIX"
-        )
-        self.assertEqual(
-            self.line.replies[-1][1].text,
-            "已將旅遊目的地設為 KIX（TPE ⇄ KIX）。",
-        )
-        reply_count = len(self.line.replies)
-        await self.service.handle_inbound(self._line_event("FUK"))
-        self.assertEqual(len(self.line.replies), reply_count)
-
-        await self.service.handle_inbound(self._line_event("/airlines"))
-        reply = self.line.replies[-1][1]
-        self.assertIn("目前航空公司", reply.text)
-        self.assertIn("目前航空公司：BR、CI、CX、IT、JL、JX", reply.text)
-        self.assertIsNone(reply.reply_markup)
-        self.assertIsNone(reply.line_date_picker)
-        self.assertIsNotNone(reply.line_menu)
-        await self.service.handle_inbound(
-            self._line_event("/airlines toggle ci")
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-1").airlines,
-            ("BR", "CX", "IT", "JL", "JX"),
-        )
-        self.assertIn("目前航空公司", self.line.replies[-1][1].text)
-        await self.service.handle_inbound(self._line_event("/airlines add"))
-        self.assertEqual(self.line.replies[-1][1].text, AIRLINES_ADD_PROMPT)
-        await self.service.handle_inbound(self._line_event("9c"))
-        self.assertIn(
-            "9C",
-            self.store.get_user_search_settings("line:U-1").airlines or (),
-        )
-
-        await self.service.handle_inbound(self._line_event("/dates"))
-        reply = self.line.replies[-1][1]
-        self.assertIn("目前出發日期", reply.text)
-        self.assertIn("YYYY-MM-DD", reply.text)
-        self.assertIsNone(reply.reply_markup)
-        self.assertIsNotNone(reply.line_date_picker)
-        await self.service.handle_inbound(self._line_event("2027-02-08"))
-        self.assertIsNone(
-            self.store.get_user_search_settings("line:U-1").date_start
-        )
-        end_picker = self.line.replies[-1][1].line_date_picker
-        self.assertIsNotNone(end_picker)
-        await self.service.handle_inbound(self._line_event("2027-03-01"))
-        settings = self.store.get_user_search_settings("line:U-1")
-        self.assertEqual(
-            (settings.date_start, settings.date_end),
-            (date(2027, 2, 8), date(2027, 3, 1)),
-        )
-
-        await self.service.handle_inbound(self._line_event("/destination kix"))
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-1").destination, "KIX"
-        )
-        reply_count = len(self.line.replies)
-        await self.service.handle_inbound(self._line_event("FUK"))
-        self.assertEqual(len(self.line.replies), reply_count)
-
-
 class TelegramAirlinesSettingTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -2566,9 +2512,11 @@ class TelegramAirlinesSettingTests(unittest.IsolatedAsyncioTestCase):
             ("BR", "JL"),
         )
 
-        # The LINE user has an independent override.
-        await self.service.handle_inbound(
-            self._line_event("/airlines toggle br")
+        # The LINE user has an independent override (now edited via web API).
+        self.store.save_user_search_settings(
+            "line:U-1",
+            UserSearchSettings(airlines=("CI", "JL")),
+            self.clock,
         )
         self.assertEqual(
             self.store.get_user_search_settings("line:U-1").airlines,
@@ -2595,6 +2543,12 @@ class TelegramAirlinesSettingTests(unittest.IsolatedAsyncioTestCase):
                 Recipient(TELEGRAM_CHANNEL, "123")
             ).airlines,
             ("BR", "CI", "JL"),
+        )
+        self.assertEqual(
+            self.service.effective_criteria(
+                Recipient(LINE_CHANNEL, "U-1")
+            ).airlines,
+            ("CI", "JL"),
         )
         self.assertEqual(
             self.store.get_user_search_settings("line:U-1").airlines,
@@ -3584,12 +3538,14 @@ class MultiChannelDailyPushTests(unittest.IsolatedAsyncioTestCase):
                 telegram_payload["text"],
             )
 
-            line_payload = _message_objects(line.push_requests[0][1])[0]
+            line_payload = render_line_message(line.push_requests[0][1][0])
             self.assertEqual(line_payload["type"], "flex")
             self.assertEqual(line_payload["contents"]["type"], "carousel")
             self.assertEqual(
                 line_payload["quickReply"]["items"],
-                expected_line_command_quick_reply_items(),
+                expected_line_quick_reply_items(
+                    line_payload["quickReply"]["items"][1]["action"]["uri"]
+                ),
             )
             line_action = line_payload["contents"]["contents"][0]["footer"][
                 "contents"
@@ -3923,6 +3879,34 @@ class _NotifyTestBase(unittest.IsolatedAsyncioTestCase):
             datetime(2026, 12, 14, 8, 0, tzinfo=ZoneInfo("Asia/Taipei")),
         )
 
+    def _enable_line_notify(
+        self,
+        store: NotificationStore,
+        user: str,
+        time_value: str,
+    ) -> None:
+        current = self.clock_value
+        store.register_recipient("line", user, current)
+        store.save_notify_setting(
+            f"line:{user}",
+            time_value,
+            notify_start_date(time_value, current),
+            current,
+        )
+
+    def _disable_line_notify(
+        self, store: NotificationStore, user: str
+    ) -> None:
+        store.disable_notify(f"line:{user}", self.clock_value)
+
+    def _reset_line_settings(
+        self, store: NotificationStore, user: str
+    ) -> None:
+        key = f"line:{user}"
+        current = self.clock_value
+        store.clear_user_search_settings(key)
+        store.clear_notify_setting(key, current.date(), current)
+
 
 class NotifyDailyPushTests(_NotifyTestBase):
     async def test_AC_B4_daily_push_times_channels_days_and_content(
@@ -3935,9 +3919,7 @@ class NotifyDailyPushTests(_NotifyTestBase):
         self._save_search_settings(
             self.store, "telegram:123", destination="KIX"
         )
-        await self.service.handle_inbound(
-            self._line_event("/notify 09:00", user="U-a")
-        )
+        self._enable_line_notify(self.store, "U-a", "09:00")
         await self.service.handle_inbound(
             self._tg_event("/notify 21:30", chat_id="123")
         )
@@ -4032,9 +4014,7 @@ class NotifyDailyPushTests(_NotifyTestBase):
         tz = ZoneInfo("Asia/Taipei")
         self.clock_value = datetime(2026, 12, 14, 8, 55, tzinfo=tz)
         self._save_search_settings(self.store, "line:U-a")
-        await self.service.handle_inbound(
-            self._line_event("/notify 09:00", user="U-a")
-        )
+        self._enable_line_notify(self.store, "U-a", "09:00")
         self.assertEqual(
             self.store.get_notify_setting("line:U-a").start_date,
             date(2026, 12, 14),
@@ -4083,13 +4063,7 @@ class NotifyDailyPushTests(_NotifyTestBase):
                 service, provider, line, _, store = self._new_environment()
                 self.clock_value = set_at
                 self._save_search_settings(store, "line:U-a")
-                await service.handle_inbound(
-                    self._line_event("/notify 09:00", user="U-a")
-                )
-                self.assertEqual(
-                    line.replies[-1][1].text,
-                    "已開啟每日推播：每日 09:00。",
-                )
+                self._enable_line_notify(store, "U-a", "09:00")
                 self.assertEqual(
                     store.get_notify_setting("line:U-a").start_date,
                     date(2026, 12, 15),
@@ -4113,9 +4087,7 @@ class NotifyDailyPushTests(_NotifyTestBase):
         tz = ZoneInfo("Asia/Taipei")
         self.clock_value = datetime(2026, 12, 14, 8, 59, tzinfo=tz)
         self._save_search_settings(self.store, "line:U-a")
-        await self.service.handle_inbound(
-            self._line_event("/notify 09:00", user="U-a")
-        )
+        self._enable_line_notify(self.store, "U-a", "09:00")
         self.assertEqual(
             self.store.get_notify_setting("line:U-a").start_date,
             date(2026, 12, 14),
@@ -4137,14 +4109,10 @@ class NotifyDailyPushTests(_NotifyTestBase):
         tz = ZoneInfo("Asia/Taipei")
         self.clock_value = datetime(2026, 12, 14, 8, 59, tzinfo=tz)
         self._save_search_settings(self.store, "line:U-a")
-        await self.service.handle_inbound(
-            self._line_event("/notify 09:00", user="U-a")
-        )
+        self._enable_line_notify(self.store, "U-a", "09:00")
         # The service was not running at 09:00, so nothing was claimed.
         self.clock_value = datetime(2026, 12, 14, 9, 30, tzinfo=tz)
-        await self.service.handle_inbound(
-            self._line_event("/notify 10:00", user="U-a")
-        )
+        self._enable_line_notify(self.store, "U-a", "10:00")
         self.assertEqual(
             self.store.get_notify_setting("line:U-a").start_date,
             date(2026, 12, 14),
@@ -4167,13 +4135,9 @@ class NotifyDailyPushTests(_NotifyTestBase):
         self.clock_value = datetime(2026, 12, 14, 8, 0, tzinfo=tz)
         for user in ("U-a", "U-b"):
             self._save_search_settings(self.store, f"line:{user}")
-            await self.service.handle_inbound(
-                self._line_event("/notify 09:00", user=user)
-            )
+            self._enable_line_notify(self.store, user, "09:00")
         self.clock_value = datetime(2026, 12, 14, 8, 30, tzinfo=tz)
-        await self.service.handle_inbound(
-            self._line_event("/notify off", user="U-b")
-        )
+        self._disable_line_notify(self.store, "U-b")
         self.assertEqual(
             self.store.get_notify_setting("line:U-b"),
             UserNotifySettings(),
@@ -4188,9 +4152,7 @@ class NotifyDailyPushTests(_NotifyTestBase):
         self.assertEqual(len(self.provider.plans), 1)
 
         self.clock_value = datetime(2026, 12, 14, 9, 30, tzinfo=tz)
-        await self.service.handle_inbound(
-            self._line_event("/notify 10:00", user="U-a")
-        )
+        self._enable_line_notify(self.store, "U-a", "10:00")
         self.assertEqual(
             self.store.get_notify_setting("line:U-a").start_date,
             date(2026, 12, 14),
@@ -4225,15 +4187,11 @@ class NotifyDailyPushTests(_NotifyTestBase):
             self._save_search_settings(
                 self.store, key, destination=destination
             )
-        await self.service.handle_inbound(
-            self._line_event("/notify 09:00", user="U-a")
-        )
+        self._enable_line_notify(self.store, "U-a", "09:00")
         await self.service.handle_inbound(
             self._tg_event("/notify 09:00", chat_id="123")
         )
-        await self.service.handle_inbound(
-            self._line_event("/notify 12:00", user="U-c")
-        )
+        self._enable_line_notify(self.store, "U-c", "12:00")
         await self.service.handle_inbound(
             self._tg_event("/notify 12:00", chat_id="456")
         )
@@ -4282,9 +4240,7 @@ class NotifyDailyPushTests(_NotifyTestBase):
         )
         self.clock_value = datetime(2026, 12, 14, 8, 0, tzinfo=tz)
         self._save_search_settings(store, "line:U-a")
-        await service.handle_inbound(
-            self._line_event("/notify 09:00", user="U-a")
-        )
+        self._enable_line_notify(store, "U-a", "09:00")
         claim = store.claim_search(
             date(2026, 12, 14),
             datetime(2026, 12, 14, 8, 10, tzinfo=tz),
@@ -4327,12 +4283,8 @@ class NotifyDailyPushTests(_NotifyTestBase):
         self._save_search_settings(
             store, "line:U-b", destination="KIX"
         )
-        await service.handle_inbound(
-            self._line_event("/notify 09:00", user="U-a")
-        )
-        await service.handle_inbound(
-            self._line_event("/notify 09:00", user="U-b")
-        )
+        self._enable_line_notify(store, "U-a", "09:00")
+        self._enable_line_notify(store, "U-b", "09:00")
 
         self.clock_value = datetime(2026, 12, 14, 9, 0, tzinfo=tz)
         result = await service.run_daily_search()
@@ -4422,9 +4374,7 @@ class NotifyDailyPushTests(_NotifyTestBase):
             self._save_search_settings(
                 store, f"line:{user}", destination=destination
             )
-            await service.handle_inbound(
-                self._line_event("/notify 09:00", user=user)
-            )
+            self._enable_line_notify(store, user, "09:00")
 
         self.clock_value = datetime(2026, 12, 14, 9, 0, tzinfo=tz)
         result = await service.run_daily_search()
@@ -4457,9 +4407,7 @@ class NotifyDailyPushTests(_NotifyTestBase):
         self.clock_value = datetime(2026, 12, 14, 8, 0, tzinfo=tz)
         for user in ("U-a", "U-b"):
             self._save_search_settings(store, f"line:{user}")
-            await service.handle_inbound(
-                self._line_event("/notify 09:00", user=user)
-            )
+            self._enable_line_notify(store, user, "09:00")
 
         self.clock_value = datetime(2026, 12, 14, 9, 0, tzinfo=tz)
         result = await service.run_daily_search()
@@ -4489,9 +4437,7 @@ class NotifyDailyPushTests(_NotifyTestBase):
         self.clock_value = datetime(2026, 12, 14, 8, 0, tzinfo=tz)
         for user in ("U-a", "U-b", "U-c"):
             self._save_search_settings(self.store, f"line:{user}")
-            await self.service.handle_inbound(
-                self._line_event("/notify 09:00", user=user)
-            )
+            self._enable_line_notify(self.store, user, "09:00")
 
         self.clock_value = datetime(2026, 12, 14, 8, 30, tzinfo=tz)
         reply_count = len(self.line.replies)
@@ -4524,12 +4470,9 @@ class NotifyDailyPushTests(_NotifyTestBase):
             self.store.list_recipients(),
             (("line", "U-b"), ("line", "U-c")),
         )
-        await self.service.handle_inbound(
-            self._line_event("/notify", user="U-c")
-        )
+        self.assertTrue(self.store.get_notify_setting("line:U-c").enabled)
         self.assertEqual(
-            self.line.replies[-1][1].text,
-            "目前每日推播：開啟（每日 09:00）",
+            self.store.get_notify_setting("line:U-c").daily_time, "09:00"
         )
 
         self.clock_value = datetime(2026, 12, 14, 9, 0, tzinfo=tz)
@@ -4555,13 +4498,6 @@ class NotifyDailyPushTests(_NotifyTestBase):
         self.clock_value = datetime(2026, 12, 14, 9, 30, tzinfo=tz)
         await self.service.handle_inbound(
             self._line_event(kind="welcome", user="U-a")
-        )
-        await self.service.handle_inbound(
-            self._line_event("/notify", user="U-a")
-        )
-        self.assertEqual(
-            self.line.replies[-1][1].text,
-            "目前每日推播：開啟（每日 09:00）",
         )
         result = await self.service.run_daily_search()
         self.assertEqual(result.status, "no_due_users")
@@ -4589,9 +4525,7 @@ class NotifyDailyPushTests(_NotifyTestBase):
         tz = ZoneInfo("Asia/Taipei")
         self.clock_value = datetime(2026, 12, 14, 8, 0, tzinfo=tz)
         self._save_search_settings(self.store, "line:U-a")
-        await self.service.handle_inbound(
-            self._line_event("/notify 09:00", user="U-a")
-        )
+        self._enable_line_notify(self.store, "U-a", "09:00")
         self.clock_value = datetime(2026, 12, 14, 9, 0, tzinfo=tz)
         result = await self.service.run_daily_search()
         self.assertEqual(result.status, "notified")
@@ -4602,22 +4536,13 @@ class NotifyDailyPushTests(_NotifyTestBase):
         self.assertEqual(self.store.search_count(date(2026, 12, 14)), 1)
 
         self.clock_value = datetime(2026, 12, 14, 9, 30, tzinfo=tz)
-        await self.service.handle_inbound(
-            self._line_event("/reset", user="U-a")
-        )
-        self.assertIn("每日推播：已關閉", self.line.replies[-1][1].text)
+        self._reset_line_settings(self.store, "U-a")
         self.assertIsNone(
             self.store.get_daily_push_state("line:U-a", date(2026, 12, 14))
         )
         # Restore search criteria so the test focuses on notify repush state.
         self._save_search_settings(self.store, "line:U-a")
-        await self.service.handle_inbound(
-            self._line_event("/notify 12:00", user="U-a")
-        )
-        self.assertEqual(
-            self.line.replies[-1][1].text,
-            "已開啟每日推播：每日 12:00。",
-        )
+        self._enable_line_notify(self.store, "U-a", "12:00")
         self.assertEqual(
             self.store.get_notify_setting("line:U-a").start_date,
             date(2026, 12, 14),
@@ -4653,9 +4578,7 @@ class NotifyDailyPushTests(_NotifyTestBase):
         tz = ZoneInfo("Asia/Taipei")
         self.clock_value = datetime(2026, 12, 14, 8, 0, tzinfo=tz)
         self._save_search_settings(self.store, "line:U-a")
-        await self.service.handle_inbound(
-            self._line_event("/notify 09:00", user="U-a")
-        )
+        self._enable_line_notify(self.store, "U-a", "09:00")
         self.clock_value = datetime(2026, 12, 14, 9, 0, tzinfo=tz)
         self.assertEqual(
             (await self.service.run_daily_search()).status, "notified"
@@ -4663,16 +4586,12 @@ class NotifyDailyPushTests(_NotifyTestBase):
         self.assertEqual(len(self.line.push_requests), 1)
 
         self.clock_value = datetime(2026, 12, 14, 9, 30, tzinfo=tz)
-        await self.service.handle_inbound(
-            self._line_event("/reset", user="U-a")
-        )
+        self._reset_line_settings(self.store, "U-a")
         self.assertIsNone(
             self.store.get_daily_push_state("line:U-a", date(2026, 12, 14))
         )
         self._save_search_settings(self.store, "line:U-a")
-        await self.service.handle_inbound(
-            self._line_event("/notify 08:00", user="U-a")
-        )
+        self._enable_line_notify(self.store, "U-a", "08:00")
         self.assertEqual(
             self.store.get_notify_setting("line:U-a").start_date,
             date(2026, 12, 15),
@@ -4697,9 +4616,7 @@ class NotifyDailyPushTests(_NotifyTestBase):
         self.clock_value = datetime(2026, 12, 14, 8, 0, tzinfo=tz)
         self._save_search_settings(self.store, "line:U-a")
         self._save_search_settings(self.store, "telegram:123")
-        await self.service.handle_inbound(
-            self._line_event("/notify 09:00", user="U-a")
-        )
+        self._enable_line_notify(self.store, "U-a", "09:00")
         await self.service.handle_inbound(
             self._tg_event("/notify 09:00", chat_id="123")
         )
@@ -4716,12 +4633,8 @@ class NotifyDailyPushTests(_NotifyTestBase):
         self.assertEqual(len(self.provider.plans), 1)
 
         self.clock_value = datetime(2026, 12, 14, 9, 30, tzinfo=tz)
-        await self.service.handle_inbound(
-            self._line_event("/notify off", user="U-a")
-        )
-        await self.service.handle_inbound(
-            self._line_event("/notify 12:00", user="U-a")
-        )
+        self._disable_line_notify(self.store, "U-a")
+        self._enable_line_notify(self.store, "U-a", "12:00")
         await self.service.handle_inbound(
             self._tg_event("/notify 10:00", chat_id="123")
         )
@@ -4776,9 +4689,7 @@ class NotifyDailyPushTests(_NotifyTestBase):
         tz = ZoneInfo("Asia/Taipei")
         self.clock_value = datetime(2026, 12, 14, 8, 0, tzinfo=tz)
         self._save_search_settings(self.store, "line:U-a")
-        await self.service.handle_inbound(
-            self._line_event("/notify 09:00", user="U-a")
-        )
+        self._enable_line_notify(self.store, "U-a", "09:00")
         self.clock_value = datetime(2026, 12, 14, 8, 59, tzinfo=tz)
         result = await self.service.tick_due_notifications()
         self.assertEqual(result.status, "no_due_users")

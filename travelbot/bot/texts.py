@@ -24,6 +24,18 @@ WELCOME_MESSAGE_TEMPLATE = (
     "/notify [HH:MM|off] — 查看或設定每日推播時間（24 小時制）\n"
     "/reset — 清除個人設定，回復預設"
 )
+LINE_WELCOME_MESSAGE_TEMPLATE = (
+    "歡迎使用機票提醒 bot！\n"
+    "目前航線：{origin} ⇄ {destination}\n"
+    "可用方式：\n"
+    "/query — 立即查詢目前設定\n"
+    "/help — 取得設定頁連結（桌面版也可用）\n"
+    "也可使用訊息下方的「立即查詢」與「設定」按鈕。"
+)
+LINE_HELP_MESSAGE = (
+    "需要調整目的地、出發與回程日期、航空公司或每日推播時間嗎？\n"
+    "請點擊下方「開啟設定」開啟設定頁；行動版也可使用訊息下方的「設定」按鈕。"
+)
 DESTINATION_PROMPT_TEMPLATE = (
     "目前旅遊目的地：{destination}（出發地：{origin}）。\n"
     "請回覆新的目的地（3 碼 IATA，例如 KIX）。"

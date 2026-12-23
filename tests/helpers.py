@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 from datetime import date, datetime, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -27,6 +28,7 @@ def make_settings(
     daily_search_limit: int = 10,
     telegram_bot_token: str = "",
     query_token: str = "",
+    public_base_url: str = "https://line-settings.example.test",
     legacy_line_user_ids: tuple[str, ...] = (),
     legacy_telegram_chat_ids: tuple[str, ...] = (),
     rate_limit_max_queries: int = 10,
@@ -44,6 +46,7 @@ def make_settings(
         line_channel_access_token="test-token",
         telegram_bot_token=telegram_bot_token,
         query_token=query_token,
+        public_base_url=public_base_url,
         legacy_line_user_ids=legacy_line_user_ids,
         legacy_telegram_chat_ids=legacy_telegram_chat_ids,
         rate_limit=RateLimitSettings(
@@ -182,9 +185,23 @@ class FakeLineClient:
         self.fail_all_push_requests = False
         self.reply_event = asyncio.Event()
         self.push_event = asyncio.Event()
+        self._token_counter = itertools.count(1)
+        self.rendered_reply_requests: list[list[dict[str, object]]] = []
+        self.rendered_push_requests: list[list[dict[str, object]]] = []
 
     def compose(self, outcome: object) -> tuple[Message, ...]:
         return compose_carousel(outcome)  # type: ignore[arg-type]
+
+    def _render(
+        self, user_id: str, messages: tuple[Message, ...]
+    ) -> list[dict[str, object]]:
+        def next_url() -> str:
+            return (
+                "https://line-settings.example.test/line/settings"
+                f"#token=test-{user_id}-{next(self._token_counter)}"
+            )
+
+        return _message_objects(messages, settings_url_factory=next_url)
 
     def _target_key(self, target: ReplyTarget) -> str:
         return target.key
@@ -193,9 +210,11 @@ class FakeLineClient:
         # Enforce the same limits as the real client (message count, text
         # length, altText, flex JSON size) so service-level tests cannot
         # "deliver" messages LINE would reject.
-        _message_objects(messages)
+        user_id = target.user_id or "U-test"
+        rendered = self._render(user_id, messages)
         key = self._target_key(target)
         self.reply_requests.append((key, messages))
+        self.rendered_reply_requests.append(rendered)
         if self.fail_reply_request_at == len(self.reply_requests):
             self.reply_event.set()
             raise LineApiError("mock reply failure")
@@ -203,8 +222,9 @@ class FakeLineClient:
         self.reply_event.set()
 
     async def push(self, user: str, messages: tuple[Message, ...]) -> None:
-        _message_objects(messages)
+        rendered = self._render(user, messages)
         self.push_requests.append((user, messages))
+        self.rendered_push_requests.append(rendered)
         if self.fail_all_push_requests or self.fail_push_request_at == len(
             self.push_requests
         ):
@@ -275,27 +295,38 @@ class FakeTelegramClient:
         self.push_event.set()
 
 
-def expected_line_command_quick_reply_items() -> list[dict[str, object]]:
-    """The seven command quick reply buttons every LINE message must carry."""
+def expected_line_quick_reply_items(
+    settings_uri: str = "https://line.example.test/line/settings#token=test",
+) -> list[dict[str, object]]:
+    """The two quick reply buttons every LINE message must carry."""
     return [
         {
             "type": "action",
             "action": {
                 "type": "message",
-                "label": label,
-                "text": text,
+                "label": "立即查詢",
+                "text": "/query",
             },
-        }
-        for label, text in (
-            ("指令說明", "/help"),
-            ("立即查詢", "/query"),
-            ("日期", "/dates"),
-            ("目的地", "/destination"),
-            ("航空", "/airlines"),
-            ("推播", "/notify"),
-            ("重設", "/reset"),
-        )
+        },
+        {
+            "type": "action",
+            "action": {
+                "type": "uri",
+                "label": "設定",
+                "uri": settings_uri,
+            },
+        },
     ]
+
+
+def render_line_message(
+    message: Message,
+    *,
+    settings_uri: str = "https://line.example.test/line/settings#token=test",
+) -> dict[str, object]:
+    return _message_objects(
+        (message,), settings_url_factory=lambda: settings_uri
+    )[0]
 
 
 def message_text_content(message: Message) -> str:
@@ -318,7 +349,7 @@ def message_text_content(message: Message) -> str:
             for item in node:
                 collect(item)
 
-    rendered = _message_objects((message,))[0]
+    rendered = render_line_message(message)
     if rendered.get("type") == "text":
         parts.append(rendered["text"])
     else:

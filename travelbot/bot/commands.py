@@ -16,9 +16,11 @@ class CommandError(ValueError):
     pass
 
 
-# LINE uses the same English command tokens as Telegram's corresponding
-# commands, plus a LINE-only /help command; both channels keep Chinese copy.
+# LINE uses only /query and /help now; settings moved to the web page.
+# Telegram shares the English command tokens for its commands; both channels
+# keep Chinese copy.
 QUERY_COMMAND = "/query"
+HELP_COMMAND = "/help"
 DESTINATION_COMMAND = "/destination"
 DATE_COMMAND = "/dates"
 AIRLINES_COMMAND = "/airlines"
@@ -47,18 +49,25 @@ NOTIFY_USAGE_MESSAGE = (
     "或 /notify off 關閉。"
 )
 RESET_USAGE_MESSAGE = f"請直接傳送「{RESET_COMMAND}」，即可清除個人設定。"
-HELP_USAGE_MESSAGE = f"請直接傳送「{HELP_COMMAND}」查看指令說明。"
+HELP_USAGE_MESSAGE = f"請直接傳送「{HELP_COMMAND}」取得設定頁連結。"
 
-# Every LINE bot message carries these quick reply command buttons in order.
-LINE_COMMAND_BUTTONS: tuple[tuple[str, str], ...] = (
-    ("指令說明", HELP_COMMAND),
-    ("立即查詢", QUERY_COMMAND),
-    ("日期", DATE_COMMAND),
-    ("目的地", DESTINATION_COMMAND),
-    ("航空", AIRLINES_COMMAND),
-    ("推播", NOTIFY_COMMAND),
-    ("重設", RESET_COMMAND),
+# LINE removed setting commands: these are silently ignored (and not written
+# to the recipient registry) before slash parsing.
+REMOVED_LINE_SETTING_COMMANDS = frozenset(
+    {
+        DESTINATION_COMMAND,
+        DATE_COMMAND,
+        AIRLINES_COMMAND,
+        NOTIFY_COMMAND,
+        RESET_COMMAND,
+    }
 )
+
+
+def is_removed_line_setting_command(text: str) -> bool:
+    parts = text.strip().split()
+    return bool(parts) and parts[0] in REMOVED_LINE_SETTING_COMMANDS
+
 
 # Registered with Telegram's setMyCommands (command names must be Latin).
 TELEGRAM_COMMAND_MENU: tuple[tuple[str, str], ...] = (
@@ -91,28 +100,7 @@ class CommandVocabulary:
     help_usage: str = ""
 
 
-LINE_VOCABULARY = CommandVocabulary(
-    query=QUERY_COMMAND,
-    destination=DESTINATION_COMMAND,
-    dates=DATE_COMMAND,
-    airlines=AIRLINES_COMMAND,
-    notify=NOTIFY_COMMAND,
-    reset=RESET_COMMAND,
-    query_usage=QUERY_USAGE_MESSAGE,
-    destination_usage=DESTINATION_USAGE_MESSAGE,
-    date_usage=DATE_USAGE_MESSAGE,
-    invalid_date=INVALID_DATE_MESSAGE,
-    airlines_usage=AIRLINES_USAGE_MESSAGE,
-    invalid_airline=INVALID_AIRLINE_MESSAGE,
-    notify_usage=NOTIFY_USAGE_MESSAGE,
-    reset_usage=RESET_USAGE_MESSAGE,
-    help=HELP_COMMAND,
-    help_usage=HELP_USAGE_MESSAGE,
-)
-
-# Telegram shares the English command tokens and usage copy with LINE; the
-# only channel difference is LINE's extra /help command (see
-# LINE_COMMAND_BUTTONS above and the help fields below).
+# Telegram keeps all existing commands; LINE only recognizes /query and /help.
 TELEGRAM_VOCABULARY = CommandVocabulary(
     query=QUERY_COMMAND,
     destination=DESTINATION_COMMAND,
@@ -131,7 +119,6 @@ TELEGRAM_VOCABULARY = CommandVocabulary(
 )
 
 VOCABULARIES = {
-    LINE_CHANNEL: LINE_VOCABULARY,
     TELEGRAM_CHANNEL: TELEGRAM_VOCABULARY,
 }
 
@@ -151,20 +138,30 @@ def parse_slash_command(
 ) -> SlashCommand | None:
     """Parse one of the channel's supported slash commands.
 
-    Telegram accepts English command tokens (optionally with an ``@botname``
-    suffix used in group chats); LINE accepts the same English setting
-    command tokens plus a LINE-only ``/help`` command. Unknown text (including
-    retired commands) returns None and is silently ignored. A recognized
-    command with malformed arguments raises CommandError without changing any
-    setting.
+    Telegram accepts its existing English command tokens (optionally with an
+    ``@botname`` suffix used in group chats). LINE accepts only ``/query``
+    and ``/help``; removed LINE setting commands are unknown tokens and return
+    None to be silently ignored. A recognized command with malformed
+    arguments raises CommandError without changing any setting.
     """
-    vocabulary = VOCABULARIES.get(channel)
-    if vocabulary is None:
-        return None
     parts = text.strip().split()
     if not parts:
         return None
     head = parts[0]
+    if channel == LINE_CHANNEL:
+        if head == QUERY_COMMAND:
+            if len(parts) != 1:
+                raise CommandError(QUERY_USAGE_MESSAGE)
+            return SlashCommand("query")
+        if head == HELP_COMMAND:
+            if len(parts) != 1:
+                raise CommandError(HELP_USAGE_MESSAGE)
+            return SlashCommand("help")
+        return None
+
+    vocabulary = VOCABULARIES.get(channel)
+    if vocabulary is None:
+        return None
     if (
         channel == TELEGRAM_CHANNEL
         and head.startswith("/")

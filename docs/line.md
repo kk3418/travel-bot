@@ -3,47 +3,50 @@
 ## 訊息與查詢行為
 
 - 查詢結果為 **1～4 則 Flex carousel**（每則最多 5 個 offer bubble，最多 20 筆），依總價由低到高排序後依序分包（例如 20 筆→5/5/5/5、12 筆→5/5/2、7 筆→5/2、≤5 筆→1 則）；每頁 bubble 含航線、航空公司、去程日期／時間、回程日期、來回總價（TWD）、來源、查詢時間與「查看 Google Flights」按鈕。價格為 Google Flights 來回總價（含稅／費），回程明細以 Google Flights 為準。輪播 altText 為「`TPE ⇄ FUK 低價機票提醒：N 筆，最低 NT$…`」。
-- 每個 bot 訊息附 quick reply 七顆指令按鈕：指令說明（送出 `/help`）、立即查詢（`/query`）、日期（`/dates`）、目的地（`/destination`）、航空（`/airlines`）、推播（`/notify`）、重設（`/reset`）；按下即送出對應英文指令文字。`/dates` 互動提示另在「指令說明」之後（從左數第 2 顆）附 LINE 原生日期選擇器 action（共 8 items ≤ LINE 上限 13）。任何使用者加入好友或解除封鎖會收到歡迎訊息與指令清單。
-- `/query`：同日同有效條件已有快取時直接 reply 回傳（即使已達短時限流也照常回覆）；需要實際查 Google Flights 時先 reply「查詢中，完成後會再傳送結果。」，完成後以 push 送結果（失敗／無結果／額度用盡／限流也以 push）。若 provider 未設定、無有效出發日，或預檢額度已用盡／短時限流已達上限且無快取，直接 reply 對應狀態訊息，不發 ACK。每日額度與短時限流同時成立時，優先回額度用盡訊息。
-- 無符合條件時排程不推播、`/query` 回「今日無符合條件的推播內容。」；部分項目查價失敗或無法解析時靜默略過、不顯示警告，仍顯示其他成功結果；全部查詢失敗時排程不推播、`/query` 回「查詢暫時無法完成，請稍後再試。」；額度用盡且無快取時回「查價額度已用盡，請明天再試。」；短時限流且無快取時回「查詢次數過多，請稍後再試。」。
+- 每則 LINE bot 訊息（歡迎、文字狀態／錯誤、`/query` ACK／結果、每日推播、Flex／carousel、`/help`）的 quick reply 恰為 **2 顆按鈕**，依序：
+  1. **立即查詢**：message action，送出 `/query`。
+  2. **設定**：URI action `https://`，開啟 `{PUBLIC_BASE_URL}/line/settings#token=<短效 token>`；每則訊息各自簽發一顆綁定該收件 LINE 使用者的新短效 token（10 分鐘、一次性）。
+- LINE quick reply 官方僅支援 iOS／Android，桌面版不顯示 quick reply；桌面版可手動輸入 `/help`，回覆的 Flex 訊息含「**開啟設定**」URI 按鈕（同樣帶新簽發短效 token）作為設定入口。`/help` 回覆本身仍附兩顆 quick reply（行動版）。
+- 歡迎訊息使用 LINE 專用文案（`LINE_WELCOME_MESSAGE_TEMPLATE`）：顯示目前航線、`/query`、`/help`（桌面版取得設定頁連結）與下方「立即查詢」／「設定」按鈕說明；不再列已移除的設定指令。Telegram 歡迎文案維持原本逐字不變。
+- `/query` 行為不變：同日同有效條件已有快取時直接 reply 回傳（即使已達短時限流也照常回覆）；需要實際查 Google Flights 時先 reply「查詢中，完成後會再傳送結果。」，完成後以 push 送結果（失敗／無結果／額度用盡／限流也以 push）。若 provider 未設定、無有效出發日，或預檢額度已用盡／短時限流已達上限且無快取，直接 reply 對應狀態訊息，不發 ACK。每日額度與短時限流同時成立時，優先回額度用盡訊息。
+- 無符合條件時排程不推播、`/query` 回「今日無符合條件的推播內容。」；部分項目查價失敗或無法解析時靜默略過、不顯示警告，仍顯示其他成功結果；全部查詢失敗時排程不推播、`/query` 回「查詢暫時無法完成，請稍後再試。」；額度用盡且無快取時回「查價額度已用盡，請明天再試。」；短時限流且無快取時回「查詢次數過多，請稍後再試。」。網頁查詢的 `no_results` 文案另見 `web-settings.md`（「查無符合條件的機票。」）。
 - 每日推播於每位開啟者自訂的本地 HH:MM 到點執行；同一分鐘到點且有效條件相同的使用者共用一次搜尋／結果訊息，不同條件各自搜尋；同日稍早同條件已有成功快取時直接重用、不呼叫 provider、不扣額度。某組失敗或額度用盡不影響其他組；個別使用者推播失敗不影響其他人，當天不重試失敗者；服務未在該分鐘運行、重啟或新開啟／改時間時當日時間已到或已過都**不補推**。
-- LINE quick reply 官方僅支援 iOS／Android；桌面版不顯示整組 quick reply，仍可手動輸入英文指令與 `YYYY-MM-DD`。`/airlines` 選單使用 Flex 訊息內按鈕（桌機版也可按），選單按鈕以訊息指令送出（`/airlines toggle <代碼>`、`/airlines add`、`/airlines reset`）。
 
-## 指令與個人設定
+## 指令與設定入口
 
-LINE 沒有原生 slash 指令選單，指令以文字訊息解析（支援前後空白）；每則 bot 訊息另附七顆指令 quick reply 按鈕，按鈕送出對應英文指令文字。任何個人 1:1 聊天使用者皆可使用所有指令與設定。
+LINE 沒有原生 slash 指令選單，指令以文字訊息解析（支援前後空白）。LINE 只保留以下兩個文字指令；個人設定改由設定網頁完成（見 `web-settings.md`）。
 
 | 指令 | 行為 |
 | --- | --- |
-| `/query` | 立即查詢目前設定（流程見上）。 |
-| `/destination` | 回覆目前有效目的地與出發地，開始互動輸入；下一則訊息回覆新目的地（3 碼 IATA，例如 `/destination FUK` 可同一則直接設定）。 |
-| `/destination <3碼IATA>` | 直接設定自己的目的地（大小寫／空白正規化為大寫 3 碼，不得等於 config `origin`）。 |
-| `/airlines` | 顯示目前航空公司清單與互動按鈕選單：按下各航空公司按鈕（`/airlines toggle <代碼>`）切換加入／移除；「新增代碼」（`/airlines add`）進入待填，下一則訊息輸入任意 2 碼英數代碼（重複不重複加入；非法清除待填）；「重設」（`/airlines reset`）恢復 config 預設清單。不可移除到空清單（至少保留 1 家）。 |
-| `/dates` | 回覆目前有效出發日與回程日，附 LINE 原生日期選擇器；用日期選擇器或手動輸入 `YYYY-MM-DD` 完成「出發日 → 回程日」兩步設定；無 14 天區間限制。 |
-| `/dates <出發日> <回程日>` | 直接設定單一來回日期（嚴格 `YYYY-MM-DD`；出發日今天起、回程日不得早於出發日；不套用 LINE 日期選擇器的平台範圍限制）。 |
-| `/notify` | 查詢目前每日推播狀態（開啟／關閉與時間），不改設定、不進入待填。 |
-| `/notify HH:MM` | 開啟並設定每日推播時間；嚴格 24 小時制兩位數 `HH:MM`（`00:00`～`23:59`）。若設定的時間早於或等於目前本地時間，當日不推、隔天該時間首次推播；若晚於目前時間且當日尚未推播，當日該時間推播。 |
-| `/notify off` | 關閉每日推播並清除生效時間；重新開啟需再送 `/notify HH:MM`。 |
-| `/reset` | 清除自己的目的地／日期／航空公司個人設定，同時關閉每日推播並清除時間（亦清除當日已推播狀態，同日可重新 `/notify` 未來時間再推一次）；回覆 config 預設與當日動態預設日期。 |
-| `/help` | 回覆歡迎訊息與英文指令清單（含目前航線）。 |
+| `/query` | 立即查詢目前有效設定（流程見上）；參數多於 0 個回「請直接傳送「/query」執行立即查詢。」。 |
+| `/help` | 回覆一則 Flex 訊息：內文為設定入口說明，附「開啟設定」URI 按鈕（帶該使用者新簽發的 10 分鐘一次性短效 token，開啟設定頁）；quick reply 仍為 2 顆按鈕。`/help` 帶參數回「請直接傳送「/help」取得設定頁連結。」。 |
 
-- 不帶參數的 `/destination`、`/dates` 為互動式（顯示目前值＋輸入提示）；同訊息帶參數仍直接設定。`/airlines` 為互動按鈕選單。`/notify` 無參數只查狀態、不進入待填。所有設定以「與目前其他設定合併後的候選條件」完整驗證，失敗回錯誤且不改設定、不呼叫 provider、不消耗額度；`/notify` 非法時間／參數同樣回錯誤、不改設定、不查價、不扣額度。
-- **待填規則**：每 `line:<userId>` 同時最多一筆，只存在記憶體、服務重啟清空；待填期間下一則一般文字視為輸入（目的地、`/dates` 出發／回程日期、`/airlines add` 的 2 碼代碼）。任何 slash 指令（`/query`、`/destination`、`/airlines`、`/dates`、`/notify`、`/reset`、`/help`、未知 slash）會先取消待填再照原本行為處理；驗證失敗清除待填；輸入成功或失敗後需重新送指令才能再設定（`/dates` 合法出發日只進入回程日階段）。
-- **`/dates` 兩步流程**：出發日與回程日皆可用 LINE 原生日期選擇器（`datetimepicker`, `mode: date`）或手動 `YYYY-MM-DD`，可混用。LINE 互動出發日限 `1900-01-01`～`2100-12-30`（讓回程選擇器可帶 `min=出發日`、`max=2100-12-31` 並符合 LINE `max > min` 規則）；互動回程日手動輸入限 `1900-01-01`～`2100-12-31`；超出回「日期超出可選範圍。」、清待填、不改設定。同訊息 `/dates <出發日> <回程日>` 不受此互動平台範圍限制。出發日可為今天；出發日早於今天回「出發日不得早於今天。」；回程早於出發回「出發日不得晚於回程日。」。
-- LINE 日期選擇器的 `postback` 事件經 webhook 處理：合法 postback（`source.type=user`、具 `userId`、非空 `postback.data`、可解析的 `params.date`、非空 `webhookEventId` 與 `replyToken`）會登記該使用者；有對應待填且階段／`data` 相符才處理，無對應待填（含重啟後按舊按鈕）或階段／`data` 不符則靜默忽略且不改待填。格式／日曆非法、缺漏欄位、缺 `webhookEventId` 或 `replyToken`、非 user 來源的 postback 都靜默忽略、不登記且不改待填；有效日期但違反規則（出發日早於今天、回程早於出發等）回既有錯誤文案並清除待填。
-- 日期選擇器 action 位於 quick reply 從左數第 2 顆（在「指令說明」之後、其餘六顆指令按鈕之前）；LINE Messaging API 目前沒有原生下拉選單（dropdown／select）訊息元件或 action（2026-12-19／21 查證官方文件），因此日期選擇維持原生日期選擇器＋手動輸入。
-- 個人設定、航空公司 override、每日推播設定、每人每日已推播狀態、登記名單、短時搜尋事件存在 SQLite（key 為 `channel:user_id`，例如 `line:Uxxx`、`telegram:<chat id>`），服務重啟後保留；schema 與資料表細節見 `configuration.md`。
-- 舊的非 slash 文字指令（「立即查詢」「天數 N」「天數」「重設天數」）、舊中文 slash 指令（`/查詢`、`/目的地`、`/天數`、`/日期`、`/重設`）與 `/days` 皆已移除，收到時靜默不回覆、不改設定、不查價、不扣次（slash 仍會先取消待填）；未知 slash（含 `/start`）或其他文字同樣靜默，已知指令參數格式錯誤則回錯誤訊息。
+### 已移除的舊設定指令／流程
+
+- `/destination`、`/dates`、`/airlines`、`/notify`、`/reset`（不論有無參數）已從 LINE 移除：收到時**靜默忽略**，不回覆、不改任何設定／推播、不查價、不扣額度或限流，且**不會把寄件者寫入推播登記名單**（在登記前即早退）。
+- 舊 LINE 日期選擇器 postback（`line_settings:dates_start`、`line_settings:dates_end` 等任何 LINE postback）已移除：靜默忽略、不回覆、不改設定、不查價、不扣額度，也不重新登記寄件者。
+- 舊 LINE 互動設定待填狀態（目的地／日期／航空公司新增）與日期選擇器提示已移除；LINE 不再建立待填或快取舊 pending。
+- 其餘未知名稱的 slash／文字（例如 `/days`、`/start`、舊中文 slash、一般文字）仍為靜默不回覆；其中被 webhook 接受的一對一文字事件仍依既有規則登記收件者，但不改設定、不查價、不扣額度。
+- `/query`、`/help` 與歡迎訊息仍會依既有規則登記該 LINE 使用者；取消追蹤（`unfollow`）靜默移除推播登記並保留個人設定。
 
 ## 開放使用、登記與 `.env`
 
 ```sh
 LINE_CHANNEL_SECRET=...
 LINE_CHANNEL_ACCESS_TOKEN=...
+PUBLIC_BASE_URL=https://<your-public-domain>
 ```
 
-- 不再有 LINE user allowlist：任何個人 1:1 聊天來源（`source.type == "user"`）的使用者都能直接使用指令與設定；群組／多人聊天仍靜默忽略。
-- 使用者登記：有效的文字訊息、follow、合法 postback 會把 `(line, userId)` 寫入 SQLite 登記名單（重複不重複、保留首次登記順序、重啟保留）；`follow` 即使缺 `replyToken`（不送歡迎、記 warning）仍會登記。LINE `unfollow` 會靜默移除該 userId 的推播登記（不推播、不回覆、清除記憶體待填、保留個人搜尋設定、航空公司 override 與 `/notify` 設定）；重新 follow 會重新登記並排在名單末端，若 `/notify` 仍開啟即恢復到點推播（仍不補推、每日最多一次）。
+- `PUBLIC_BASE_URL` 為必填全域設定（見 `configuration.md`）：必須是合法 `https://` 根網址（無 path／query／fragment，尾端斜線會正規化移除）；缺少或非法時服務啟動失敗。LINE「設定」按鈕與 `/help` Flex 按鈕的 URI 皆以它組出。
+- 不再有 LINE user allowlist：任何個人 1:1 聊天來源（`source.type == "user"`）的使用者都能使用 `/query`、`/help` 並開啟設定網頁；群組／多人聊天仍靜默忽略。
+- 使用者登記：接受的文字訊息、`/help`、follow 會把 `(line, userId)` 寫入 SQLite 登記名單（重複不重複、保留首次登記順序、重啟保留）；已移除的舊設定指令與 LINE postback 不登記。`follow` 即使缺 `replyToken`（不送歡迎、記 warning）仍會登記。LINE `unfollow` 會靜默移除該 userId 的推播登記（不推播、不回覆、保留個人搜尋設定、航空公司 override 與每日推播設定）；重新 follow 會重新登記並排在名單末端，若每日推播仍開啟即恢復到點推播（仍不補推、每日最多一次）。
 - 舊環境變數 `LINE_ALLOWED_USER_IDS`（空白時依序 fallback `LINE_ALLOWED_USER_ID`、`LINE_USER_ID`）只在資料庫首次啟動時一次性匯入登記名單（與既有登記合併去重），並寫入已匯入旗標；之後修改／清空／移除 env、unfollow 清空或重啟都不會再匯入，也不再用於權限判斷。未設定任何舊 env 不影響開放使用。
-- 所有使用者共用 `origin` 與 `config.airlines` 預設，但 `destination`／日期／航空公司清單／每日推播可用指令各自覆寫。每日推播對象為「`/notify` 已開啟且目前在登記名單內」的使用者；只登記未開啟或已 unfollow 者不推播；沒有符合者 `run_daily_search` 回 `no_due_users`、不搜尋。
+- 所有使用者共用 `origin` 與 `config.airlines` 預設，但可透過設定網頁各自覆寫 `destination`／日期／航空公司清單／每日推播；Telegram 仍用其指令各自覆寫（兩頻道設定 key 為 `channel:user_id`，互不影響）。
+- 每日推播對象為「每日推播已開啟且目前在登記名單內」的使用者；只登記未開啟或已 unfollow 者不推播；沒有符合者 `run_daily_search` 回 `no_due_users`、不搜尋。
 - LINE push 訊息額度以收件人數計；`/query` 需要爬蟲時多送結果 push（ACK 是 reply；結果可能 1～4 則訊息物件同批送出），也會計入 push 額度。使用者變多時請注意 LINE push 額度。
+
+## 個人設定與 token 儲存
+
+- 個人設定（目的地、航空公司 override、出發／回程日期、每日推播設定）、每人每日已推播狀態、登記名單、短時搜尋事件與 LINE 設定網頁 token 存在 SQLite（key 為 `channel:user_id`，例如 `line:Uxxx`、`telegram:<chat id>`），服務重啟後保留；schema 與資料表細節見 `configuration.md`。
+- LINE 設定網頁 token 只存 SHA-256 雜湊：短效 token（10 分鐘、一次性、綁定 `line:<userId>`）與長效 token（7 天、可重複、每次換發獨立新增）分別存於 `line_web_short_tokens`、`line_web_long_tokens`；新增表為 additive、不 bump schema version。詳細流程與安全限制見 `web-settings.md`。
+- `/reset` 在 LINE 已移除，改由設定網頁「重設個人設定」清除目的地、日期、航空公司 override、每日推播設定與當日已推播狀態；Telegram `/reset` 維持不變。

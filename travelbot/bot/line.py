@@ -5,18 +5,16 @@ import hashlib
 import hmac
 import json
 import logging
-from datetime import date
+from typing import Callable
+from urllib.parse import urlsplit
 
 import httpx
 
 from ..models import FlightOffer, SearchOutcome
 from .base import ReplyTarget, TransportError
 from .compose import paginate_with_tail_degradation
-from .commands import LINE_COMMAND_BUTTONS
 from .message import (
     CarouselMessage,
-    LineDatePickerAction,
-    LineMenu,
     Message,
     StatusMessage,
 )
@@ -31,20 +29,10 @@ LINE_MAX_MESSAGE_OBJECTS = 5
 LINE_MAX_ALT_TEXT_UNITS = 1500
 LINE_MAX_FLEX_JSON_BYTES = 50 * 1024
 LINE_MAX_URI_CHARS = 10_000
-LINE_DATEPICKER_MAX_LABEL_UNITS = 20
-LINE_DATEPICKER_MAX_DATA_CHARS = 300
-LINE_DATEPICKER_MIN_DATE = date(1900, 1, 1)
-LINE_DATEPICKER_MAX_DATE = date(2100, 12, 31)
-# Interactive date-setting flow (moved from service.py). The start picker tops
-# out one day before the return picker so a latest-possible start can still
-# get a return date inside the supported range.
-_LINE_INTERACTIVE_MIN_DATE = LINE_DATEPICKER_MIN_DATE
-_LINE_INTERACTIVE_MAX_START_DATE = date(2100, 12, 30)
-_LINE_INTERACTIVE_MAX_END_DATE = LINE_DATEPICKER_MAX_DATE
-_LINE_DATES_START_PICKER_DATA = "line_settings:dates_start"
-_LINE_DATES_END_PICKER_DATA = "line_settings:dates_end"
-_LINE_DATES_START_PICKER_LABEL = "選擇出發日期"
-_LINE_DATES_END_PICKER_LABEL = "選擇回程日期"
+LINE_ACTION_LABEL_MAX_UNITS = 20
+LINE_QUERY_BUTTON_LABEL = "立即查詢"
+LINE_SETTINGS_BUTTON_LABEL = "設定"
+LINE_HELP_BUTTON_LABEL = "開啟設定"
 # One search result is split into at most this many LINE flex messages, each
 # with at most this many offer bubbles (5 * 4 = 20 offers total).
 CAROUSEL_OFFERS_PER_MESSAGE = 5
@@ -80,8 +68,11 @@ class HttpLineClient:
         self,
         channel_access_token: str,
         transport: httpx.AsyncBaseTransport | None = None,
+        *,
+        settings_url_factory: Callable[[str], str] | None = None,
     ) -> None:
         self.channel_access_token = channel_access_token
+        self._settings_url_factory = settings_url_factory
         self._client = httpx.AsyncClient(
             base_url="https://api.line.me",
             # Keep enough headroom to use LINE reply tokens before expiry.
@@ -96,10 +87,24 @@ class HttpLineClient:
     def compose(self, outcome: SearchOutcome) -> tuple[Message, ...]:
         return compose_carousel(outcome)
 
+    def _render_for_user(
+        self, user_id: str, messages: tuple[Message, ...]
+    ) -> list[dict[str, object]]:
+        if not user_id:
+            raise LineApiError("LINE recipient userId is required for settings links.")
+        if self._settings_url_factory is None:
+            raise LineApiError("LINE settings URL factory is not configured.")
+        return _message_objects(
+            messages,
+            settings_url_factory=lambda: self._settings_url_factory(user_id),
+        )
+
     async def reply(
         self, target: ReplyTarget, messages: tuple[Message, ...]
     ) -> None:
-        objects = _message_objects(messages)
+        if not target.user_id:
+            raise LineApiError("LINE reply target is missing userId.")
+        objects = self._render_for_user(target.user_id, messages)
         await self._post(
             "/v2/bot/message/reply",
             {"replyToken": target.key, "messages": objects},
@@ -108,7 +113,7 @@ class HttpLineClient:
     async def push(self, user: str, messages: tuple[Message, ...]) -> None:
         if not user:
             raise LineApiError("LINE recipient is not configured.")
-        objects = _message_objects(messages)
+        objects = self._render_for_user(user, messages)
         await self._post(
             "/v2/bot/message/push",
             {"to": user, "messages": objects},
@@ -242,31 +247,26 @@ def build_offer_carousel(
     return {"type": "carousel", "contents": list(bubbles)}
 
 
-def build_line_menu_bubble(menu: LineMenu) -> dict[str, object]:
-    """A Flex bubble with a title, body text and one button per menu action."""
-    contents: list[dict[str, object]] = [
-        _bubble_text(menu.title, weight="bold", size="lg"),
-        _bubble_text(menu.body),
-    ]
-    for label, command in menu.buttons:
-        contents.append(
-            {
-                "type": "button",
-                "style": "secondary",
-                "action": {
-                    "type": "message",
-                    "label": label,
-                    "text": command,
-                },
-            }
-        )
+def build_line_help_bubble(text: str, uri: str) -> dict[str, object]:
+    """A Flex bubble with help copy and the settings-page URI button."""
     return {
         "type": "bubble",
         "body": {
             "type": "box",
             "layout": "vertical",
             "spacing": "sm",
-            "contents": contents,
+            "contents": [
+                _bubble_text(text),
+                {
+                    "type": "button",
+                    "style": "primary",
+                    "action": {
+                        "type": "uri",
+                        "label": LINE_HELP_BUTTON_LABEL,
+                        "uri": _line_uri(uri),
+                    },
+                },
+            ],
         },
     }
 
@@ -302,87 +302,49 @@ def _line_alt_text(text: str) -> str:
     return text
 
 
-def _date_picker_action(action: LineDatePickerAction) -> dict[str, object]:
-    if action.mode != "date":
-        raise LineApiError("LINE date picker mode must be 'date'.")
-    if (
-        not isinstance(action.label, str)
-        or not action.label.strip()
-        or utf16_code_units(action.label) > LINE_DATEPICKER_MAX_LABEL_UNITS
-    ):
+def _line_uri(uri: str) -> str:
+    if not isinstance(uri, str) or not uri or len(uri) > LINE_MAX_URI_CHARS:
         raise LineApiError(
-            "LINE date picker label must be 1-20 characters."
+            "LINE URI action requires an https:// URL within the length limit."
         )
-    if (
-        not isinstance(action.data, str)
-        or not action.data
-        or len(action.data) > LINE_DATEPICKER_MAX_DATA_CHARS
-    ):
+    if any(ch.isspace() or ch == "\\" for ch in uri):
         raise LineApiError(
-            "LINE date picker data must be 1-300 characters."
+            "LINE URI action requires an https:// URL within the length limit."
         )
-    for value in (action.initial, action.min_date, action.max_date):
-        if value is not None and not (
-            LINE_DATEPICKER_MIN_DATE <= value <= LINE_DATEPICKER_MAX_DATE
-        ):
-            raise LineApiError(
-                "LINE date picker date is outside the supported range."
-            )
-    if (
-        action.min_date is not None
-        and action.max_date is not None
-        and action.min_date >= action.max_date
-    ):
+    try:
+        parts = urlsplit(uri)
+    except ValueError as error:
         raise LineApiError(
-            "LINE date picker max date must be after min date."
+            "LINE URI action requires an https:// URL within the length limit."
+        ) from error
+    if parts.scheme.lower() != "https" or not parts.netloc:
+        raise LineApiError(
+            "LINE URI action requires an https:// URL within the length limit."
         )
-    if action.initial is not None:
-        if action.min_date is not None and action.initial < action.min_date:
-            raise LineApiError(
-                "LINE date picker initial date must not be before min date."
-            )
-        if action.max_date is not None and action.initial > action.max_date:
-            raise LineApiError(
-                "LINE date picker initial date must not be after max date."
-            )
-    payload: dict[str, object] = {
-        "type": "datetimepicker",
-        "label": action.label,
-        "data": action.data,
-        "mode": action.mode,
-    }
-    if action.initial is not None:
-        payload["initial"] = action.initial.isoformat()
-    if action.min_date is not None:
-        payload["min"] = action.min_date.isoformat()
-    if action.max_date is not None:
-        payload["max"] = action.max_date.isoformat()
-    return payload
+    return uri
 
 
-def _quick_reply(
-    date_picker: LineDatePickerAction | None = None,
-) -> dict[str, object]:
-    items: list[dict[str, object]] = [
-        {
-            "type": "action",
-            "action": {
-                "type": "message",
-                "label": label,
-                "text": text,
-            },
-        }
-        for label, text in LINE_COMMAND_BUTTONS
-    ]
-    if date_picker is not None:
-        items.insert(
-            1,
+def _quick_reply(settings_uri: str) -> dict[str, object]:
+    return {
+        "items": [
             {
                 "type": "action",
-                "action": _date_picker_action(date_picker),
+                "action": {
+                    "type": "message",
+                    "label": LINE_QUERY_BUTTON_LABEL,
+                    "text": "/query",
+                },
             },
-        )
-    return {"items": items}
+            {
+                "type": "action",
+                "action": {
+                    "type": "uri",
+                    "label": LINE_SETTINGS_BUTTON_LABEL,
+                    "uri": _line_uri(settings_uri),
+                },
+            },
+        ]
+    }
 
 
 def _render_carousel(message: CarouselMessage) -> dict[str, object]:
@@ -390,10 +352,14 @@ def _render_carousel(message: CarouselMessage) -> dict[str, object]:
     return build_offer_carousel(bubbles)
 
 
-def _message_object(message: Message) -> dict[str, object]:
+def _message_object(
+    message: Message, *, settings_uri: str
+) -> dict[str, object]:
     if isinstance(message, StatusMessage):
-        if message.line_menu is not None:
-            bubble = build_line_menu_bubble(message.line_menu)
+        if message.line_help_uri is not None:
+            bubble = build_line_help_bubble(
+                message.text, message.line_help_uri
+            )
             if not flex_payload_fits(bubble):
                 raise LineApiError(
                     "LINE flex message exceeds the 50 KB JSON limit."
@@ -402,12 +368,12 @@ def _message_object(message: Message) -> dict[str, object]:
                 "type": "flex",
                 "altText": _line_alt_text(message.text),
                 "contents": bubble,
-                "quickReply": _quick_reply(),
+                "quickReply": _quick_reply(settings_uri),
             }
         return {
             "type": "text",
             "text": _line_text(message.text),
-            "quickReply": _quick_reply(message.line_date_picker),
+            "quickReply": _quick_reply(settings_uri),
         }
     if isinstance(message, CarouselMessage):
         carousel = _render_carousel(message)
@@ -419,19 +385,28 @@ def _message_object(message: Message) -> dict[str, object]:
             "type": "flex",
             "altText": _line_alt_text(carousel_alt_text(message.offers)),
             "contents": carousel,
-            "quickReply": _quick_reply(),
+            "quickReply": _quick_reply(settings_uri),
         }
     raise TypeError(f"Unsupported message type: {type(message).__name__}")
 
 
-def _message_objects(messages: tuple[Message, ...]) -> list[dict[str, object]]:
+def _message_objects(
+    messages: tuple[Message, ...],
+    *,
+    settings_url_factory: Callable[[], str] | None = None,
+) -> list[dict[str, object]]:
     if not messages:
         raise LineApiError("At least one LINE message is required.")
     if len(messages) > LINE_MAX_MESSAGE_OBJECTS:
         raise LineApiError(
             f"A LINE request cannot contain more than {LINE_MAX_MESSAGE_OBJECTS} messages."
         )
-    return [_message_object(message) for message in messages]
+    if settings_url_factory is None:
+        raise LineApiError("LINE settings URL factory is required.")
+    return [
+        _message_object(message, settings_uri=settings_url_factory())
+        for message in messages
+    ]
 
 
 # --- Composition (applying LINE limits to a search outcome) ---

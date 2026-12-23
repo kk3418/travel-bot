@@ -134,6 +134,8 @@ class NotificationStoreTests(unittest.TestCase):
                     "user_airline_settings",
                     "user_notify_settings",
                     "user_daily_push_state",
+                    "line_web_short_tokens",
+                    "line_web_long_tokens",
                 },
             )
             columns = {
@@ -178,6 +180,8 @@ class NotificationStoreTests(unittest.TestCase):
                     "user_airline_settings",
                     "user_notify_settings",
                     "user_daily_push_state",
+                    "line_web_short_tokens",
+                    "line_web_long_tokens",
                 },
             )
             self.assertEqual(

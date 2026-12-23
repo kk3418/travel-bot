@@ -71,11 +71,15 @@ class RecordingLine:
         return compose_carousel(outcome)  # type: ignore[arg-type]
 
     async def reply(self, target: ReplyTarget, messages: tuple[Message, ...]) -> None:
-        _message_objects(messages)
+        _message_objects(
+            messages, settings_url_factory=_test_settings_url
+        )
         self.replies.extend((target.key, message) for message in messages)
 
     async def push(self, user: str, messages: tuple[Message, ...]) -> None:
-        _message_objects(messages)
+        _message_objects(
+            messages, settings_url_factory=_test_settings_url
+        )
         self.pushes.extend((user, message) for message in messages)
 
 
@@ -110,6 +114,10 @@ def write_config(root: Path, **overrides: object) -> Path:
     return path
 
 
+def _test_settings_url() -> str:
+    return "https://line.example.test/line/settings#token=test-token"
+
+
 def message_text(message: Message) -> str:
     parts: list[str] = []
 
@@ -124,7 +132,9 @@ def message_text(message: Message) -> str:
             for item in node:
                 collect(item)
 
-    rendered = _message_objects((message,))[0]
+    rendered = _message_objects(
+        (message,), settings_url_factory=_test_settings_url
+    )[0]
     if rendered.get("type") == "text":
         parts.append(rendered["text"])
     else:
@@ -138,7 +148,10 @@ async def run_daily_live() -> bool:
         root = Path(temp_dir)
         settings = load_settings(
             write_config(root),
-            environ={"LINE_ALLOWED_USER_IDS": "U-a,U-b"},
+            environ={
+                "LINE_ALLOWED_USER_IDS": "U-a,U-b",
+                "PUBLIC_BASE_URL": "https://line-settings.example.test",
+            },
         )
         store = NotificationStore(settings.state_path)
         provider = RecordingProvider(
@@ -216,7 +229,10 @@ async def run_immediate_live() -> bool:
         root = Path(temp_dir)
         settings = load_settings(
             write_config(root),
-            environ={"LINE_ALLOWED_USER_IDS": "U-test"},
+            environ={
+                "LINE_ALLOWED_USER_IDS": "U-test",
+                "PUBLIC_BASE_URL": "https://line-settings.example.test",
+            },
         )
         store = NotificationStore(settings.state_path)
         provider = RecordingProvider(
@@ -293,7 +309,10 @@ async def run_past_dates_live() -> bool:
         root = Path(temp_dir)
         settings = load_settings(
             write_config(root),
-            environ={"LINE_ALLOWED_USER_IDS": "U-test"},
+            environ={
+                "LINE_ALLOWED_USER_IDS": "U-test",
+                "PUBLIC_BASE_URL": "https://line-settings.example.test",
+            },
         )
         store = NotificationStore(settings.state_path)
         store.save_user_search_settings(
@@ -349,11 +368,26 @@ def run_invalid_config() -> bool:
         ):
             path = write_config(root, **overrides)
             try:
-                load_settings(path, environ={})
+                load_settings(
+                    path,
+                    environ={
+                        "PUBLIC_BASE_URL": "https://line-settings.example.test"
+                    },
+                )
             except ConfigurationError as error:
                 print(f"invalid config rejected: {error}")
             else:
                 return False
+    for value in ("", "http://example.test", "https://example.test/path"):
+        try:
+            load_settings(
+                write_config(root),
+                environ={"PUBLIC_BASE_URL": value},
+            )
+        except ConfigurationError as error:
+            print(f"invalid PUBLIC_BASE_URL rejected: {error}")
+        else:
+            return False
     return True
 
 
@@ -373,6 +407,7 @@ async def run_query_live() -> bool:
             environ={
                 "LINE_ALLOWED_USER_IDS": "U-a,U-b",
                 "HTTP_QUERY_TOKEN": token,
+                "PUBLIC_BASE_URL": "https://line-settings.example.test",
             },
         )
         store = NotificationStore(settings.state_path)

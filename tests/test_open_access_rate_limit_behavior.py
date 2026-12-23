@@ -180,6 +180,7 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 "LINE_ALLOWED_USER_IDS": "U-legacy",
                 "TELEGRAM_ALLOWED_CHAT_IDS": "555",
                 "LINE_CHANNEL_SECRET": "channel-secret",
+                "PUBLIC_BASE_URL": "https://line-settings.example.test",
             },
         )
         provider = BehaviorProvider()
@@ -214,22 +215,27 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                     "follow should register the user",
                 )
 
-                # A non-legacy user can change settings and query.
+                # A non-legacy user can request the settings link and query.
                 line.reply_event.clear()
                 await self._post_line_events(
                     client,
                     settings,
                     [
                         self._message_event(
-                            "dest-new", "U-new", "/destination kix"
+                            "help-new", "U-new", "/help"
                         )
                     ],
                 )
                 await asyncio.wait_for(line.reply_event.wait(), timeout=2)
-                self.assertIn("KIX", line.reply_requests[-1][1][0].text)
-                self.assertEqual(
-                    app.state.store.get_user_search_settings("line:U-new").destination,
-                    "KIX",
+                help_message = line.reply_requests[-1][1][0]
+                self.assertIn(
+                    "https://line-settings.example.test/line/settings#token=",
+                    help_message.line_help_uri,
+                )
+                app.state.store.save_user_search_settings(
+                    "line:U-new",
+                    UserSearchSettings(destination="KIX"),
+                    NOW,
                 )
 
                 line.reply_event.clear()
@@ -342,6 +348,7 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
             environ={
                 "LINE_ALLOWED_USER_IDS": "U-late",
                 "TELEGRAM_ALLOWED_CHAT_IDS": "999",
+                "PUBLIC_BASE_URL": "https://line-settings.example.test",
             },
         )
         app2 = create_app(
@@ -375,6 +382,7 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 "LINE_ALLOWED_USER_IDS": "U-a",
                 "HTTP_QUERY_TOKEN": TOKEN,
                 "LINE_CHANNEL_SECRET": "channel-secret",
+                "PUBLIC_BASE_URL": "https://line-settings.example.test",
             },
         )
         provider = BehaviorProvider()
@@ -449,21 +457,21 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(cached_http.json()["status"], "results")
                 self.assertEqual(len(provider.plans), 2)
 
-                # Setting command from a new user is accepted and registers
-                # them, then their uncached /query gets a direct rate reply
-                # (no ACK, no push).
+                # A new user can call /help (accepted and registered), then
+                # their uncached /query gets a direct rate reply (no ACK/push).
                 line.reply_event.clear()
                 line.push_event.clear()
                 await self._post_line_events(
                     client,
                     settings,
-                    [
-                        self._message_event(
-                            "dest-c", "U-c", "/destination nrt"
-                        )
-                    ],
+                    [self._message_event("help-c", "U-c", "/help")],
                 )
                 await asyncio.wait_for(line.reply_event.wait(), timeout=2)
+                app.state.store.save_user_search_settings(
+                    "line:U-c",
+                    UserSearchSettings(destination="NRT"),
+                    NOW,
+                )
                 line.reply_event.clear()
                 line.push_event.clear()
                 await self._post_line_events(
@@ -497,8 +505,8 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                     len(line.push_requests), push_requests_before
                 )
 
-                # Settings commands keep working while rate-limited: retired
-                # /days is silent, while /airlines toggles the personal list.
+                # Non-search commands keep working while rate-limited: /days
+                # is silent, while /help returns the settings link.
                 replies_before = len(line.reply_requests)
                 await self._post_line_events(
                     client,
@@ -515,20 +523,12 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 await self._post_line_events(
                     client,
                     settings,
-                    [
-                        self._message_event(
-                            "airlines-c", "U-c", "/airlines toggle CX"
-                        )
-                    ],
+                    [self._message_event("help-c2", "U-c", "/help")],
                 )
                 await asyncio.wait_for(line.reply_event.wait(), timeout=2)
                 self.assertIn(
-                    "目前航空公司：BR、CI、IT、JL、JX",
-                    line.reply_requests[-1][1][0].text,
-                )
-                self.assertEqual(
-                    app.state.store.get_user_search_settings("line:U-c").airlines,
-                    ("BR", "CI", "IT", "JL", "JX"),
+                    "/line/settings#token=",
+                    line.reply_requests[-1][1][0].line_help_uri,
                 )
 
                 # Daily push requires opt-in /notify (default disabled).
