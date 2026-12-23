@@ -1247,11 +1247,20 @@ class ExploreFlightsPriceConfigTests(unittest.TestCase):
             path = write_config(root, BASE_CONFIG)
             from travelbot.config import load_settings
 
-            settings = load_settings(path, environ={})
+            settings = load_settings(
+                path,
+                environ={
+                    "PUBLIC_BASE_URL": "https://line-settings.example.test"
+                },
+            )
             self.assertEqual(settings.query_token, "")
 
             settings = load_settings(
-                path, environ={"HTTP_QUERY_TOKEN": "  env-token  "}
+                path,
+                environ={
+                    "PUBLIC_BASE_URL": "https://line-settings.example.test",
+                    "HTTP_QUERY_TOKEN": "  env-token  ",
+                },
             )
             self.assertEqual(settings.query_token, "env-token")
 

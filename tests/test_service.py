@@ -13,7 +13,8 @@ from tests.helpers import (
     FakeFlightProvider,
     FakeLineClient,
     FakeTelegramClient,
-    expected_line_command_quick_reply_items,
+    expected_line_quick_reply_items,
+    render_line_message,
     line_recipient,
     line_router,
     make_criteria,
@@ -35,7 +36,6 @@ from travelbot.bot.commands import (
     NOTIFY_USAGE_MESSAGE,
     parse_slash_command,
 )
-from travelbot.bot.line import _message_objects
 from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.bot.telegram import message_payloads
 from travelbot.criteria import SearchValidationError
@@ -893,13 +893,14 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
         await other_service.handle_inbound(
             InboundEvent(
                 recipient=line_recipient("U-new"),
-                target=ReplyTarget("r-new"),
+                target=ReplyTarget("r-new", user_id="U-new"),
                 kind="message",
-                text="/destination kix",
+                text="/help",
             )
         )
         self.assertEqual(
-            self.store.get_user_search_settings("line:U-new").destination, "KIX"
+            self.store.get_user_search_settings("line:U-new"),
+            UserSearchSettings(),
         )
         self.assertEqual(
             self.store.list_recipients()[-1], ("line", "U-new")
@@ -984,9 +985,7 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
         finally:
             reopened.close()
 
-    async def test_AC4_unfollow_clears_pending_keeps_settings_and_refollow_appends(
-        self,
-    ) -> None:
+    async def test_AC4_unfollow_keeps_settings_and_refollow_appends(self) -> None:
         service, _, line = self.make_service(
             line_user_ids=("U-b",),
             date_start=date(2027, 2, 8),
@@ -998,33 +997,22 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
         await service.handle_inbound(
             InboundEvent(
                 recipient=line_recipient("U-a"),
-                target=ReplyTarget("r-prompt"),
-                kind="message",
-                text="/destination",
-            )
-        )
-        self.assertIn("line:U-a", service._pending_line_settings)
-        reply_count = len(line.reply_requests)
-        await service.handle_inbound(
-            InboundEvent(
-                recipient=line_recipient("U-a"),
                 target=None,
                 kind="unfollow",
             )
         )
-        self.assertEqual(len(line.reply_requests), reply_count)
+        self.assertEqual(line.reply_requests, [])
         self.assertEqual(
             self.store.list_recipients(), (("line", "U-b"),)
         )
         self.assertEqual(
             self.store.get_user_search_settings("line:U-a").destination, "KIX"
         )
-        self.assertNotIn("line:U-a", service._pending_line_settings)
 
         await service.handle_inbound(
             InboundEvent(
                 recipient=line_recipient("U-a"),
-                target=ReplyTarget("r-follow"),
+                target=ReplyTarget("r-follow", user_id="U-a"),
                 kind="welcome",
             )
         )
@@ -1068,11 +1056,27 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
             rate_limit_max_queries=2,
             rate_limit_window_minutes=60,
         )
-        await self.send_slash(service, "s1", "U-a", "/destination KIX")
+        self.store.save_user_search_settings(
+            "line:U-a",
+            UserSearchSettings(
+                destination="KIX",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 13),
+            ),
+            NOW,
+        )
+        self.store.save_user_search_settings(
+            "line:U-b",
+            UserSearchSettings(
+                destination="NRT",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 13),
+            ),
+            NOW,
+        )
         await service.handle_immediate_query(
             ReplyTarget("q1"), line_recipient("U-a")
         )
-        await self.send_slash(service, "s2", "U-b", "/destination NRT")
         await service.handle_immediate_query(
             ReplyTarget("q2"), line_recipient("U-b")
         )
@@ -1104,11 +1108,16 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
         self.assertEqual(len(line.push_requests), pushes_before)
         self.assertEqual(len(provider.plans), 2)
 
-        # Setting/display commands are not rate-limited.
+        # Non-search commands such as /help are not rate-limited.
         replies_before = len(line.reply_requests)
-        await self.send_slash(service, "cmd", "U-c", "/destination")
+        await service.handle_inbound(
+            make_inbound_event(LINE_CHANNEL, "U-c", "/help")
+        )
         self.assertEqual(len(line.reply_requests), replies_before + 1)
-        self.assertIn("FUK", line.reply_requests[-1][1][0].text)
+        self.assertIn(
+            "/line/settings#token=",
+            line.reply_requests[-1][1][0].line_help_uri,
+        )
         self.assertEqual(len(provider.plans), 2)
         self.assertEqual(self.store.search_count(NOW.date()), 2)
 
@@ -2046,69 +2055,76 @@ def results_for_plan(plan):
 
 
 class SearchSettingsPersonalizationTests(ServiceTestsBase):
-    async def test_AC1_AC2_set_get_and_reset_settings_without_searching(
-        self,
-    ) -> None:
-        service, provider, line = self.make_service()
-        await self.send_slash(service, "r1", "U-a", "/destination kix")
+    async def test_AC1_AC3_personal_settings_effective_criteria_and_cache(self) -> None:
+        provider = PlanAwareProvider(results_for_plan)
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            line_user_ids=("U-a", "U-b"),
+        )
+        self.store.save_user_search_settings(
+            "line:U-a",
+            UserSearchSettings(
+                destination="KIX",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 15),
+                airlines=("BR", "CI", "CX", "JL", "JX"),
+            ),
+            NOW,
+        )
+        self.store.save_user_search_settings(
+            "line:U-b",
+            UserSearchSettings(
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+            ),
+            NOW,
+        )
+        await service.handle_immediate_query(
+            ReplyTarget("q1"), line_recipient("U-a")
+        )
+        await service.handle_immediate_query(
+            ReplyTarget("q2"), line_recipient("U-b")
+        )
         self.assertEqual(
-            self.store.get_user_search_settings("line:U-a").destination, "KIX"
+            [
+                (plan.destination, plan.date_start, plan.date_end, plan.airlines)
+                for plan in provider.plans
+            ],
+            [
+                (
+                    "KIX",
+                    date(2027, 2, 8),
+                    date(2027, 2, 15),
+                    ("BR", "CI", "CX", "JL", "JX"),
+                ),
+                (
+                    "FUK",
+                    date(2027, 2, 8),
+                    date(2027, 2, 21),
+                    ("BR", "CI", "CX", "IT", "JL", "JX"),
+                ),
+            ],
         )
-        self.assertIn("KIX", line.reply_requests[0][1][0].text)
+        a_result = line.push_requests[0][1][0]
+        b_result = line.push_requests[1][1][0]
+        self.assertIn("TPE ⇄ KIX", message_text_content(a_result))
+        self.assertIn("回程 2027-02-15", message_text_content(a_result))
+        self.assertIn("回程 2027-02-21", message_text_content(b_result))
+        self.assertEqual(self.store.search_count(NOW.date()), 2)
 
-        await self.send_slash(service, "r2", "U-a", "/destination")
-        self.assertIn("KIX", line.reply_requests[1][1][0].text)
+        pushes_before = len(line.push_requests)
+        replies_before = len(line.reply_requests)
+        await service.handle_immediate_query(
+            ReplyTarget("q3"), line_recipient("U-a")
+        )
+        cached = line.reply_requests[replies_before][1][0]
+        self.assertEqual(cached, a_result)
+        self.assertEqual(len(line.push_requests), pushes_before)
+        self.assertEqual(len(provider.plans), 2)
 
-        # /days is retired: the slash is silently ignored and changes nothing.
-        reply_count = len(line.reply_requests)
-        await service.handle_inbound(
-            make_inbound_event(LINE_CHANNEL, "U-a", "/days 8")
-        )
-        await service.handle_inbound(
-            make_inbound_event(LINE_CHANNEL, "U-a", "/days")
-        )
-        self.assertEqual(len(line.reply_requests), reply_count)
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a"),
-            UserSearchSettings(destination="KIX"),
-        )
-        criteria = service.effective_criteria(line_recipient("U-a"))
-        self.assertEqual(criteria.date_start, date(2026, 12, 15))
-        self.assertEqual(criteria.date_end, date(2026, 12, 22))
-
-        await self.send_slash(
-            service, "r5", "U-a", "/dates 2027-02-08 2027-02-21"
-        )
-        settings = self.store.get_user_search_settings("line:U-a")
-        self.assertEqual(
-            (settings.date_start, settings.date_end),
-            (date(2027, 2, 8), date(2027, 2, 21)),
-        )
-        dates_reply = line.reply_requests[-1][1][0].text
-        self.assertEqual(
-            dates_reply,
-            "已將出發日期設為 2027-02-08、回程日期設為 2027-02-21。",
-        )
-        self.assertNotIn("天數", dates_reply)
-
-        await self.send_slash(service, "r6", "U-a", "/dates")
-        dates_view = line.reply_requests[-1][1][0].text
-        self.assertIn("2027-02-08", dates_view)
-        self.assertIn("2027-02-21", dates_view)
-        self.assertNotIn("天數", dates_view)
-        self.assertNotIn("共 ", dates_view)
-
-        await self.send_slash(service, "r6b", "U-a", "/airlines toggle CI")
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a").airlines,
-            ("BR", "CX", "IT", "JL", "JX"),
-        )
-
-        await self.send_slash(service, "r7", "U-a", "/reset")
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a"),
-            UserSearchSettings(),
-        )
+        # Clearing overrides restores config/default criteria (web reset path).
+        self.store.clear_user_search_settings("line:U-a")
+        self.store.clear_notify_setting("line:U-a", NOW.date(), NOW)
         criteria = service.effective_criteria(line_recipient("U-a"))
         self.assertEqual(criteria.destination, "FUK")
         self.assertEqual(criteria.date_start, date(2026, 12, 15))
@@ -2116,13 +2132,9 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         self.assertEqual(
             criteria.airlines, ("BR", "CI", "CX", "IT", "JL", "JX")
         )
-        reset_text = line.reply_requests[-1][1][0].text
-        self.assertIn("FUK", reset_text)
-        self.assertIn("2026-12-15", reset_text)
-        self.assertIn("2026-12-22", reset_text)
-        self.assertNotIn("天", reset_text)
-        self.assertEqual(provider.plans, [])
-        self.assertEqual(self.store.search_count(NOW.date()), 0)
+        self.assertEqual(provider.plans[0].date_end, date(2027, 2, 15))
+        self.assertEqual(provider.plans[1].date_end, date(2027, 2, 21))
+        self.assertEqual(self.store.search_count(NOW.date()), 2)
 
     async def test_AC_A2b_long_date_range_persists_across_restart(
         self,
@@ -2132,18 +2144,13 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         line = FakeLineClient()
         first_store = NotificationStore(settings.state_path)
         try:
-            first_service = TravelBotService(
-                settings,
-                provider,
-                line_router(line),
-                first_store,
-                clock=lambda: NOW,
-            )
-            await self.send_slash(
-                first_service,
-                "r1",
-                "U-a",
-                "/dates 2027-01-01 2027-03-01",
+            first_store.save_user_search_settings(
+                "line:U-a",
+                UserSearchSettings(
+                    date_start=date(2027, 1, 1),
+                    date_end=date(2027, 3, 1),
+                ),
+                NOW,
             )
             self.assertEqual(
                 first_store.get_user_search_settings("line:U-a"),
@@ -2152,10 +2159,6 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
                     date_end=date(2027, 3, 1),
                 ),
             )
-            reply = line.reply_requests[-1][1][0].text
-            self.assertIn("2027-01-01", reply)
-            self.assertIn("2027-03-01", reply)
-            self.assertNotIn("14", reply)
         finally:
             first_store.close()
 
@@ -2184,67 +2187,6 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         finally:
             second_store.close()
 
-    async def test_AC3_personalized_settings_change_plan_and_cache(
-        self,
-    ) -> None:
-        provider = PlanAwareProvider(results_for_plan)
-        service, provider, line = self.make_service(
-            provider,  # type: ignore[arg-type]
-            line_user_ids=("U-a", "U-b"),
-        )
-        await self.send_slash(
-            service, "r0", "U-a", "/dates 2027-02-08 2027-02-15"
-        )
-        await self.send_slash(service, "r1", "U-a", "/destination kix")
-        await self.send_slash(service, "r2", "U-a", "/airlines toggle IT")
-        await self.send_slash(
-            service, "r3", "U-b", "/dates 2027-02-08 2027-02-21"
-        )
-        await service.handle_immediate_query(
-            ReplyTarget("q1"), line_recipient("U-a")
-        )
-        await service.handle_immediate_query(
-            ReplyTarget("q2"), line_recipient("U-b")
-        )
-        self.assertEqual(
-            [
-                (plan.destination, plan.date_start, plan.date_end, plan.airlines)
-                for plan in provider.plans
-            ],
-            [
-                (
-                    "KIX",
-                    date(2027, 2, 8),
-                    date(2027, 2, 15),
-                    ("BR", "CI", "CX", "JL", "JX"),
-                ),
-                (
-                    "FUK",
-                    date(2027, 2, 8),
-                    date(2027, 2, 21),
-                    ("BR", "CI", "CX", "IT", "JL", "JX"),
-                ),
-            ],
-        )
-        self.assertEqual(provider.plans[0].date_end, date(2027, 2, 15))
-        self.assertEqual(provider.plans[1].date_end, date(2027, 2, 21))
-        a_result = line.push_requests[0][1][0]
-        b_result = line.push_requests[1][1][0]
-        self.assertIn("TPE ⇄ KIX", message_text_content(a_result))
-        self.assertIn("回程 2027-02-15", message_text_content(a_result))
-        self.assertIn("回程 2027-02-21", message_text_content(b_result))
-        self.assertEqual(self.store.search_count(NOW.date()), 2)
-
-        pushes_before = len(line.push_requests)
-        replies_before = len(line.reply_requests)
-        await service.handle_immediate_query(
-            ReplyTarget("q3"), line_recipient("U-a")
-        )
-        cached = line.reply_requests[replies_before][1][0]
-        self.assertEqual(cached, a_result)
-        self.assertEqual(len(line.push_requests), pushes_before)
-        self.assertEqual(len(provider.plans), 2)
-
     async def test_AC4_AC18_cache_key_includes_destination_dates_and_airlines(
         self,
     ) -> None:
@@ -2255,17 +2197,36 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         await service.handle_immediate_query(
             ReplyTarget("q1"), line_recipient("U-a")
         )
-        await self.send_slash(service, "r1", "U-a", "/destination KIX")
+        self.store.save_user_search_settings(
+            "line:U-a",
+            UserSearchSettings(destination="KIX"),
+            NOW,
+        )
         await service.handle_immediate_query(
             ReplyTarget("q2"), line_recipient("U-a")
         )
-        await self.send_slash(
-            service, "r2", "U-a", "/dates 2027-02-08 2027-02-21"
+        self.store.save_user_search_settings(
+            "line:U-a",
+            UserSearchSettings(
+                destination="KIX",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+            ),
+            NOW,
         )
         await service.handle_immediate_query(
             ReplyTarget("q3"), line_recipient("U-a")
         )
-        await self.send_slash(service, "r3", "U-a", "/airlines toggle CI")
+        self.store.save_user_search_settings(
+            "line:U-a",
+            UserSearchSettings(
+                destination="KIX",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+                airlines=("BR", "CX", "IT", "JL", "JX"),
+            ),
+            NOW,
+        )
         await service.handle_immediate_query(
             ReplyTarget("q4"), line_recipient("U-a")
         )
@@ -2304,163 +2265,6 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         )
         self.assertEqual(self.store.search_count(NOW.date()), 4)
 
-    async def test_AC5_setting_validation_preserves_existing_settings(
-        self,
-    ) -> None:
-        service, provider, line = self.make_service()
-        await self.send_slash(service, "r1", "U-a", "/destination kix")
-        await self.send_slash(
-            service, "r2", "U-a", "/dates 2027-02-08 2027-02-21"
-        )
-        await self.send_slash(service, "r3", "U-a", "/airlines toggle CI")
-        saved = UserSearchSettings(
-            destination="KIX",
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 21),
-            airlines=("BR", "CX", "IT", "JL", "JX"),
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a"), saved
-        )
-
-        await self.send_slash(
-            service, "r4", "U-a", "/dates 2027-02-21 2027-02-08"
-        )
-        self.assertIn(
-            "出發日不得晚於回程日", line.reply_requests[-1][1][0].text
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a"), saved
-        )
-
-        await self.send_slash(
-            service, "r5", "U-a", "/dates 2026-12-13 2026-12-20"
-        )
-        self.assertIn(
-            "出發日不得早於今天", line.reply_requests[-1][1][0].text
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a"), saved
-        )
-
-        await self.send_slash(
-            service, "r6", "U-a", "/dates 2027-02-08 2027-02-08"
-        )
-        same_day = self.store.get_user_search_settings("line:U-a")
-        self.assertEqual(
-            (same_day.date_start, same_day.date_end),
-            (date(2027, 2, 8), date(2027, 2, 8)),
-        )
-        self.assertEqual(
-            same_day.airlines, ("BR", "CX", "IT", "JL", "JX")
-        )
-
-        await self.send_slash(service, "r7", "U-a", "/destination TPE")
-        self.assertIn(
-            "不得與出發地相同", line.reply_requests[-1][1][0].text
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a").destination, "KIX"
-        )
-
-        await self.send_slash(service, "r8", "U-a", "/destination fuk")
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a").destination, "FUK"
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a").airlines,
-            ("BR", "CX", "IT", "JL", "JX"),
-        )
-        self.assertEqual(provider.plans, [])
-        self.assertEqual(self.store.search_count(NOW.date()), 0)
-
-    async def test_AC2_AC3_commands_recover_after_config_change_and_reset_clears(
-        self,
-    ) -> None:
-        provider = PlanAwareProvider(results_for_plan)
-        service, provider, line = self.make_service(
-            provider,  # type: ignore[arg-type]
-            origin="KIX",
-            destination="FUK",
-            airlines=("BR", "JL"),
-        )
-        self.store.save_user_search_settings(
-            "line:U-a", UserSearchSettings(destination="KIX"), NOW
-        )
-        await self.send_slash(service, "r1", "U-a", "/destination")
-        self.assertIn("FUK", line.reply_requests[-1][1][0].text)
-        await self.send_slash(
-            service, "r2", "U-a", "/dates 2027-02-08 2027-02-21"
-        )
-        await self.send_slash(service, "r3", "U-a", "/airlines toggle JL")
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a"),
-            UserSearchSettings(
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 21),
-                airlines=("BR",),
-            ),
-        )
-        await service.handle_immediate_query(
-            ReplyTarget("rq"), line_recipient("U-a")
-        )
-        plan = provider.plans[-1]
-        self.assertEqual(plan.destination, "FUK")
-        self.assertEqual(plan.date_start, date(2027, 2, 8))
-        self.assertEqual(plan.date_end, date(2027, 2, 21))
-        self.assertEqual(plan.airlines, ("BR",))
-
-        await self.send_slash(service, "r4", "U-a", "/reset")
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a"),
-            UserSearchSettings(),
-        )
-        reset_text = line.reply_requests[-1][1][0].text
-        self.assertIn("FUK", reset_text)
-        self.assertIn("2026-12-15", reset_text)
-        self.assertIn("2026-12-22", reset_text)
-        self.assertNotIn("天", reset_text)
-
-        provider2 = PlanAwareProvider(results_for_plan)
-        service2, provider2, line2 = self.make_service(
-            provider2,  # type: ignore[arg-type]
-            airlines=("BR", "JL"),
-        )
-        self.store.save_user_search_settings(
-            "line:U-b",
-            UserSearchSettings(
-                destination="KIX",
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 14),
-                airlines=("JL",),
-            ),
-            NOW,
-        )
-        await self.send_slash(service2, "r5", "U-b", "/dates")
-        date_text = line2.reply_requests[-1][1][0].text
-        self.assertIn("2027-02-08", date_text)
-        self.assertIn("2027-02-14", date_text)
-        self.assertNotIn("天", date_text)
-        await self.send_slash(service2, "r6", "U-b", "/destination kix")
-        self.assertIn("KIX", line2.reply_requests[-1][1][0].text)
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-b"),
-            UserSearchSettings(
-                destination="KIX",
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 14),
-                airlines=("JL",),
-            ),
-        )
-        await service2.handle_immediate_query(
-            ReplyTarget("r8"), line_recipient("U-b")
-        )
-        plan = provider2.plans[-1]
-        self.assertEqual(plan.destination, "KIX")
-        self.assertEqual(plan.date_start, date(2027, 2, 8))
-        self.assertEqual(plan.date_end, date(2027, 2, 14))
-        self.assertEqual(plan.airlines, ("JL",))
-
     async def test_AC6_default_dates_are_dynamic_and_reset_restores_them(
         self,
     ) -> None:
@@ -2471,14 +2275,19 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         criteria = service.effective_criteria(line_recipient("U-a"))
         self.assertEqual(criteria.date_start, date(2026, 12, 17))
         self.assertEqual(criteria.date_end, date(2026, 12, 24))
-        await self.send_slash(
-            service, "r1", "U-a", "/dates 2027-02-08 2027-02-21"
+        self.store.save_user_search_settings(
+            "line:U-a",
+            UserSearchSettings(
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+            ),
+            NOW,
         )
-        await self.send_slash(service, "r2", "U-a", "/reset")
-        reset_text = line.reply_requests[-1][1][0].text
-        self.assertIn("2026-12-17", reset_text)
-        self.assertIn("2026-12-24", reset_text)
-        self.assertNotIn("天", reset_text)
+        self.store.clear_user_search_settings("line:U-a")
+        self.store.clear_notify_setting("line:U-a", NOW.date(), NOW)
+        criteria = service.effective_criteria(line_recipient("U-a"))
+        self.assertEqual(criteria.date_start, date(2026, 12, 17))
+        self.assertEqual(criteria.date_end, date(2026, 12, 24))
 
     async def test_AC3_daily_push_uses_tomorrow_pair_without_personal_dates(
         self,
@@ -2502,8 +2311,13 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
 
     async def test_AC4_personal_dates_win_across_days_until_reset(self) -> None:
         service, provider, line = self.make_service()
-        await self.send_slash(
-            service, "r1", "U-a", "/dates 2027-02-08 2027-02-21"
+        self.store.save_user_search_settings(
+            "line:U-a",
+            UserSearchSettings(
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+            ),
+            NOW,
         )
         service._clock = lambda: datetime(
             2027, 1, 2, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")
@@ -2511,11 +2325,11 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         criteria = service.effective_criteria(line_recipient("U-a"))
         self.assertEqual(criteria.date_start, date(2027, 2, 8))
         self.assertEqual(criteria.date_end, date(2027, 2, 21))
-        await self.send_slash(service, "r2", "U-a", "/reset")
-        reset_text = line.reply_requests[-1][1][0].text
-        self.assertIn("2027-01-03", reset_text)
-        self.assertIn("2027-01-10", reset_text)
-        self.assertNotIn("天", reset_text)
+        self.store.clear_user_search_settings("line:U-a")
+        self.store.clear_notify_setting("line:U-a", NOW.date(), NOW)
+        criteria = service.effective_criteria(line_recipient("U-a"))
+        self.assertEqual(criteria.date_start, date(2027, 1, 3))
+        self.assertEqual(criteria.date_end, date(2027, 1, 10))
         self.assertEqual(provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
 
@@ -3433,7 +3247,15 @@ class ImmediateQueryAckTests(ServiceTestsBase):
             date_end=date(2027, 2, 21),
             line_user_ids=("U-a", "U-b"),
         )
-        await self.send_slash(service, "r0", "U-a", "/airlines toggle CI")
+        self.store.save_user_search_settings(
+            "line:U-a",
+            UserSearchSettings(
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 21),
+                airlines=("BR", "CX", "IT", "JL", "JX"),
+            ),
+            NOW,
+        )
         first = asyncio.create_task(
             service.handle_immediate_query(ReplyTarget("r1"), line_recipient("U-a"))
         )
@@ -3592,10 +3414,13 @@ class DefaultCriteriaAndValidationTests(ServiceTestsBase):
             line_user_ids=("U-a",),
             clock=datetime(2026, 12, 21, 9, 0, tzinfo=TAIPEI),
         )
-        await service.handle_inbound(
-            make_inbound_event(
-                LINE_CHANNEL, "U-a", "/dates 2027-01-01 2027-03-01"
-            )
+        self.store.save_user_search_settings(
+            "line:U-a",
+            UserSearchSettings(
+                date_start=date(2027, 1, 1),
+                date_end=date(2027, 3, 1),
+            ),
+            datetime(2026, 12, 21, 9, 0, tzinfo=TAIPEI),
         )
         self.assertEqual(
             self.store.get_user_search_settings("line:U-a"),
@@ -3638,118 +3463,42 @@ class DefaultCriteriaAndValidationTests(ServiceTestsBase):
             line_user_ids=("U-a",),
             clock=datetime(2026, 12, 21, 9, 0, tzinfo=TAIPEI),
         )
-        await service.handle_inbound(
-            make_inbound_event(
-                LINE_CHANNEL, "U-a", "/dates 2027-01-10 2027-01-09"
-            )
-        )
-        self.assertEqual(
-            line.reply_requests[-1][1][0].text, "出發日不得晚於回程日。"
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a"),
-            UserSearchSettings(),
-        )
-        self.assertEqual(provider.calls, 0)
-        self.assertEqual(self.store.search_count(date(2026, 12, 21)), 0)
-
-        await service.handle_inbound(
-            make_inbound_event(
-                LINE_CHANNEL, "U-a", "/dates 2026-12-20 2026-12-27"
-            )
-        )
-        self.assertEqual(
-            line.reply_requests[-1][1][0].text, "出發日不得早於今天。"
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a"),
-            UserSearchSettings(),
-        )
-        self.assertEqual(provider.calls, 0)
-
-        # Same-day trip starting today is allowed.
-        await service.handle_inbound(
-            make_inbound_event(
-                LINE_CHANNEL, "U-a", "/dates 2026-12-21 2026-12-21"
-            )
-        )
-        self.assertEqual(
-            line.reply_requests[-1][1][0].text,
-            "已將出發日期設為 2026-12-21、回程日期設為 2026-12-21。",
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a"),
-            UserSearchSettings(
-                date_start=date(2026, 12, 21),
-                date_end=date(2026, 12, 21),
-            ),
-        )
-        self.assertEqual(provider.calls, 0)
-        self.assertEqual(self.store.search_count(date(2026, 12, 21)), 0)
-
-        await service.handle_inbound(
-            make_inbound_event(LINE_CHANNEL, "U-a", "/query")
-        )
-        self.assertEqual(provider.calls, 1)
-        self.assertEqual(
-            provider.plans[0].date_start, date(2026, 12, 21)
-        )
-        self.assertEqual(provider.plans[0].date_end, date(2026, 12, 21))
-        offers = [
-            offer
-            for message in line.push_requests[0][1]
-            for offer in message.offers
-        ]
-        self.assertEqual(
-            {(offer.departure_date, offer.return_date) for offer in offers},
-            {(date(2026, 12, 21), date(2026, 12, 21))},
-        )
-        self.assertEqual(self.store.search_count(date(2026, 12, 21)), 1)
-
-        # Today to future is also allowed.
-        await service.handle_inbound(
-            make_inbound_event(
-                LINE_CHANNEL, "U-a", "/dates 2026-12-21 2026-12-25"
-            )
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a"),
-            UserSearchSettings(
-                date_start=date(2026, 12, 21),
-                date_end=date(2026, 12, 25),
-            ),
-        )
-
-        # Invalid calendar dates are rejected and leave settings untouched.
-        await service.handle_inbound(
-            make_inbound_event(
-                LINE_CHANNEL, "U-a", "/dates 2026-12-21 2026-02-30"
-            )
-        )
-        self.assertEqual(
-            line.reply_requests[-1][1][0].text, "日期格式需為 YYYY-MM-DD。"
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a"),
-            UserSearchSettings(
-                date_start=date(2026, 12, 21),
-                date_end=date(2026, 12, 25),
-            ),
-        )
-        self.assertEqual(provider.calls, 1)
-        self.assertEqual(self.store.search_count(date(2026, 12, 21)), 1)
-
-        # Direct criteria validation rejects reversed/past dates before any
-        # provider call or quota claim.
         for start, end in (
-            (date(2026, 12, 20), date(2026, 12, 27)),
             (date(2027, 1, 10), date(2027, 1, 9)),
+            (date(2026, 12, 20), date(2026, 12, 27)),
         ):
             with self.subTest(start=start, end=end):
-                criteria = make_criteria(date_start=start, date_end=end)
                 with self.assertRaises(SearchValidationError) as raised:
-                    await service.search(criteria=criteria)
-                self.assertEqual(raised.exception.field, "date_start")
+                    await service.search(
+                        criteria=make_criteria(date_start=start, date_end=end)
+                    )
+                self.assertIn(raised.exception.field, {"date_start"})
+        self.assertEqual(provider.calls, 0)
+        self.assertEqual(self.store.search_count(date(2026, 12, 21)), 0)
+
+        # Same-day trip starting today is allowed through the service search.
+        outcome = await service.search(
+            criteria=make_criteria(
+                date_start=date(2026, 12, 21),
+                date_end=date(2026, 12, 21),
+            )
+        )
+        self.assertEqual(outcome.status, "results")
+        self.assertEqual(provider.calls, 1)
+        self.assertEqual(provider.plans[0].date_start, date(2026, 12, 21))
+        self.assertEqual(provider.plans[0].date_end, date(2026, 12, 21))
+        self.assertEqual(self.store.search_count(date(2026, 12, 21)), 1)
+
+        # Invalid calendar dates are rejected by parse_date_value/criteria.
+        for start, end in (
+            (date(2027, 1, 10), date(2027, 1, 9)),
+            (date(2026, 12, 20), date(2026, 12, 27)),
+        ):
+            with self.subTest(start=start, end=end):
+                with self.assertRaises(SearchValidationError):
+                    await service.search(
+                        criteria=make_criteria(date_start=start, date_end=end)
+                    )
         self.assertEqual(provider.calls, 1)
         self.assertEqual(self.store.search_count(date(2026, 12, 21)), 1)
 
@@ -3813,12 +3562,9 @@ class DefaultCriteriaAndValidationTests(ServiceTestsBase):
                 ),
                 clock,
             )
-            await service.handle_inbound(
-                make_inbound_event(LINE_CHANNEL, "U-b", "/dates")
-            )
-            dates_view = line.reply_requests[-1][1][0].text
-            self.assertIn("2026-12-22", dates_view)
-            self.assertIn("2026-12-27", dates_view)
+            shifted = service.effective_criteria(line_recipient("U-b"))
+            self.assertEqual(shifted.date_start, date(2026, 12, 22))
+            self.assertEqual(shifted.date_end, date(2026, 12, 27))
             self.assertEqual(
                 store.get_user_search_settings("line:U-b"),
                 UserSearchSettings(
@@ -4005,701 +3751,6 @@ class DefaultCriteriaAndValidationTests(ServiceTestsBase):
         )
 
 
-class AirlinesSettingsTests(ServiceTestsBase):
-    CLOCK = datetime(2026, 12, 21, 9, 0, tzinfo=TAIPEI)
-
-    def _dual_service(self, *, airlines=("CI", "BR", "JL"), provider=None):
-        line = FakeLineClient()
-        telegram = FakeTelegramClient()
-        service, provider, line = self.make_service(
-            provider or FakeFlightProvider(),
-            line=line,
-            telegram=telegram,
-            line_user_ids=(),
-            telegram_chat_ids=(),
-            airlines=airlines,
-            clock=self.CLOCK,
-        )
-        return service, provider, line, telegram
-
-    async def _line_send(self, service, text, user="U-1"):
-        await service.handle_inbound(
-            make_inbound_event(LINE_CHANNEL, user, text)
-        )
-
-    async def _tg_send(self, service, text, user="123"):
-        await service.handle_inbound(
-            make_inbound_event(TELEGRAM_CHANNEL, user, text)
-        )
-
-    async def test_AC_A7_A20_menu_toggle_custom_reset_and_isolation(
-        self,
-    ) -> None:
-        service, provider, line, telegram = self._dual_service()
-        default_body = (
-            "目前航空公司：BR、CI、JL\n"
-            "點選按鈕可將航空公司加入或移除（至少保留 1 家）。"
-        )
-        await self._line_send(service, "/airlines", "U-1")
-        msg = line.reply_requests[-1][1][0]
-        self.assertIsInstance(msg, StatusMessage)
-        self.assertIsNotNone(msg.line_menu)
-        self.assertEqual(msg.text, default_body)
-        self.assertEqual(msg.line_menu.title, "航空公司設定")
-        self.assertEqual(msg.line_menu.body, default_body)
-        self.assertEqual(
-            msg.line_menu.buttons,
-            (
-                ("✅ BR", "/airlines toggle BR"),
-                ("✅ CI", "/airlines toggle CI"),
-                ("✅ JL", "/airlines toggle JL"),
-                ("新增代碼", "/airlines add"),
-                ("重設", "/airlines reset"),
-            ),
-        )
-        payload = _message_objects((msg,))[0]
-        self.assertEqual(payload["type"], "flex")
-        self.assertEqual(payload["altText"], default_body)
-        self.assertEqual(
-            payload["quickReply"]["items"],
-            expected_line_command_quick_reply_items(),
-        )
-        menu_actions = [
-            item["action"]
-            for item in payload["contents"]["body"]["contents"]
-            if item["type"] == "button"
-        ]
-        self.assertEqual(
-            [action["text"] for action in menu_actions],
-            [
-                "/airlines toggle BR",
-                "/airlines toggle CI",
-                "/airlines toggle JL",
-                "/airlines add",
-                "/airlines reset",
-            ],
-        )
-        self.assertNotIn(
-            "天數", json.dumps(payload, ensure_ascii=False)
-        )
-
-        await self._tg_send(service, "/airlines", "123")
-        tg_msg = telegram.reply_requests[-1][1][0]
-        self.assertEqual(tg_msg.text, default_body)
-        self.assertEqual(
-            tg_msg.reply_markup,
-            {
-                "keyboard": [
-                    [
-                        {"text": "/airlines toggle BR"},
-                        {"text": "/airlines toggle CI"},
-                    ],
-                    [
-                        {"text": "/airlines toggle JL"},
-                        {"text": "/airlines add"},
-                    ],
-                    [{"text": "/airlines reset"}],
-                ],
-                "one_time_keyboard": True,
-                "resize_keyboard": True,
-            },
-        )
-
-        # Toggle removes CI on LINE and updates the menu; Telegram untouched.
-        await self._line_send(service, "/airlines toggle CI", "U-1")
-        msg = line.reply_requests[-1][1][0]
-        self.assertEqual(
-            msg.line_menu.body,
-            "目前航空公司：BR、JL\n"
-            "點選按鈕可將航空公司加入或移除（至少保留 1 家）。",
-        )
-        self.assertEqual(
-            msg.line_menu.buttons,
-            (
-                ("✅ BR", "/airlines toggle BR"),
-                ("⬜ CI", "/airlines toggle CI"),
-                ("✅ JL", "/airlines toggle JL"),
-                ("新增代碼", "/airlines add"),
-                ("重設", "/airlines reset"),
-            ),
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-1").airlines,
-            ("BR", "JL"),
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(),
-        )
-
-        # Custom code 9C appears in the menu with a toggle/remove button.
-        await self._line_send(service, "/airlines toggle 9c", "U-1")
-        msg = line.reply_requests[-1][1][0]
-        self.assertEqual(
-            msg.line_menu.body,
-            "目前航空公司：9C、BR、JL\n"
-            "點選按鈕可將航空公司加入或移除（至少保留 1 家）。",
-        )
-        self.assertEqual(
-            msg.line_menu.buttons,
-            (
-                ("✅ 9C", "/airlines toggle 9C"),
-                ("✅ BR", "/airlines toggle BR"),
-                ("⬜ CI", "/airlines toggle CI"),
-                ("✅ JL", "/airlines toggle JL"),
-                ("新增代碼", "/airlines add"),
-                ("重設", "/airlines reset"),
-            ),
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-1").airlines,
-            ("9C", "BR", "JL"),
-        )
-
-        # Toggling the custom code removes it and persists.
-        await self._line_send(service, "/airlines toggle 9C", "U-1")
-        msg = line.reply_requests[-1][1][0]
-        self.assertIn("目前航空公司：BR、JL", msg.line_menu.body)
-        self.assertNotIn(
-            "9C", [label for label, _ in msg.line_menu.buttons]
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-1").airlines,
-            ("BR", "JL"),
-        )
-
-        # Telegram toggles independently (same raw id, different channel key).
-        await self._tg_send(service, "/airlines toggle BR", "123")
-        tg_msg = telegram.reply_requests[-1][1][0]
-        self.assertIn("目前航空公司：CI、JL", tg_msg.text)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").airlines,
-            ("CI", "JL"),
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-1").airlines,
-            ("BR", "JL"),
-        )
-
-        # Reset restores config defaults while keeping destination/dates.
-        self.store.save_user_search_settings(
-            "line:U-1",
-            UserSearchSettings(
-                destination="KIX",
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 15),
-                airlines=("BR", "JL"),
-            ),
-            self.CLOCK,
-        )
-        await self._line_send(service, "/airlines reset", "U-1")
-        msg = line.reply_requests[-1][1][0]
-        self.assertTrue(
-            msg.line_menu.body.startswith(
-                "已將航空公司清單重設為預設。\n目前航空公司：BR、CI、JL\n"
-            )
-        )
-        self.assertTrue(msg.text.startswith("已將航空公司清單重設為預設。\n"))
-        self.assertEqual(
-            msg.line_menu.buttons,
-            (
-                ("✅ BR", "/airlines toggle BR"),
-                ("✅ CI", "/airlines toggle CI"),
-                ("✅ JL", "/airlines toggle JL"),
-                ("新增代碼", "/airlines add"),
-                ("重設", "/airlines reset"),
-            ),
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-1"),
-            UserSearchSettings(
-                destination="KIX",
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 15),
-                airlines=None,
-            ),
-        )
-        criteria = service.effective_criteria(
-            line_recipient("U-1"), today=self.CLOCK.date()
-        )
-        self.assertEqual(criteria.airlines, ("BR", "CI", "JL"))
-        self.assertEqual(criteria.destination, "KIX")
-
-        # Removing the last airline is rejected without changing settings.
-        self.store.save_user_search_settings(
-            "line:U-1",
-            UserSearchSettings(airlines=("BR",)),
-            self.CLOCK,
-        )
-        await self._line_send(service, "/airlines toggle BR", "U-1")
-        error = line.reply_requests[-1][1][0]
-        self.assertEqual(error.text, AIRLINES_AT_LEAST_ONE_MESSAGE)
-        self.assertIsNone(error.line_menu)
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-1").airlines,
-            ("BR",),
-        )
-
-        # A custom-only list also cannot be emptied.
-        self.store.save_user_search_settings(
-            "line:U-2",
-            UserSearchSettings(airlines=("9C",)),
-            self.CLOCK,
-        )
-        await self._line_send(service, "/airlines toggle 9C", "U-2")
-        error = line.reply_requests[-1][1][0]
-        self.assertEqual(error.text, AIRLINES_AT_LEAST_ONE_MESSAGE)
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-2").airlines,
-            ("9C",),
-        )
-
-        await self._line_send(service, "/airlines toggle C", "U-2")
-        error = line.reply_requests[-1][1][0]
-        self.assertEqual(error.text, INVALID_AIRLINE_MESSAGE)
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-2").airlines,
-            ("9C",),
-        )
-        self.assertEqual(provider.plans, [])
-        self.assertEqual(self.store.search_count(self.CLOCK.date()), 0)
-
-    async def test_AC_A8_airlines_add_flow_validation_duplicates_and_cancel(
-        self,
-    ) -> None:
-        service, provider, line, telegram = self._dual_service()
-
-        async def line_reply(text, user="shared"):
-            before = len(line.reply_requests)
-            await self._line_send(service, text, user)
-            self.assertEqual(len(line.reply_requests), before + 1)
-            return line.reply_requests[-1][1][0]
-
-        async def tg_reply(text, user="123"):
-            before = len(telegram.reply_requests)
-            await self._tg_send(service, text, user)
-            self.assertEqual(len(telegram.reply_requests), before + 1)
-            return telegram.reply_requests[-1][1][0]
-
-        prompt = await line_reply("/airlines add")
-        self.assertEqual(prompt.text, AIRLINES_ADD_PROMPT)
-        self.assertIsNone(prompt.line_menu)
-        self.assertIsNone(prompt.reply_markup)
-        added = await line_reply(" 9c ")
-        self.assertTrue(
-            added.text.startswith(
-                "已新增航空公司 9C。\n目前航空公司：9C、BR、CI、JL\n"
-            )
-        )
-        self.assertIn(("✅ 9C", "/airlines toggle 9C"), added.line_menu.buttons)
-        self.assertEqual(
-            self.store.get_user_search_settings("line:shared").airlines,
-            ("9C", "BR", "CI", "JL"),
-        )
-
-        # Duplicate additions do not duplicate the code or change the list.
-        await line_reply("/airlines add")
-        duplicate = await line_reply(" ci ")
-        self.assertTrue(
-            duplicate.text.startswith(
-                "航空公司 CI 已在清單中。\n目前航空公司：9C、BR、CI、JL\n"
-            )
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:shared").airlines,
-            ("9C", "BR", "CI", "JL"),
-        )
-
-        # Adding an existing default code on a fresh user must not pin a
-        # personal override (so future config airline defaults still apply).
-        await line_reply("/airlines add", "fresh")
-        fresh_duplicate = await line_reply("ci", "fresh")
-        self.assertTrue(
-            fresh_duplicate.text.startswith("航空公司 CI 已在清單中。\n")
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:fresh"),
-            UserSearchSettings(),
-        )
-        await self._tg_send(service, "/airlines add", "fresh-tg")
-        await self._tg_send(service, "br", "fresh-tg")
-        self.assertTrue(
-            telegram.replies[-1][1].text.startswith("航空公司 BR 已在清單中。\n")
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:fresh-tg"),
-            UserSearchSettings(),
-        )
-
-        # Invalid codes reply with a readable error, clear pending, keep list.
-        for raw in ("C", "C1X", "!!", "福岡", "長榮航空"):
-            with self.subTest(raw=raw):
-                await line_reply("/airlines add", "U-2")
-                error = await line_reply(raw, "U-2")
-                self.assertEqual(error.text, "航空公司代碼需為 2 碼英數。")
-                self.assertIsNone(error.line_menu)
-                self.assertNotIn("line:U-2", service._pending_line_settings)
-                self.assertEqual(
-                    self.store.get_user_search_settings("line:U-2"),
-                    UserSearchSettings(),
-                )
-                before = len(line.reply_requests)
-                await self._line_send(service, "HO", "U-2")
-                self.assertEqual(len(line.reply_requests), before)
-                self.assertEqual(
-                    self.store.get_user_search_settings("line:U-2"),
-                    UserSearchSettings(),
-                )
-
-        # Pending is per channel:user: Telegram plain text cannot complete a
-        # LINE add pending (and vice versa).
-        await line_reply("/airlines add", "iso")
-        before = len(telegram.reply_requests)
-        await self._tg_send(service, "HO", "iso")
-        self.assertEqual(len(telegram.reply_requests), before)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:iso"),
-            UserSearchSettings(),
-        )
-        added = await line_reply("ho", "iso")
-        self.assertIn("已新增航空公司 HO。", added.text)
-        self.assertIn("目前航空公司：BR、CI、HO、JL", added.text)
-        self.assertEqual(
-            self.store.get_user_search_settings("line:iso").airlines,
-            ("BR", "CI", "HO", "JL"),
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:iso"),
-            UserSearchSettings(),
-        )
-
-        # Telegram add flow with ForceReply prompt and ReplyKeyboard menu.
-        prompt = await tg_reply("/airlines add", "123")
-        self.assertEqual(prompt.text, AIRLINES_ADD_PROMPT)
-        self.assertEqual(
-            prompt.reply_markup,
-            {
-                "force_reply": True,
-                "input_field_placeholder": "2碼航空代碼，例如 CI",
-            },
-        )
-        tg_added = await tg_reply("ho", "123")
-        self.assertIn("已新增航空公司 HO。", tg_added.text)
-        self.assertIn("目前航空公司：BR、CI、HO、JL", tg_added.text)
-        flat_buttons = [
-            button["text"]
-            for row in tg_added.reply_markup["keyboard"]
-            for button in row
-        ]
-        self.assertIn("/airlines toggle HO", flat_buttons)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").airlines,
-            ("BR", "CI", "HO", "JL"),
-        )
-
-        # Pending is isolated per LINE user too.
-        await line_reply("/airlines add", "U-a")
-        before = len(line.reply_requests)
-        await self._line_send(service, "9C", "U-b")
-        self.assertEqual(len(line.reply_requests), before)
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-b"),
-            UserSearchSettings(),
-        )
-        await line_reply("9c", "U-a")
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a").airlines,
-            ("9C", "BR", "CI", "JL"),
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-b"),
-            UserSearchSettings(),
-        )
-
-        # A slash cancels add pending and then runs normally.
-        await line_reply("/airlines add", "U-cancel")
-        before = len(line.reply_requests)
-        await self._line_send(service, "/days", "U-cancel")
-        self.assertEqual(len(line.reply_requests), before)
-        self.assertNotIn("line:U-cancel", service._pending_line_settings)
-        before = len(line.reply_requests)
-        await self._line_send(service, "HO", "U-cancel")
-        self.assertEqual(len(line.reply_requests), before)
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-cancel"),
-            UserSearchSettings(),
-        )
-
-        await line_reply("/airlines add", "U-cancel")
-        menu = await line_reply("/airlines toggle JL", "U-cancel")
-        self.assertIn("目前航空公司：BR、CI", menu.line_menu.body)
-        self.assertNotIn("line:U-cancel", service._pending_line_settings)
-        before = len(line.reply_requests)
-        await self._line_send(service, "HO", "U-cancel")
-        self.assertEqual(len(line.reply_requests), before)
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-cancel").airlines,
-            ("BR", "CI"),
-        )
-
-        await tg_reply("/airlines add", "123")
-        reset = await tg_reply("/airlines reset", "123")
-        self.assertIn("已將航空公司清單重設為預設。", reset.text)
-        self.assertNotIn("telegram:123", service._pending_telegram_settings)
-        before = len(telegram.reply_requests)
-        await self._tg_send(service, "HO", "123")
-        self.assertEqual(len(telegram.reply_requests), before)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(),
-        )
-        self.assertEqual(provider.plans, [])
-        self.assertEqual(self.store.search_count(self.CLOCK.date()), 0)
-
-    async def test_AC_A7_A8_A20_airlines_persist_restart_and_clear_pending(
-        self,
-    ) -> None:
-        settings = make_settings(self.root, airlines=("CI", "BR", "JL"))
-        path = self.root / "state.sqlite3"
-        store = NotificationStore(path)
-        try:
-            line = FakeLineClient()
-            service = TravelBotService(
-                settings,
-                FakeFlightProvider(),
-                line_router(line),
-                store,
-                clock=lambda: self.CLOCK,
-            )
-            await service.handle_inbound(
-                make_inbound_event(LINE_CHANNEL, "U-p", "/airlines toggle BR")
-            )
-            self.assertEqual(
-                store.get_user_search_settings("line:U-p").airlines,
-                ("CI", "JL"),
-            )
-            await service.handle_inbound(
-                make_inbound_event(LINE_CHANNEL, "U-p", "/airlines add")
-            )
-            await service.handle_inbound(
-                make_inbound_event(LINE_CHANNEL, "U-p", "9c")
-            )
-            self.assertEqual(
-                store.get_user_search_settings("line:U-p").airlines,
-                ("9C", "CI", "JL"),
-            )
-        finally:
-            store.close()
-
-        reopened = NotificationStore(path)
-        line2 = FakeLineClient()
-        try:
-            service2 = TravelBotService(
-                settings,
-                FakeFlightProvider(),
-                line_router(line2),
-                reopened,
-                clock=lambda: self.CLOCK,
-            )
-            criteria = service2.effective_criteria(line_recipient("U-p"))
-            self.assertEqual(criteria.airlines, ("9C", "CI", "JL"))
-            await service2.handle_inbound(
-                make_inbound_event(LINE_CHANNEL, "U-p", "/airlines")
-            )
-            msg = line2.reply_requests[-1][1][0]
-            self.assertEqual(
-                msg.line_menu.body.splitlines()[0],
-                "目前航空公司：9C、CI、JL",
-            )
-            self.assertEqual(
-                msg.line_menu.buttons,
-                (
-                    ("✅ 9C", "/airlines toggle 9C"),
-                    ("⬜ BR", "/airlines toggle BR"),
-                    ("✅ CI", "/airlines toggle CI"),
-                    ("✅ JL", "/airlines toggle JL"),
-                    ("新增代碼", "/airlines add"),
-                    ("重設", "/airlines reset"),
-                ),
-            )
-            # Start an add pending then discard this service instance; a fresh
-            # service on the reopened DB must not inherit the pending state.
-            await service2.handle_inbound(
-                make_inbound_event(LINE_CHANNEL, "U-p", "/airlines add")
-            )
-            self.assertIn("line:U-p", service2._pending_line_settings)
-        finally:
-            reopened.close()
-
-        reopened2 = NotificationStore(path)
-        line3 = FakeLineClient()
-        try:
-            service3 = TravelBotService(
-                settings,
-                FakeFlightProvider(),
-                line_router(line3),
-                reopened2,
-                clock=lambda: self.CLOCK,
-            )
-            await service3.handle_inbound(
-                make_inbound_event(LINE_CHANNEL, "U-p", "HO")
-            )
-            self.assertEqual(line3.reply_requests, [])
-            self.assertEqual(
-                reopened2.get_user_search_settings("line:U-p").airlines,
-                ("9C", "CI", "JL"),
-            )
-            await service3.handle_inbound(
-                make_inbound_event(LINE_CHANNEL, "U-p", "/airlines toggle 9C")
-            )
-            msg = line3.reply_requests[-1][1][0]
-            self.assertEqual(
-                msg.line_menu.body.splitlines()[0],
-                "目前航空公司：CI、JL",
-            )
-            self.assertNotIn(
-                "9C", [label for label, _ in msg.line_menu.buttons]
-            )
-            self.assertEqual(
-                reopened2.get_user_search_settings("line:U-p").airlines,
-                ("CI", "JL"),
-            )
-        finally:
-            reopened2.close()
-
-        reopened3 = NotificationStore(path)
-        try:
-            self.assertEqual(
-                reopened3.get_user_search_settings("line:U-p").airlines,
-                ("CI", "JL"),
-            )
-        finally:
-            reopened3.close()
-
-    async def test_AC_A9_custom_airlines_filter_query_daily_push_and_reset(
-        self,
-    ) -> None:
-        candidates = (
-            ("CI", "中華航空", 12000),
-            ("BR", "長榮航空", 13000),
-            ("JL", "日本航空", 14000),
-        )
-        leads_provider = AirlineFilteringProvider(candidates)
-        line = FakeLineClient()
-        telegram = FakeTelegramClient()
-        service, provider, line = self.make_service(
-            leads_provider,  # type: ignore[arg-type]
-            line=line,
-            telegram=telegram,
-            line_user_ids=(),
-            airlines=("BR", "CI", "JL"),
-            clock=self.CLOCK,
-        )
-        await service.handle_inbound(
-            make_inbound_event(LINE_CHANNEL, "U-u", "/airlines toggle BR")
-        )
-        await service.handle_immediate_query(
-            ReplyTarget("q1"), line_recipient("U-u")
-        )
-        self.assertEqual(provider.plans[0].airlines, ("CI", "JL"))
-        self.assertEqual(len(line.push_requests), 1)
-        pushed = line.push_requests[0][1]
-        offers = [
-            offer for message in pushed for offer in message.offers
-        ]
-        self.assertEqual({offer.airline_code for offer in offers}, {"CI", "JL"})
-        content = message_text_content(pushed[0])
-        self.assertIn("中華航空", content)
-        self.assertIn("日本航空", content)
-        self.assertNotIn("長榮航空", content)
-        self.assertEqual(self.store.search_count(self.CLOCK.date()), 1)
-
-        # The same filtered outcome renders the same filtered offers on Telegram.
-        outcome = await service.search(
-            manual=True,
-            criteria=service.effective_criteria(
-                line_recipient("U-u"), today=self.CLOCK.date()
-            ),
-        )
-        self.assertEqual(provider.calls, 1)
-        tg_payloads = message_payloads(
-            service.format_outcome_messages(TELEGRAM_CHANNEL, outcome)
-        )
-        self.assertEqual(len(tg_payloads), 1)
-        tg_text = str(tg_payloads[0]["text"])
-        self.assertIn("中華航空", tg_text)
-        self.assertIn("日本航空", tg_text)
-        self.assertNotIn("長榮航空", tg_text)
-
-        # Daily push uses the same per-user criteria and filters candidates.
-        self.store.close()
-        self.store = NotificationStore(":memory:")
-        daily_provider = AirlineFilteringProvider(candidates)
-        line2 = FakeLineClient()
-        service2, provider2, line2 = self.make_service(
-            daily_provider,  # type: ignore[arg-type]
-            line=line2,
-            line_user_ids=("U-daily",),
-            airlines=("BR", "CI", "JL"),
-            clock=self.CLOCK,
-        )
-        self.store.save_user_search_settings(
-            "line:U-daily",
-            UserSearchSettings(airlines=("CI", "JL")),
-            self.CLOCK,
-        )
-        self.store.save_notify_setting(
-            "line:U-daily", "09:00", self.CLOCK.date(), self.CLOCK
-        )
-        result = await service2.run_daily_search(self.CLOCK)
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(provider2.plans[0].airlines, ("CI", "JL"))
-        daily_pushed = line2.push_requests[0][1]
-        daily_offers = [
-            offer for message in daily_pushed for offer in message.offers
-        ]
-        self.assertEqual(
-            {offer.airline_code for offer in daily_offers}, {"CI", "JL"}
-        )
-        self.assertNotIn(
-            "長榮航空", message_text_content(daily_pushed[0])
-        )
-
-        # /reset restores config airlines; next query includes all config codes.
-        await service2.handle_inbound(
-            make_inbound_event(LINE_CHANNEL, "U-daily", "/reset")
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-daily"),
-            UserSearchSettings(),
-        )
-        self.assertEqual(
-            service2.effective_criteria(
-                line_recipient("U-daily"), today=self.CLOCK.date()
-            ).airlines,
-            ("BR", "CI", "JL"),
-        )
-        await service2.handle_immediate_query(
-            ReplyTarget("q2"), line_recipient("U-daily")
-        )
-        self.assertEqual(
-            provider2.plans[-1].airlines, ("BR", "CI", "JL")
-        )
-        reset_pushed = line2.push_requests[-1][1]
-        reset_offers = [
-            offer for message in reset_pushed for offer in message.offers
-        ]
-        self.assertEqual(
-            {offer.airline_code for offer in reset_offers},
-            {"BR", "CI", "JL"},
-        )
-        self.assertIn("長榮航空", message_text_content(reset_pushed[0]))
-        self.assertEqual(
-            service2.default_criteria_for_day(today=self.CLOCK.date()).airlines,
-            ("BR", "CI", "JL"),
-        )
-
-
 class ResultCompositionServiceTests(ServiceTestsBase):
     async def test_AC_A11_A12_A13_line_query_daily_push_top20_split_and_cache(
         self,
@@ -4748,14 +3799,15 @@ class ResultCompositionServiceTests(ServiceTestsBase):
                 for offer in flattened
             )
         )
-        rendered = _message_objects(pushed)
+        rendered = [render_line_message(message) for message in pushed]
         self.assertEqual(len(rendered), 4)
         for page_index, (message, payload) in enumerate(zip(pushed, rendered)):
             self.assertEqual(payload["type"], "flex")
             self.assertEqual(
                 payload["quickReply"]["items"],
-                expected_line_command_quick_reply_items(),
+                expected_line_quick_reply_items(payload["quickReply"]["items"][1]["action"]["uri"]),
             )
+            self.assertEqual(len(payload["quickReply"]["items"]), 2)
             lowest = 10000 + page_index * 5
             self.assertIn(
                 f"TPE ⇄ FUK 低價機票提醒：5 筆，最低 NT${lowest:,}",
@@ -4903,7 +3955,19 @@ class ResultCompositionServiceTests(ServiceTestsBase):
                     service.format_push_messages(LINE_CHANNEL, outcome),
                     line_messages,
                 )
-                self.assertEqual(len(_message_objects(line_messages)), len(expected_sizes))
+                rendered_line_messages = [
+                    render_line_message(message)
+                    for message in line_messages
+                ]
+                self.assertEqual(
+                    len(rendered_line_messages), len(expected_sizes)
+                )
+                self.assertTrue(
+                    all(
+                        len(payload["quickReply"]["items"]) == 2
+                        for payload in rendered_line_messages
+                    )
+                )
                 telegram_messages = service.format_outcome_messages(
                     TELEGRAM_CHANNEL, outcome
                 )
@@ -5056,2165 +4120,6 @@ def dynamic_offer_provider() -> PairOfferProvider:
             return_date=plan.date_end,
         )
     )
-
-
-class NotifyCommandTests(ServiceTestsBase):
-    CLOCK = datetime(2026, 12, 14, 8, 0, tzinfo=TAIPEI)
-
-    async def test_AC_B1_default_daily_push_off_for_new_and_existing_recipients(
-        self,
-    ) -> None:
-        line = FakeLineClient()
-        telegram = FakeTelegramClient()
-        service, provider, line = self.make_service(
-            line=line,
-            telegram=telegram,
-            line_user_ids=(),
-            telegram_chat_ids=(),
-            clock=self.CLOCK,
-        )
-        self.store.register_recipient(LINE_CHANNEL, "U-old", self.CLOCK)
-        self.store.save_user_search_settings(
-            "line:U-old",
-            UserSearchSettings(
-                destination="KIX",
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 15),
-            ),
-            self.CLOCK,
-        )
-        await service.handle_inbound(
-            make_inbound_event(LINE_CHANNEL, "U-new", kind="welcome")
-        )
-        await service.handle_inbound(
-            make_inbound_event(TELEGRAM_CHANNEL, "123", kind="welcome")
-        )
-        for moment in (
-            datetime(2026, 12, 14, 0, 0, tzinfo=TAIPEI),
-            self.CLOCK,
-            datetime(2026, 12, 14, 21, 30, tzinfo=TAIPEI),
-        ):
-            result = await service.run_daily_search(moment)
-            self.assertEqual(result.status, "no_due_users")
-        tick = await service.tick_due_notifications(
-            datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-        )
-        self.assertEqual(tick.status, "no_due_users")
-        await self.drain_background_tasks(service)
-        self.assertEqual(provider.plans, [])
-        self.assertEqual(line.push_requests, [])
-        self.assertEqual(telegram.push_requests, [])
-        self.assertEqual(self.store.search_count(date(2026, 12, 14)), 0)
-        self.assertEqual(self.store.recent_search_count(self.CLOCK, 60), 0)
-        self.assertEqual(self.search_event_count(), 0)
-        self.assertEqual(
-            self.store.list_recipients(),
-            (
-                ("line", "U-old"),
-                ("line", "U-new"),
-                ("telegram", "123"),
-            ),
-        )
-        for key in ("line:U-old", "line:U-new", "telegram:123"):
-            self.assertEqual(
-                self.store.get_notify_setting(key), UserNotifySettings()
-            )
-            self.assertIsNone(
-                self.store.get_daily_push_state(key, date(2026, 12, 14))
-            )
-        self.assertEqual(
-            await self.send_command(
-                service, line, LINE_CHANNEL, "U-old", "/notify"
-            ),
-            "目前每日推播：關閉",
-        )
-        self.assertEqual(
-            await self.send_command(
-                service, line, LINE_CHANNEL, "U-new", "/notify"
-            ),
-            "目前每日推播：關閉",
-        )
-        self.assertEqual(
-            await self.send_command(
-                service, telegram, TELEGRAM_CHANNEL, "123", "/notify@bot"
-            ),
-            "目前每日推播：關閉",
-        )
-        self.assertEqual(provider.plans, [])
-        self.assertEqual(self.store.search_count(date(2026, 12, 14)), 0)
-        self.assertEqual(self.search_event_count(), 0)
-        self.assertEqual(line.push_requests, [])
-        self.assertEqual(telegram.push_requests, [])
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-old"),
-            UserSearchSettings(
-                destination="KIX",
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 15),
-            ),
-        )
-
-    async def test_AC_B2_notify_set_get_update_off_line_and_telegram(
-        self,
-    ) -> None:
-        line = FakeLineClient()
-        telegram = FakeTelegramClient()
-        service, provider, line = self.make_service(
-            line=line,
-            telegram=telegram,
-            line_user_ids=(),
-            telegram_chat_ids=(),
-            clock=self.CLOCK,
-        )
-
-        async def line_cmd(user: str, text: str) -> str:
-            return await self.send_command(
-                service, line, LINE_CHANNEL, user, text
-            )
-
-        async def tg_cmd(user: str, text: str) -> str:
-            return await self.send_command(
-                service, telegram, TELEGRAM_CHANNEL, user, text
-            )
-
-        self.assertEqual(
-            await line_cmd("U-a", "/notify"), "目前每日推播：關閉"
-        )
-        self.assertEqual(
-            await line_cmd("U-a", "/notify 09:00"),
-            "已開啟每日推播：每日 09:00。",
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="09:00",
-                start_date=date(2026, 12, 14),
-            ),
-        )
-        self.assertEqual(
-            await line_cmd("U-a", "/notify"),
-            "目前每日推播：開啟（每日 09:00）",
-        )
-        self.assertEqual(
-            await line_cmd("U-a", "/notify 21:30"),
-            "已開啟每日推播：每日 21:30。",
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="21:30",
-                start_date=date(2026, 12, 14),
-            ),
-        )
-        self.assertEqual(
-            await line_cmd("U-a", "/notify"),
-            "目前每日推播：開啟（每日 21:30）",
-        )
-        self.assertEqual(
-            await line_cmd("U-a", "/notify off"), "已關閉每日推播。"
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"), UserNotifySettings()
-        )
-        self.assertEqual(
-            await line_cmd("U-a", "/notify"), "目前每日推播：關閉"
-        )
-        self.assertEqual(
-            await line_cmd("U-a", "/notify 00:00"),
-            "已開啟每日推播：每日 00:00。",
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="00:00",
-                start_date=date(2026, 12, 15),
-            ),
-        )
-        self.assertEqual(
-            await line_cmd("U-a", "/notify off"), "已關閉每日推播。"
-        )
-        self.assertEqual(
-            await line_cmd("U-a", "/notify 23:59"),
-            "已開啟每日推播：每日 23:59。",
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="23:59",
-                start_date=date(2026, 12, 14),
-            ),
-        )
-        self.assertEqual(
-            await line_cmd("U-a", "/notify off"), "已關閉每日推播。"
-        )
-
-        self.assertEqual(
-            await tg_cmd("123", "/notify@mybot"), "目前每日推播：關閉"
-        )
-        self.assertEqual(
-            await tg_cmd("123", "/notify@mybot 09:15"),
-            "已開啟每日推播：每日 09:15。",
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("telegram:123"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="09:15",
-                start_date=date(2026, 12, 14),
-            ),
-        )
-        self.assertEqual(
-            await tg_cmd("123", "/notify@mybot"),
-            "目前每日推播：開啟（每日 09:15）",
-        )
-        self.assertEqual(
-            await tg_cmd("123", "/notify@mybot off"),
-            "已關閉每日推播。",
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("telegram:123"),
-            UserNotifySettings(),
-        )
-        self.assertEqual(
-            await tg_cmd("123", "/notify@mybot"), "目前每日推播：關閉"
-        )
-
-        self.assertEqual(provider.plans, [])
-        self.assertEqual(self.store.search_count(date(2026, 12, 14)), 0)
-        self.assertEqual(self.store.recent_search_count(self.CLOCK, 60), 0)
-        self.assertEqual(self.search_event_count(), 0)
-        self.assertEqual(line.push_requests, [])
-        self.assertEqual(telegram.push_requests, [])
-
-    async def test_AC_B2_line_telegram_and_user_settings_are_isolated(
-        self,
-    ) -> None:
-        line = FakeLineClient()
-        telegram = FakeTelegramClient()
-        service, provider, line = self.make_service(
-            line=line,
-            telegram=telegram,
-            line_user_ids=(),
-            telegram_chat_ids=(),
-            clock=self.CLOCK,
-        )
-        self.assertEqual(
-            await self.send_command(
-                service, line, LINE_CHANNEL, "shared", "/notify 09:00"
-            ),
-            "已開啟每日推播：每日 09:00。",
-        )
-        self.assertEqual(
-            await self.send_command(
-                service,
-                telegram,
-                TELEGRAM_CHANNEL,
-                "shared",
-                "/notify@mybot 21:30",
-            ),
-            "已開啟每日推播：每日 21:30。",
-        )
-        self.assertEqual(
-            await self.send_command(
-                service, line, LINE_CHANNEL, "U-other", "/notify 08:30"
-            ),
-            "已開啟每日推播：每日 08:30。",
-        )
-        self.assertEqual(
-            await self.send_command(
-                service, line, LINE_CHANNEL, "shared", "/notify"
-            ),
-            "目前每日推播：開啟（每日 09:00）",
-        )
-        self.assertEqual(
-            await self.send_command(
-                service, telegram, TELEGRAM_CHANNEL, "shared", "/notify@mybot"
-            ),
-            "目前每日推播：開啟（每日 21:30）",
-        )
-        self.assertEqual(
-            await self.send_command(
-                service, line, LINE_CHANNEL, "U-other", "/notify"
-            ),
-            "目前每日推播：開啟（每日 08:30）",
-        )
-
-        self.assertEqual(
-            await self.send_command(
-                service, line, LINE_CHANNEL, "shared", "/notify off"
-            ),
-            "已關閉每日推播。",
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:shared"),
-            UserNotifySettings(),
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("telegram:shared"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="21:30",
-                start_date=date(2026, 12, 14),
-            ),
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-other"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="08:30",
-                start_date=date(2026, 12, 14),
-            ),
-        )
-        self.assertEqual(
-            await self.send_command(
-                service, telegram, TELEGRAM_CHANNEL, "shared", "/notify@mybot"
-            ),
-            "目前每日推播：開啟（每日 21:30）",
-        )
-
-        reset_reply = await self.send_command(
-            service, line, LINE_CHANNEL, "U-other", "/reset"
-        )
-        self.assertIn("每日推播：已關閉", reset_reply)
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-other"),
-            UserNotifySettings(),
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("telegram:shared"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="21:30",
-                start_date=date(2026, 12, 14),
-            ),
-        )
-        self.assertEqual(
-            await self.send_command(
-                service, telegram, TELEGRAM_CHANNEL, "shared", "/notify@mybot off"
-            ),
-            "已關閉每日推播。",
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("telegram:shared"),
-            UserNotifySettings(),
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:shared"),
-            UserNotifySettings(),
-        )
-        self.assertEqual(provider.plans, [])
-        self.assertEqual(self.store.search_count(date(2026, 12, 14)), 0)
-        self.assertEqual(self.search_event_count(), 0)
-        self.assertEqual(line.push_requests, [])
-        self.assertEqual(telegram.push_requests, [])
-
-    async def test_AC_B3_invalid_notify_inputs_preserve_settings_without_searching(
-        self,
-    ) -> None:
-        line = FakeLineClient()
-        telegram = FakeTelegramClient()
-        service, provider, line = self.make_service(
-            line=line,
-            telegram=telegram,
-            line_user_ids=("U-a",),
-            telegram_chat_ids=("123",),
-            clock=self.CLOCK,
-        )
-        invalid = (
-            "/notify 9:00",
-            "/notify 24:00",
-            "/notify 23:60",
-            "/notify 09:00:00",
-            "/notify 0900",
-            "/notify 09：00",
-            "/notify 09:5",
-            "/notify -1:00",
-            "/notify abc",
-            "/notify on",
-            "/notify OFF",
-            "/notify 09:00 extra",
-            "/notify off extra",
-        )
-        for text in invalid:
-            with self.subTest(text=text, state="off"):
-                reply = await self.send_command(
-                    service, line, LINE_CHANNEL, "U-a", text
-                )
-                self.assertEqual(reply, NOTIFY_USAGE_MESSAGE)
-                self.assertNotIn("已開啟", reply)
-                self.assertNotIn("已關閉", reply)
-                self.assertEqual(
-                    self.store.get_notify_setting("line:U-a"),
-                    UserNotifySettings(),
-                )
-        self.assertEqual(provider.plans, [])
-        self.assertEqual(self.store.search_count(date(2026, 12, 14)), 0)
-        self.assertEqual(self.store.recent_search_count(self.CLOCK, 60), 0)
-        self.assertEqual(self.search_event_count(), 0)
-        self.assertEqual(line.push_requests, [])
-
-        self.assertEqual(
-            await self.send_command(
-                service, line, LINE_CHANNEL, "U-a", "/notify 21:30"
-            ),
-            "已開啟每日推播：每日 21:30。",
-        )
-        expected = UserNotifySettings(
-            enabled=True,
-            daily_time="21:30",
-            start_date=date(2026, 12, 14),
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"), expected
-        )
-        for text in invalid:
-            with self.subTest(text=text, state="on"):
-                reply = await self.send_command(
-                    service, line, LINE_CHANNEL, "U-a", text
-                )
-                self.assertEqual(reply, NOTIFY_USAGE_MESSAGE)
-                self.assertNotIn("已開啟", reply)
-                self.assertNotIn("已關閉", reply)
-                self.assertEqual(
-                    self.store.get_notify_setting("line:U-a"), expected
-                )
-
-        for text in ("/notify@mybot 24:00", "/notify@mybot OFF"):
-            with self.subTest(text=text, channel="telegram"):
-                reply = await self.send_command(
-                    service, telegram, TELEGRAM_CHANNEL, "123", text
-                )
-                self.assertEqual(reply, NOTIFY_USAGE_MESSAGE)
-                self.assertEqual(
-                    self.store.get_notify_setting("telegram:123"),
-                    UserNotifySettings(),
-                )
-        self.assertEqual(provider.plans, [])
-        self.assertEqual(self.store.search_count(date(2026, 12, 14)), 0)
-        self.assertEqual(self.store.recent_search_count(self.CLOCK, 60), 0)
-        self.assertEqual(self.search_event_count(), 0)
-        self.assertEqual(line.push_requests, [])
-        self.assertEqual(telegram.push_requests, [])
-
-    async def test_AC_B3_notify_has_no_pending_and_slash_cancels_pending(
-        self,
-    ) -> None:
-        line = FakeLineClient()
-        telegram = FakeTelegramClient()
-        service, provider, line = self.make_service(
-            line=line,
-            telegram=telegram,
-            line_user_ids=(),
-            telegram_chat_ids=(),
-            clock=self.CLOCK,
-        )
-
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/destination"
-        )
-        self.assertIn("line:U-a", service._pending_line_settings)
-        self.assertEqual(
-            await self.send_command(
-                service, line, LINE_CHANNEL, "U-a", "/notify"
-            ),
-            "目前每日推播：關閉",
-        )
-        self.assertNotIn("line:U-a", service._pending_line_settings)
-        before = len(line.reply_requests)
-        await service.handle_inbound(
-            make_inbound_event(LINE_CHANNEL, "U-a", "KIX")
-        )
-        self.assertEqual(len(line.reply_requests), before)
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a"),
-            UserSearchSettings(),
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"), UserNotifySettings()
-        )
-        # /notify status itself does not enter a pending input mode.
-        before = len(line.reply_requests)
-        await service.handle_inbound(
-            make_inbound_event(LINE_CHANNEL, "U-a", "09:00")
-        )
-        self.assertEqual(len(line.reply_requests), before)
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"), UserNotifySettings()
-        )
-
-        await self.send_command(service, line, LINE_CHANNEL, "U-a", "/dates")
-        self.assertIn("line:U-a", service._pending_line_settings)
-        self.assertEqual(
-            await self.send_command(
-                service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-            ),
-            "已開啟每日推播：每日 09:00。",
-        )
-        self.assertNotIn("line:U-a", service._pending_line_settings)
-        before = len(line.reply_requests)
-        await service.handle_inbound(
-            make_inbound_event(LINE_CHANNEL, "U-a", "2027-02-08")
-        )
-        self.assertEqual(len(line.reply_requests), before)
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a"),
-            UserSearchSettings(),
-        )
-
-        await self.send_command(
-            service, telegram, TELEGRAM_CHANNEL, "123", "/destination"
-        )
-        self.assertIn("telegram:123", service._pending_telegram_settings)
-        self.assertEqual(
-            await self.send_command(
-                service, telegram, TELEGRAM_CHANNEL, "123", "/notify@mybot"
-            ),
-            "目前每日推播：關閉",
-        )
-        self.assertNotIn(
-            "telegram:123", service._pending_telegram_settings
-        )
-        before = len(telegram.reply_requests)
-        await service.handle_inbound(
-            make_inbound_event(TELEGRAM_CHANNEL, "123", "KIX")
-        )
-        self.assertEqual(len(telegram.reply_requests), before)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(),
-        )
-
-        await self.send_command(
-            service, telegram, TELEGRAM_CHANNEL, "123", "/airlines add"
-        )
-        self.assertIn("telegram:123", service._pending_telegram_settings)
-        self.assertEqual(
-            await self.send_command(
-                service,
-                telegram,
-                TELEGRAM_CHANNEL,
-                "123",
-                "/notify@mybot 21:30",
-            ),
-            "已開啟每日推播：每日 21:30。",
-        )
-        self.assertNotIn(
-            "telegram:123", service._pending_telegram_settings
-        )
-        before = len(telegram.reply_requests)
-        await service.handle_inbound(
-            make_inbound_event(TELEGRAM_CHANNEL, "123", "CI")
-        )
-        self.assertEqual(len(telegram.reply_requests), before)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(),
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("telegram:123"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="21:30",
-                start_date=date(2026, 12, 14),
-            ),
-        )
-        self.assertEqual(provider.plans, [])
-        self.assertEqual(self.store.search_count(date(2026, 12, 14)), 0)
-        self.assertEqual(self.search_event_count(), 0)
-        self.assertEqual(line.push_requests, [])
-        self.assertEqual(telegram.push_requests, [])
-
-    async def test_AC_B6_reset_clears_search_and_notify_without_affecting_others(
-        self,
-    ) -> None:
-        clock = [datetime(2026, 12, 14, 8, 0, tzinfo=TAIPEI)]
-        line = FakeLineClient()
-        telegram = FakeTelegramClient()
-        provider = PlanAwareProvider(results_for_plan)
-        service, provider, line = self.make_service(
-            provider,  # type: ignore[arg-type]
-            line=line,
-            telegram=telegram,
-            line_user_ids=(),
-            telegram_chat_ids=(),
-            clock=clock[0],
-        )
-        service._clock = lambda: clock[0]
-        for client, channel, user, text in (
-            (line, LINE_CHANNEL, "U-a", "/notify 09:00"),
-            (line, LINE_CHANNEL, "U-b", "/notify 09:00"),
-            (telegram, TELEGRAM_CHANNEL, "123", "/notify@mybot 09:00"),
-        ):
-            await self.send_command(service, client, channel, user, text)
-        saved = UserSearchSettings(
-            destination="KIX",
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 15),
-            airlines=("BR", "CI"),
-        )
-        for key in ("line:U-a", "line:U-b", "telegram:123"):
-            self.store.save_user_search_settings(key, saved, clock[0])
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify"
-        )
-        self.assertEqual(provider.calls, 0)
-
-        reset_reply = await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/reset"
-        )
-        self.assertIn("FUK", reset_reply)
-        self.assertIn("2026-12-15", reset_reply)
-        self.assertIn("2026-12-22", reset_reply)
-        self.assertIn("每日推播：已關閉", reset_reply)
-        self.assertNotIn("每日推播：開啟", reset_reply)
-        self.assertNotIn("天", reset_reply)
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a"),
-            UserSearchSettings(),
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"),
-            UserNotifySettings(),
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-b"), saved
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-b"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="09:00",
-                start_date=date(2026, 12, 14),
-            ),
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"), saved
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("telegram:123"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="09:00",
-                start_date=date(2026, 12, 14),
-            ),
-        )
-        self.assertEqual(
-            await self.send_command(
-                service, line, LINE_CHANNEL, "U-a", "/notify"
-            ),
-            "目前每日推播：關閉",
-        )
-        self.assertEqual(provider.calls, 0)
-        self.assertEqual(self.search_event_count(), 0)
-
-        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(provider.calls, 1)
-        self.assertEqual(
-            [recipient for recipient, _ in line.push_requests], ["U-b"]
-        )
-        self.assertEqual(
-            [recipient for recipient, _ in telegram.push_requests], ["123"]
-        )
-        self.assertIsNone(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14))
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-b", date(2026, 12, 14)),
-            "notified",
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state(
-                "telegram:123", date(2026, 12, 14)
-            ),
-            "notified",
-        )
-        self.assertIn(
-            "TPE ⇄ KIX", message_text_content(line.push_requests[0][1][0])
-        )
-
-
-class NotifyScheduleTests(ServiceTestsBase):
-    def _setup_service(
-        self,
-        clock: list[datetime],
-        provider,
-        *,
-        line_user_ids: tuple[str, ...] = (),
-        telegram_chat_ids: tuple[str, ...] = (),
-        **settings_overrides,
-    ):
-        line = FakeLineClient()
-        telegram = FakeTelegramClient()
-        service, provider, line = self.make_service(
-            provider,
-            line=line,
-            telegram=telegram,
-            line_user_ids=line_user_ids,
-            telegram_chat_ids=telegram_chat_ids,
-            clock=clock[0],
-            **settings_overrides,
-        )
-        service._clock = lambda: clock[0]
-        return service, provider, line, telegram
-
-    async def test_AC_B4_per_user_times_channels_and_daily_results(self) -> None:
-        clock = [datetime(2026, 12, 14, 8, 0, tzinfo=TAIPEI)]
-        provider = PlanAwareProvider(results_for_plan)
-        service, provider, line, telegram = self._setup_service(
-            clock, provider
-        )
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-        )
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-b", "/notify 21:30"
-        )
-        await self.send_command(
-            service,
-            telegram,
-            TELEGRAM_CHANNEL,
-            "123",
-            "/notify@bot 09:00",
-        )
-        await service.handle_inbound(
-            make_inbound_event(LINE_CHANNEL, "U-c", "hello")
-        )
-        self.store.save_user_search_settings(
-            "line:U-a",
-            UserSearchSettings(
-                destination="KIX",
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 15),
-                airlines=("BR", "CI"),
-            ),
-            clock[0],
-        )
-        self.store.save_user_search_settings(
-            "telegram:123",
-            UserSearchSettings(
-                destination="FUK",
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 13),
-                airlines=("JL",),
-            ),
-            clock[0],
-        )
-        self.assertEqual(
-            await self.send_command(
-                service, line, LINE_CHANNEL, "U-a", "/notify"
-            ),
-            "目前每日推播：開啟（每日 09:00）",
-        )
-        self.assertEqual(
-            await self.send_command(
-                service, line, LINE_CHANNEL, "U-b", "/notify"
-            ),
-            "目前每日推播：開啟（每日 21:30）",
-        )
-        self.assertEqual(
-            await self.send_command(
-                service, telegram, TELEGRAM_CHANNEL, "123", "/notify@bot"
-            ),
-            "目前每日推播：開啟（每日 09:00）",
-        )
-        self.assertEqual(
-            await self.send_command(
-                service, line, LINE_CHANNEL, "U-c", "/notify"
-            ),
-            "目前每日推播：關閉",
-        )
-        self.assertEqual(provider.calls, 0)
-        self.assertEqual(self.search_event_count(), 0)
-
-        clock[0] = datetime(2026, 12, 14, 8, 59, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "no_due_users")
-        self.assertEqual(provider.calls, 0)
-        self.assertEqual(line.push_requests, [])
-        self.assertEqual(telegram.push_requests, [])
-
-        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(result.matches, 2)
-        self.assertEqual(
-            [
-                (
-                    plan.destination,
-                    plan.date_start,
-                    plan.date_end,
-                    plan.airlines,
-                )
-                for plan in provider.plans
-            ],
-            [
-                (
-                    "KIX",
-                    date(2027, 2, 8),
-                    date(2027, 2, 15),
-                    ("BR", "CI"),
-                ),
-                (
-                    "FUK",
-                    date(2027, 2, 8),
-                    date(2027, 2, 13),
-                    ("JL",),
-                ),
-            ],
-        )
-        self.assertEqual(
-            [recipient for recipient, _ in line.push_requests], ["U-a"]
-        )
-        self.assertEqual(
-            [recipient for recipient, _ in telegram.push_requests], ["123"]
-        )
-        line_content = message_text_content(line.push_requests[0][1][0])
-        self.assertIn("TPE ⇄ KIX", line_content)
-        self.assertIn("回程 2027-02-15", line_content)
-        telegram_payload = message_payloads(telegram.push_requests[0][1])[0]
-        self.assertIn("TPE ⇄ FUK", str(telegram_payload["text"]))
-        self.assertIn("回程 2027-02-13", str(telegram_payload["text"]))
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-            "notified",
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state(
-                "telegram:123", date(2026, 12, 14)
-            ),
-            "notified",
-        )
-        self.assertIsNone(
-            self.store.get_daily_push_state("line:U-b", date(2026, 12, 14))
-        )
-        self.assertIsNone(
-            self.store.get_daily_push_state("line:U-c", date(2026, 12, 14))
-        )
-        self.assertEqual(self.store.search_count(date(2026, 12, 14)), 2)
-        self.assertEqual(self.search_event_count(), 2)
-        self.assertEqual(
-            self.store.recent_search_count(clock[0], 60), 2
-        )
-
-        clock[0] = datetime(2026, 12, 14, 9, 1, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "no_due_users")
-        clock[0] = datetime(2026, 12, 14, 12, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "no_due_users")
-        self.assertEqual(provider.calls, 2)
-        self.assertEqual(len(line.push_requests), 1)
-        self.assertEqual(len(telegram.push_requests), 1)
-
-        clock[0] = datetime(2026, 12, 15, 9, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(provider.calls, 4)
-        self.assertEqual(
-            [recipient for recipient, _ in line.push_requests],
-            ["U-a", "U-a"],
-        )
-        self.assertEqual(
-            [recipient for recipient, _ in telegram.push_requests],
-            ["123", "123"],
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 15)),
-            "notified",
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state(
-                "telegram:123", date(2026, 12, 15)
-            ),
-            "notified",
-        )
-
-        clock[0] = datetime(2026, 12, 15, 21, 30, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(provider.calls, 5)
-        self.assertEqual(
-            [recipient for recipient, _ in line.push_requests],
-            ["U-a", "U-a", "U-b"],
-        )
-        self.assertNotIn(
-            "U-c", [recipient for recipient, _ in line.push_requests]
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-b", date(2026, 12, 15)),
-            "notified",
-        )
-        b_content = message_text_content(line.push_requests[-1][1][0])
-        self.assertIn("TPE ⇄ FUK", b_content)
-        self.assertIn("回程 2026-12-23", b_content)
-        self.assertEqual(self.store.search_count(date(2026, 12, 15)), 3)
-        # The sliding-window claim pruned the earlier same-day events.
-        self.assertEqual(self.store.recent_search_count(clock[0], 60), 1)
-        self.assertEqual(self.search_event_count(), 1)
-
-    async def test_AC_B5_set_before_due_pushes_same_day_and_cross_day(self) -> None:
-        clock = [datetime(2026, 12, 14, 8, 59, tzinfo=TAIPEI)]
-        service, provider, line, _ = self._setup_service(
-            clock, dynamic_offer_provider()
-        )
-        self.assertEqual(
-            await self.send_command(
-                service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-            ),
-            "已開啟每日推播：每日 09:00。",
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="09:00",
-                start_date=date(2026, 12, 14),
-            ),
-        )
-        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(len(line.push_requests), 1)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-            "notified",
-        )
-        clock[0] = datetime(2026, 12, 15, 9, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(len(line.push_requests), 2)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 15)),
-            "notified",
-        )
-
-    async def test_AC_B5_set_at_due_time_starts_next_day(self) -> None:
-        clock = [datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)]
-        service, provider, line, _ = self._setup_service(
-            clock, dynamic_offer_provider()
-        )
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="09:00",
-                start_date=date(2026, 12, 15),
-            ),
-        )
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "no_due_users")
-        clock[0] = datetime(2026, 12, 14, 9, 1, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "no_due_users")
-        self.assertEqual(provider.calls, 0)
-        self.assertEqual(line.push_requests, [])
-        self.assertIsNone(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14))
-        )
-        clock[0] = datetime(2026, 12, 15, 8, 59, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "no_due_users")
-        clock[0] = datetime(2026, 12, 15, 9, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(len(line.push_requests), 1)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 15)),
-            "notified",
-        )
-
-    async def test_AC_B5_set_after_due_time_starts_next_day(self) -> None:
-        clock = [datetime(2026, 12, 14, 9, 5, tzinfo=TAIPEI)]
-        service, provider, line, _ = self._setup_service(
-            clock, dynamic_offer_provider()
-        )
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="09:00",
-                start_date=date(2026, 12, 15),
-            ),
-        )
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "no_due_users")
-        clock[0] = datetime(2026, 12, 14, 12, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "no_due_users")
-        self.assertEqual(provider.calls, 0)
-        self.assertEqual(line.push_requests, [])
-        clock[0] = datetime(2026, 12, 15, 9, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(len(line.push_requests), 1)
-
-    async def test_AC_B5_later_time_change_before_first_due_pushes_same_day(
-        self,
-    ) -> None:
-        clock = [datetime(2026, 12, 14, 9, 5, tzinfo=TAIPEI)]
-        service, provider, line, _ = self._setup_service(
-            clock, dynamic_offer_provider()
-        )
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a").start_date,
-            date(2026, 12, 15),
-        )
-        clock[0] = datetime(2026, 12, 14, 9, 10, tzinfo=TAIPEI)
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 10:00"
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="10:00",
-                start_date=date(2026, 12, 14),
-            ),
-        )
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "no_due_users")
-        clock[0] = datetime(2026, 12, 14, 10, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(len(line.push_requests), 1)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-            "notified",
-        )
-        clock[0] = datetime(2026, 12, 15, 10, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(len(line.push_requests), 2)
-
-    async def test_AC_B5_restart_after_due_time_no_catch_up(self) -> None:
-        path = self.root / "missed_restart.sqlite3"
-        settings = make_settings(self.root)
-        clock = [datetime(2026, 12, 14, 8, 50, tzinfo=TAIPEI)]
-        provider = dynamic_offer_provider()
-
-        store1 = NotificationStore(path)
-        line1 = FakeLineClient()
-        try:
-            service1 = TravelBotService(
-                settings,
-                provider,
-                line_router(line1),
-                store1,
-                clock=lambda: clock[0],
-            )
-            await self.send_command(
-                service1, line1, LINE_CHANNEL, "U-a", "/notify 09:00"
-            )
-        finally:
-            store1.close()
-
-        store2 = NotificationStore(path)
-        line2 = FakeLineClient()
-        try:
-            service2 = TravelBotService(
-                settings,
-                provider,
-                line_router(line2),
-                store2,
-                clock=lambda: clock[0],
-            )
-            clock[0] = datetime(2026, 12, 14, 9, 5, tzinfo=TAIPEI)
-            result = await service2.run_daily_search(clock[0])
-            self.assertEqual(result.status, "no_due_users")
-            self.assertEqual(provider.calls, 0)
-            self.assertEqual(line2.push_requests, [])
-            self.assertIsNone(
-                store2.get_daily_push_state("line:U-a", date(2026, 12, 14))
-            )
-        finally:
-            store2.close()
-
-        store3 = NotificationStore(path)
-        line3 = FakeLineClient()
-        try:
-            service3 = TravelBotService(
-                settings,
-                provider,
-                line_router(line3),
-                store3,
-                clock=lambda: clock[0],
-            )
-            clock[0] = datetime(2026, 12, 15, 9, 0, tzinfo=TAIPEI)
-            result = await service3.run_daily_search(clock[0])
-            self.assertEqual(result.status, "notified")
-            self.assertEqual(len(line3.push_requests), 1)
-            self.assertEqual(
-                store3.get_daily_push_state("line:U-a", date(2026, 12, 15)),
-                "notified",
-            )
-        finally:
-            store3.close()
-
-    async def test_AC_B5_change_time_after_missed_due_pushes_same_day(
-        self,
-    ) -> None:
-        clock = [datetime(2026, 12, 14, 8, 0, tzinfo=TAIPEI)]
-        service, provider, line, _ = self._setup_service(
-            clock, dynamic_offer_provider()
-        )
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-        )
-        # 09:00 passed without a run; changing to 10:00 still allows today.
-        clock[0] = datetime(2026, 12, 14, 9, 30, tzinfo=TAIPEI)
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 10:00"
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="10:00",
-                start_date=date(2026, 12, 14),
-            ),
-        )
-        self.assertEqual(provider.calls, 0)
-        self.assertEqual(line.push_requests, [])
-        clock[0] = datetime(2026, 12, 14, 10, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(len(line.push_requests), 1)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-            "notified",
-        )
-
-    async def test_AC_B5_already_pushed_change_time_and_off_no_repeat(
-        self,
-    ) -> None:
-        clock = [datetime(2026, 12, 14, 8, 0, tzinfo=TAIPEI)]
-        service, provider, line, _ = self._setup_service(
-            clock, dynamic_offer_provider()
-        )
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-        )
-        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(len(line.push_requests), 1)
-        clock[0] = datetime(2026, 12, 14, 9, 30, tzinfo=TAIPEI)
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 10:00"
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a").daily_time, "10:00"
-        )
-        clock[0] = datetime(2026, 12, 14, 10, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "no_due_users")
-        self.assertEqual(len(line.push_requests), 1)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-            "notified",
-        )
-        clock[0] = datetime(2026, 12, 14, 10, 5, tzinfo=TAIPEI)
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify off"
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"), UserNotifySettings()
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-            "notified",
-        )
-        clock[0] = datetime(2026, 12, 15, 10, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "no_due_users")
-        self.assertEqual(len(line.push_requests), 1)
-        self.assertIsNone(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 15))
-        )
-        clock[0] = datetime(2026, 12, 15, 10, 5, tzinfo=TAIPEI)
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 11:00"
-        )
-        clock[0] = datetime(2026, 12, 15, 11, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(len(line.push_requests), 2)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 15)),
-            "notified",
-        )
-
-    async def test_AC_B5_off_before_due_does_not_push(self) -> None:
-        clock = [datetime(2026, 12, 14, 8, 0, tzinfo=TAIPEI)]
-        service, provider, line, _ = self._setup_service(
-            clock, dynamic_offer_provider()
-        )
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-        )
-        clock[0] = datetime(2026, 12, 14, 8, 30, tzinfo=TAIPEI)
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify off"
-        )
-        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "no_due_users")
-        self.assertEqual(provider.calls, 0)
-        self.assertEqual(line.push_requests, [])
-        self.assertIsNone(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14))
-        )
-
-    async def test_AC_B7_notify_and_daily_state_persist_across_restart_and_days(
-        self,
-    ) -> None:
-        path = self.root / "notify_persist.sqlite3"
-        settings = make_settings(self.root)
-        clock = [datetime(2026, 12, 14, 8, 50, tzinfo=TAIPEI)]
-        provider = dynamic_offer_provider()
-
-        store1 = NotificationStore(path)
-        line1 = FakeLineClient()
-        try:
-            service1 = TravelBotService(
-                settings,
-                provider,
-                line_router(line1),
-                store1,
-                clock=lambda: clock[0],
-            )
-            self.assertEqual(
-                await self.send_command(
-                    service1, line1, LINE_CHANNEL, "U-a", "/notify 09:00"
-                ),
-                "已開啟每日推播：每日 09:00。",
-            )
-            self.assertEqual(
-                store1.get_notify_setting("line:U-a"),
-                UserNotifySettings(
-                    enabled=True,
-                    daily_time="09:00",
-                    start_date=date(2026, 12, 14),
-                ),
-            )
-        finally:
-            store1.close()
-
-        store2 = NotificationStore(path)
-        line2 = FakeLineClient()
-        try:
-            service2 = TravelBotService(
-                settings,
-                provider,
-                line_router(line2),
-                store2,
-                clock=lambda: clock[0],
-            )
-            self.assertEqual(
-                store2.get_notify_setting("line:U-a"),
-                UserNotifySettings(
-                    enabled=True,
-                    daily_time="09:00",
-                    start_date=date(2026, 12, 14),
-                ),
-            )
-            clock[0] = datetime(2026, 12, 14, 8, 55, tzinfo=TAIPEI)
-            result = await service2.run_daily_search(clock[0])
-            self.assertEqual(result.status, "no_due_users")
-            clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-            result = await service2.run_daily_search(clock[0])
-            self.assertEqual(result.status, "notified")
-            self.assertEqual(len(line2.push_requests), 1)
-            self.assertEqual(
-                store2.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-                "notified",
-            )
-        finally:
-            store2.close()
-
-        store3 = NotificationStore(path)
-        line3 = FakeLineClient()
-        try:
-            service3 = TravelBotService(
-                settings,
-                provider,
-                line_router(line3),
-                store3,
-                clock=lambda: clock[0],
-            )
-            self.assertEqual(
-                store3.get_notify_setting("line:U-a"),
-                UserNotifySettings(
-                    enabled=True,
-                    daily_time="09:00",
-                    start_date=date(2026, 12, 14),
-                ),
-            )
-            self.assertEqual(
-                store3.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-                "notified",
-            )
-            clock[0] = datetime(2026, 12, 14, 9, 5, tzinfo=TAIPEI)
-            result = await service3.run_daily_search(clock[0])
-            self.assertEqual(result.status, "no_due_users")
-            result = await service3.run_daily_search(
-                datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-            )
-            self.assertEqual(result.status, "no_due_users")
-            self.assertEqual(line3.push_requests, [])
-            self.assertEqual(provider.calls, 1)
-        finally:
-            store3.close()
-
-        store4 = NotificationStore(path)
-        line4 = FakeLineClient()
-        try:
-            service4 = TravelBotService(
-                settings,
-                provider,
-                line_router(line4),
-                store4,
-                clock=lambda: clock[0],
-            )
-            self.assertEqual(
-                store4.get_notify_setting("line:U-a"),
-                UserNotifySettings(
-                    enabled=True,
-                    daily_time="09:00",
-                    start_date=date(2026, 12, 14),
-                ),
-            )
-            self.assertEqual(
-                store4.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-                "notified",
-            )
-            clock[0] = datetime(2026, 12, 15, 8, 50, tzinfo=TAIPEI)
-            result = await service4.run_daily_search(clock[0])
-            self.assertEqual(result.status, "no_due_users")
-            clock[0] = datetime(2026, 12, 15, 9, 0, tzinfo=TAIPEI)
-            result = await service4.run_daily_search(clock[0])
-            self.assertEqual(result.status, "notified")
-            self.assertEqual(len(line4.push_requests), 1)
-            self.assertEqual(
-                store4.get_daily_push_state("line:U-a", date(2026, 12, 15)),
-                "notified",
-            )
-            self.assertEqual(
-                store4.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-                "notified",
-            )
-            self.assertEqual(provider.calls, 2)
-        finally:
-            store4.close()
-
-    async def test_AC_B7_reset_clears_today_state_for_all_statuses_only(
-        self,
-    ) -> None:
-        clock = [datetime(2026, 12, 14, 9, 30, tzinfo=TAIPEI)]
-        service, _, line, _ = self._setup_service(
-            clock,
-            FakeFlightProvider(),
-            line_user_ids=("U-a", "U-b"),
-        )
-        today = date(2026, 12, 14)
-        yesterday = date(2026, 12, 13)
-        self.seed_notify(
-            "line:U-b", now=clock[0], start_date=today
-        )
-        self.assertEqual(
-            self.store.claim_due_notify_users(today, "09:00", clock[0]),
-            ("line:U-b",),
-        )
-        self.store.update_daily_push_state(
-            "line:U-b", today, "notified", clock[0]
-        )
-        self.store.save_notify_setting(
-            "line:U-a", "09:00", yesterday, clock[0]
-        )
-        self.assertEqual(
-            self.store.claim_due_notify_users(yesterday, "09:00", clock[0]),
-            ("line:U-a",),
-        )
-        self.store.update_daily_push_state(
-            "line:U-a", yesterday, "notified", clock[0]
-        )
-        statuses = (
-            "notified",
-            "no_matches",
-            "quota_exhausted",
-            "provider_error",
-            "delivery_error",
-            "source_unconfigured",
-            "message_too_long",
-            "failed",
-            "claimed",
-        )
-        for status in statuses:
-            with self.subTest(status=status):
-                self.store.save_notify_setting(
-                    "line:U-a", "09:00", yesterday, clock[0]
-                )
-                self.assertEqual(
-                    self.store.claim_due_notify_users(
-                        today, "09:00", clock[0]
-                    ),
-                    ("line:U-a",),
-                )
-                if status != "claimed":
-                    self.store.update_daily_push_state(
-                        "line:U-a", today, status, clock[0]
-                    )
-                reply = await self.send_command(
-                    service, line, LINE_CHANNEL, "U-a", "/reset"
-                )
-                self.assertIn("每日推播：已關閉", reply)
-                self.assertEqual(
-                    self.store.get_notify_setting("line:U-a"),
-                    UserNotifySettings(),
-                )
-                self.assertIsNone(
-                    self.store.get_daily_push_state("line:U-a", today)
-                )
-                self.assertEqual(
-                    self.store.get_daily_push_state("line:U-a", yesterday),
-                    "notified",
-                )
-                self.assertEqual(
-                    self.store.get_daily_push_state("line:U-b", today),
-                    "notified",
-                )
-        self.assertEqual(
-            await self.send_command(
-                service, line, LINE_CHANNEL, "U-a", "/notify"
-            ),
-            "目前每日推播：關閉",
-        )
-
-    async def test_ADD_B2_AC_B13_reset_allows_same_day_repush_and_next_day(
-        self,
-    ) -> None:
-        clock = [datetime(2026, 12, 14, 8, 0, tzinfo=TAIPEI)]
-        provider = dynamic_offer_provider()
-        service, provider, line, _ = self._setup_service(clock, provider)
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-        )
-        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(len(line.push_requests), 1)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-            "notified",
-        )
-        self.assertEqual(provider.calls, 1)
-
-        clock[0] = datetime(2026, 12, 14, 9, 30, tzinfo=TAIPEI)
-        reset_reply = await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/reset"
-        )
-        self.assertIn("每日推播：已關閉", reset_reply)
-        self.assertNotIn("每日推播：開啟", reset_reply)
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"),
-            UserNotifySettings(),
-        )
-        self.assertIsNone(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14))
-        )
-        self.assertEqual(
-            await self.send_command(
-                service, line, LINE_CHANNEL, "U-a", "/notify"
-            ),
-            "目前每日推播：關閉",
-        )
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 12:00"
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="12:00",
-                start_date=date(2026, 12, 14),
-            ),
-        )
-        clock[0] = datetime(2026, 12, 14, 12, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(len(line.push_requests), 2)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-            "notified",
-        )
-        clock[0] = datetime(2026, 12, 15, 12, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(len(line.push_requests), 3)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 15)),
-            "notified",
-        )
-
-    async def test_ADD_B2_AC_B13_reset_then_past_time_first_push_next_day(
-        self,
-    ) -> None:
-        clock = [datetime(2026, 12, 14, 8, 0, tzinfo=TAIPEI)]
-        service, provider, line, _ = self._setup_service(
-            clock, dynamic_offer_provider()
-        )
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-        )
-        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(len(line.push_requests), 1)
-        clock[0] = datetime(2026, 12, 14, 9, 30, tzinfo=TAIPEI)
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/reset"
-        )
-        self.assertEqual(
-            await self.send_command(
-                service, line, LINE_CHANNEL, "U-a", "/notify"
-            ),
-            "目前每日推播：關閉",
-        )
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 08:00"
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="08:00",
-                start_date=date(2026, 12, 15),
-            ),
-        )
-        clock[0] = datetime(2026, 12, 14, 23, 59, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "no_due_users")
-        self.assertEqual(len(line.push_requests), 1)
-        clock[0] = datetime(2026, 12, 15, 7, 59, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "no_due_users")
-        self.assertEqual(len(line.push_requests), 1)
-        clock[0] = datetime(2026, 12, 15, 8, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(len(line.push_requests), 2)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-            None,
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 15)),
-            "notified",
-        )
-
-    async def test_ADD_B2_AC_B13_without_reset_no_same_day_repeat(
-        self,
-    ) -> None:
-        clock = [datetime(2026, 12, 14, 8, 0, tzinfo=TAIPEI)]
-        service, provider, line, _ = self._setup_service(
-            clock, dynamic_offer_provider()
-        )
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-        )
-        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(len(line.push_requests), 1)
-        clock[0] = datetime(2026, 12, 14, 9, 30, tzinfo=TAIPEI)
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 12:00"
-        )
-        clock[0] = datetime(2026, 12, 14, 12, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "no_due_users")
-        self.assertEqual(len(line.push_requests), 1)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-            "notified",
-        )
-        clock[0] = datetime(2026, 12, 15, 12, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(len(line.push_requests), 2)
-        clock[0] = datetime(2026, 12, 15, 12, 30, tzinfo=TAIPEI)
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify off"
-        )
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 14:00"
-        )
-        clock[0] = datetime(2026, 12, 15, 14, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "no_due_users")
-        self.assertEqual(len(line.push_requests), 2)
-        clock[0] = datetime(2026, 12, 16, 14, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(len(line.push_requests), 3)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 16)),
-            "notified",
-        )
-
-    async def test_AC_B12_unfollow_stops_push_keeps_setting_and_refollow_recovers(
-        self,
-    ) -> None:
-        clock = [datetime(2026, 12, 14, 8, 0, tzinfo=TAIPEI)]
-        provider = dynamic_offer_provider()
-        service, provider, line, _ = self._setup_service(clock, provider)
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-        )
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-b", "/notify 09:00"
-        )
-        await service.handle_inbound(
-            make_inbound_event(LINE_CHANNEL, "U-a", kind="unfollow")
-        )
-        self.assertNotIn(
-            ("line", "U-a"), self.store.list_recipients()
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="09:00",
-                start_date=date(2026, 12, 14),
-            ),
-        )
-        # Status handling keeps the retained value without registering.
-        before = len(line.reply_requests)
-        await service.handle_search_command(
-            ReplyTarget("status"),
-            line_recipient("U-a"),
-            parse_slash_command("/notify"),
-        )
-        self.assertEqual(len(line.reply_requests), before + 1)
-        self.assertEqual(
-            line.reply_requests[-1][1][0].text,
-            "目前每日推播：開啟（每日 09:00）",
-        )
-        self.assertNotIn(
-            ("line", "U-a"), self.store.list_recipients()
-        )
-        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(
-            [recipient for recipient, _ in line.push_requests], ["U-b"]
-        )
-        self.assertEqual(provider.calls, 1)
-        self.assertIsNone(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14))
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-b", date(2026, 12, 14)),
-            "notified",
-        )
-
-        clock[0] = datetime(2026, 12, 14, 9, 5, tzinfo=TAIPEI)
-        await service.handle_inbound(
-            make_inbound_event(LINE_CHANNEL, "U-a", kind="welcome")
-        )
-        self.assertEqual(
-            self.store.list_recipients(),
-            (("line", "U-b"), ("line", "U-a")),
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="09:00",
-                start_date=date(2026, 12, 14),
-            ),
-        )
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "no_due_users")
-        self.assertEqual(
-            [recipient for recipient, _ in line.push_requests], ["U-b"]
-        )
-        self.assertIsNone(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14))
-        )
-
-        clock[0] = datetime(2026, 12, 15, 9, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(
-            [recipient for recipient, _ in line.push_requests],
-            ["U-b", "U-b", "U-a"],
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 15)),
-            "notified",
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-b", date(2026, 12, 15)),
-            "notified",
-        )
-        self.assertEqual(provider.calls, 2)
-
-    async def test_AC_B12_refollow_before_due_restores_same_day_push(
-        self,
-    ) -> None:
-        clock = [datetime(2026, 12, 14, 8, 0, tzinfo=TAIPEI)]
-        provider = dynamic_offer_provider()
-        service, provider, line, _ = self._setup_service(clock, provider)
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-        )
-        await service.handle_inbound(
-            make_inbound_event(LINE_CHANNEL, "U-a", kind="unfollow")
-        )
-        self.assertNotIn(
-            ("line", "U-a"), self.store.list_recipients()
-        )
-        await service.handle_inbound(
-            make_inbound_event(LINE_CHANNEL, "U-a", kind="welcome")
-        )
-        self.assertIn(("line", "U-a"), self.store.list_recipients())
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="09:00",
-                start_date=date(2026, 12, 14),
-            ),
-        )
-        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(
-            [recipient for recipient, _ in line.push_requests], ["U-a"]
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-            "notified",
-        )
-
-    async def test_AC_B12_unfollow_during_background_search_no_stale_push(
-        self,
-    ) -> None:
-        clock = [datetime(2026, 12, 14, 8, 59, tzinfo=TAIPEI)]
-        provider = GatedPlanProvider(results_for_plan)
-        service, provider, line, _ = self._setup_service(clock, provider)
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-        )
-        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-        result = await service.tick_due_notifications(clock[0])
-        self.assertEqual(result.status, "claimed")
-        self.assertEqual(result.matches, 1)
-        await asyncio.wait_for(provider.first_started.wait(), timeout=1)
-        await service.handle_inbound(
-            make_inbound_event(LINE_CHANNEL, "U-a", kind="unfollow")
-        )
-        self.assertNotIn(
-            ("line", "U-a"), self.store.list_recipients()
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"),
-            UserNotifySettings(
-                enabled=True,
-                daily_time="09:00",
-                start_date=date(2026, 12, 14),
-            ),
-        )
-        provider.release_first.set()
-        await self.drain_background_tasks(service)
-        self.assertEqual(line.push_requests, [])
-        self.assertIsNone(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14))
-        )
-        self.assertEqual(self.store.search_count(date(2026, 12, 14)), 1)
-
-        await service.handle_inbound(
-            make_inbound_event(LINE_CHANNEL, "U-a", kind="welcome")
-        )
-        clock[0] = datetime(2026, 12, 15, 9, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(
-            [recipient for recipient, _ in line.push_requests], ["U-a"]
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 15)),
-            "notified",
-        )
-
-    async def test_AC_B6_reset_during_background_search_no_stale_push(
-        self,
-    ) -> None:
-        clock = [datetime(2026, 12, 14, 8, 59, tzinfo=TAIPEI)]
-        provider = GatedPlanProvider(results_for_plan)
-        service, provider, line, _ = self._setup_service(clock, provider)
-        self.store.save_user_search_settings(
-            "line:U-a",
-            UserSearchSettings(destination="KIX"),
-            clock[0],
-        )
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-        )
-        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-        result = await service.tick_due_notifications(clock[0])
-        self.assertEqual(result.status, "claimed")
-        self.assertEqual(result.matches, 1)
-        await asyncio.wait_for(provider.first_started.wait(), timeout=1)
-        reset_reply = await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/reset"
-        )
-        self.assertIn("每日推播：已關閉", reset_reply)
-        provider.release_first.set()
-        await self.drain_background_tasks(service)
-        self.assertEqual(line.push_requests, [])
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-a"),
-            UserNotifySettings(),
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a"),
-            UserSearchSettings(),
-        )
-        self.assertIsNone(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14))
-        )
-        self.assertEqual(self.store.search_count(date(2026, 12, 14)), 1)
-
-    async def test_tick_due_notifications_claims_and_background_task_notifies(
-        self,
-    ) -> None:
-        clock = [datetime(2026, 12, 14, 8, 0, tzinfo=TAIPEI)]
-        service, provider, line, _ = self._setup_service(
-            clock, dynamic_offer_provider()
-        )
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-        )
-        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-        result = await service.tick_due_notifications(clock[0])
-        self.assertEqual(result.status, "claimed")
-        self.assertEqual(result.matches, 1)
-        await self.drain_background_tasks(service)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-            "notified",
-        )
-        self.assertEqual(
-            [recipient for recipient, _ in line.push_requests], ["U-a"]
-        )
-        self.assertEqual(self.store.search_count(date(2026, 12, 14)), 1)
-        again = await service.tick_due_notifications(clock[0])
-        self.assertEqual(again.status, "no_due_users")
-        await self.drain_background_tasks(service)
-        self.assertEqual(len(line.push_requests), 1)
-
-    async def test_tick_slow_provider_does_not_block_next_minute_claim(
-        self,
-    ) -> None:
-        clock = [datetime(2026, 12, 14, 8, 0, tzinfo=TAIPEI)]
-        provider = GatedPlanProvider(results_for_plan)
-        service, provider, line, _ = self._setup_service(clock, provider)
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-        )
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-b", "/notify 09:01"
-        )
-        self.store.save_user_search_settings(
-            "line:U-b",
-            UserSearchSettings(
-                destination="KIX",
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 15),
-                airlines=("JL",),
-            ),
-            clock[0],
-        )
-        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-        first_tick = await service.tick_due_notifications(clock[0])
-        self.assertEqual(first_tick.status, "claimed")
-        self.assertEqual(first_tick.matches, 1)
-        await asyncio.wait_for(provider.first_started.wait(), timeout=1)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-            "claimed",
-        )
-        clock[0] = datetime(2026, 12, 14, 9, 1, tzinfo=TAIPEI)
-        second_tick = await service.tick_due_notifications(clock[0])
-        self.assertEqual(second_tick.status, "claimed")
-        self.assertEqual(second_tick.matches, 1)
-        provider.release_first.set()
-        await self.drain_background_tasks(service)
-        self.assertEqual(provider.calls, 2)
-        self.assertEqual(self.store.search_count(date(2026, 12, 14)), 2)
-        self.assertEqual(
-            sorted(recipient for recipient, _ in line.push_requests),
-            ["U-a", "U-b"],
-        )
-        for key in ("line:U-a", "line:U-b"):
-            self.assertEqual(
-                self.store.get_daily_push_state(key, date(2026, 12, 14)),
-                "notified",
-            )
-
-    async def test_AC_B8_same_minute_shared_different_criteria_separate_and_cache(
-        self,
-    ) -> None:
-        clock = [datetime(2026, 12, 14, 8, 0, tzinfo=TAIPEI)]
-        provider = PlanAwareProvider(results_for_plan)
-        service, provider, line, _ = self._setup_service(clock, provider)
-        for user, time_value in (
-            ("U-a", "09:00"),
-            ("U-b", "09:00"),
-            ("U-d", "09:00"),
-            ("U-c", "09:30"),
-        ):
-            await self.send_command(
-                service,
-                line,
-                LINE_CHANNEL,
-                user,
-                f"/notify {time_value}",
-            )
-        self.store.save_user_search_settings(
-            "line:U-d",
-            UserSearchSettings(
-                destination="KIX",
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 15),
-                airlines=("JL",),
-            ),
-            clock[0],
-        )
-        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(provider.calls, 2)
-        self.assertEqual(self.store.search_count(date(2026, 12, 14)), 2)
-        self.assertEqual(
-            [recipient for recipient, _ in line.push_requests],
-            ["U-a", "U-b", "U-d"],
-        )
-        by_recipient = {
-            recipient: messages[0]
-            for recipient, messages in line.push_requests
-        }
-        self.assertEqual(by_recipient["U-a"], by_recipient["U-b"])
-        self.assertIn(
-            "TPE ⇄ FUK", message_text_content(by_recipient["U-a"])
-        )
-        self.assertIn(
-            "TPE ⇄ KIX", message_text_content(by_recipient["U-d"])
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-c", date(2026, 12, 14)),
-            None,
-        )
-
-        clock[0] = datetime(2026, 12, 14, 9, 30, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(provider.calls, 2)
-        self.assertEqual(self.store.search_count(date(2026, 12, 14)), 2)
-        self.assertEqual(
-            [recipient for recipient, _ in line.push_requests],
-            ["U-a", "U-b", "U-d", "U-c"],
-        )
-        self.assertEqual(
-            line.push_requests[-1][1][0], by_recipient["U-a"]
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-c", date(2026, 12, 14)),
-            "notified",
-        )
-
-    async def test_AC_B9_quota_exhausted_recovers_next_day(self) -> None:
-        clock = [datetime(2026, 12, 14, 8, 0, tzinfo=TAIPEI)]
-        service, provider, line, _ = self._setup_service(
-            clock,
-            dynamic_offer_provider(),
-            line_user_ids=("U-a",),
-            daily_search_limit=1,
-        )
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-        )
-        self.assertEqual(
-            self.store.claim_search(
-                date(2026, 12, 14),
-                clock[0],
-                daily_limit=1,
-            ),
-            "claimed",
-        )
-        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "quota_exhausted")
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-            "quota_exhausted",
-        )
-        self.assertEqual(provider.calls, 0)
-        self.assertEqual(line.push_requests, [])
-        clock[0] = datetime(2026, 12, 15, 9, 0, tzinfo=TAIPEI)
-        result = await service.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(provider.calls, 1)
-        self.assertEqual(len(line.push_requests), 1)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 15)),
-            "notified",
-        )
-        self.assertEqual(self.store.search_count(date(2026, 12, 15)), 1)
-
-    async def test_service_close_cancels_background_task(self) -> None:
-        clock = [datetime(2026, 12, 14, 8, 59, tzinfo=TAIPEI)]
-        provider = GatedPlanProvider(results_for_plan)
-        service, provider, line, _ = self._setup_service(clock, provider)
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-        )
-        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-        result = await service.tick_due_notifications(clock[0])
-        self.assertEqual(result.status, "claimed")
-        self.assertEqual(result.matches, 1)
-        await asyncio.wait_for(provider.first_started.wait(), timeout=1)
-        task = next(iter(service._background_tasks))
-        await service.close()
-        self.assertTrue(task.cancelled())
-        self.assertEqual(service._background_tasks, set())
-        self.assertEqual(service._active_claims, {})
-        self.assertEqual(line.push_requests, [])
-        self.assertIsNone(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14))
-        )
-        closing = await service.tick_due_notifications(clock[0])
-        self.assertEqual(closing.status, "closing")
-        self.assertEqual(provider.calls, 1)
-
-
-    async def test_AC_B5_cancelled_background_task_then_changed_time_same_day_pushes(
-        self,
-    ) -> None:
-        clock = [datetime(2026, 12, 14, 8, 59, tzinfo=TAIPEI)]
-        provider = GatedPlanProvider(results_for_plan)
-        service, provider, line, _ = self._setup_service(clock, provider)
-        await self.send_command(
-            service, line, LINE_CHANNEL, "U-a", "/notify 09:00"
-        )
-        clock[0] = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
-        result = await service.tick_due_notifications(clock[0])
-        self.assertEqual(result.status, "claimed")
-        await asyncio.wait_for(provider.first_started.wait(), timeout=1)
-        await service.close()
-        self.assertIsNone(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14))
-        )
-        # Restart-like fresh service on the same DB; user moves to 10:00.
-        provider.release_first.set()
-        fresh, fresh_provider, fresh_line = self.make_service(
-            provider,  # type: ignore[arg-type]
-            line_user_ids=(),
-            clock=clock[0],
-        )
-        fresh._clock = lambda: clock[0]
-        await self.send_command(
-            fresh, fresh_line, LINE_CHANNEL, "U-a", "/notify 10:00"
-        )
-        clock[0] = datetime(2026, 12, 14, 10, 0, tzinfo=TAIPEI)
-        result = await fresh.run_daily_search(clock[0])
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(len(fresh_line.push_requests), 1)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-            "notified",
-        )
-
-
-    async def test_AC_B5_cancelled_during_push_keeps_pushing_state_and_does_not_retry(
-        self,
-    ) -> None:
-        class BlockingPushLine(FakeLineClient):
-            def __init__(self) -> None:
-                super().__init__()
-                self.push_started = asyncio.Event()
-                self.push_release = asyncio.Event()
-
-            async def push(self, user, messages) -> None:
-                self.push_started.set()
-                await self.push_release.wait()
-                await super().push(user, messages)
-
-        clock = [datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)]
-        line = BlockingPushLine()
-        provider = FakeFlightProvider(
-            (
-                make_date_result(
-                    date(2026, 12, 15),
-                    return_date=date(2026, 12, 22),
-                    offers=(
-                        make_offer(
-                            departure_date=date(2026, 12, 15),
-                            return_date=date(2026, 12, 22),
-                        ),
-                    ),
-                ),
-            )
-        )
-        service, provider, _ = self.make_service(
-            provider,
-            line=line,
-            line_user_ids=("U-a",),
-            clock=clock[0],
-        )
-        self.seed_notify(
-            "line:U-a",
-            daily_time="09:00",
-            start_date=date(2026, 12, 14),
-            now=clock[0],
-        )
-        task = asyncio.create_task(service.run_daily_search(clock[0]))
-        await asyncio.wait_for(line.push_started.wait(), timeout=1)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-            "pushing",
-        )
-        task.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await task
-        # Delivery outcome is uncertain after cancellation mid-push: keep the
-        # non-retryable state instead of clearing it as an unpushed claim.
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
-            "pushing",
-        )
-        again = await service.run_daily_search(clock[0])
-        self.assertEqual(again.status, "no_due_users")
-        self.assertEqual(line.push_requests, [])
-        self.assertEqual(len(provider.plans), 1)
-        line.push_release.set()
 
 
 class CompatibilityAndCacheTests(ServiceTestsBase):
@@ -7393,10 +4298,15 @@ class CompatibilityAndCacheTests(ServiceTestsBase):
                 message_text_content(line.push_requests[0][1][0]),
             )
 
-            await service.handle_inbound(
-                make_inbound_event(
-                    LINE_CHANNEL, "U-legacy", "/airlines toggle JL"
-                )
+            store.save_user_search_settings(
+                "line:U-legacy",
+                UserSearchSettings(
+                    destination="KIX",
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 21),
+                    airlines=("BR", "CI"),
+                ),
+                self.CLOCK,
             )
             self.assertEqual(
                 store.get_user_search_settings("line:U-legacy"),

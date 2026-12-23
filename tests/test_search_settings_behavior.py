@@ -1,10 +1,10 @@
-"""Real-socket smoke tests for search/notify settings.
+"""Real-socket smoke test for the LINE settings web flow.
 
-Retained from the previous full behavior layer: this file now keeps only a
-single end-to-end smoke over a real uvicorn socket (signed LINE webhook,
-real SQLite, in-process fakes for provider/transports). The detailed
-per-AC matrices live in test_service.py / test_line_interactive_settings.py
-/ test_telegram.py; per-command contract checks live in test_commands.py.
+The detailed unit/API matrices live in test_web_api.py, test_web_auth.py,
+test_line.py, test_service.py and test_telegram.py. This smoke starts a real
+uvicorn socket with a real SQLite file and fake transport/provider, obtains
+the settings link from the signed LINE /help webhook, exchanges the short
+token, edits settings, queries, and verifies persistence after a restart.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import hmac
 import json
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -25,22 +25,12 @@ import uvicorn
 
 from tests.helpers import (
     FakeLineClient,
-    FakeTelegramClient,
-    expected_line_command_quick_reply_items,
     make_date_result,
     make_offer,
     make_settings,
 )
 from travelbot.api import create_app
-from travelbot.bot.base import (
-    LINE_CHANNEL,
-    TELEGRAM_CHANNEL,
-    TransportRouter,
-)
-from travelbot.bot.line import _message_objects
-from travelbot.bot.telegram import normalize_update
-from travelbot.models import UserSearchSettings
-from travelbot.service import TravelBotService
+from travelbot.bot.line import verify_signature
 from travelbot.store import NotificationStore
 
 
@@ -68,6 +58,10 @@ class SearchSettingsProvider:
                         return_date=criteria.date_end,
                         airline=code,
                         airline_code=code,
+                        booking_url=(
+                            "https://www.google.com/travel/flights/search"
+                            "?tfs=web-smoke"
+                        ),
                     ),
                 ),
             ),
@@ -96,322 +90,208 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
-        self._servers: list[tuple[httpx.AsyncClient, uvicorn.Server, asyncio.Task]] = []
-        self._stores: list[NotificationStore] = []
-        self._event_counter = 0
+        self.settings = make_settings(self.root)
+        self.servers: list[tuple[httpx.AsyncClient, uvicorn.Server, asyncio.Task]] = []
+        self.line = FakeLineClient()
+        self.provider = SearchSettingsProvider()
 
     async def asyncTearDown(self) -> None:
-        while self._servers:
-            await self._stop_server(*self._servers.pop())
-        while self._stores:
-            self._stores.pop().close()
+        while self.servers:
+            client, server, task = self.servers.pop()
+            await client.aclose()
+            server.should_exit = True
+            await task
         self.temp_dir.cleanup()
 
-    async def _launch(self, settings, provider, line, clock=None):
-        notification_store = NotificationStore(settings.state_path)
+    async def _launch(self, *, line: FakeLineClient, provider):
+        store = NotificationStore(self.settings.state_path)
         app = create_app(
-            settings,
-            provider=provider,
+            self.settings,
+            provider=provider,  # type: ignore[arg-type]
             transport=line,
-            store=notification_store,
+            store=store,
             start_scheduler=False,
-            clock=clock or (lambda: NOW),
+            clock=lambda: NOW,
         )
         server, task, port = await _start_server(app)
         client = httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}")
-        self._servers.append((client, server, task))
+        self.servers.append((client, server, task))
         return app, client
 
-    @staticmethod
-    async def _stop_server(client, server, task) -> None:
-        await client.aclose()
-        server.should_exit = True
-        await task
-
-    def _new_line_service(
+    def _signed_event(
         self,
-        settings,
-        provider,
         *,
-        line: FakeLineClient | None = None,
-        telegram: FakeTelegramClient | None = None,
-        clock=None,
-    ):
-        store = NotificationStore(settings.state_path)
-        self._stores.append(store)
-        line_client = line or FakeLineClient()
-        telegram_client = telegram or FakeTelegramClient()
-        service = TravelBotService(
-            settings,
-            provider,
-            TransportRouter(
-                {
-                    LINE_CHANNEL: line_client,
-                    TELEGRAM_CHANNEL: telegram_client,
-                }
-            ),
-            store,
-            clock=clock or (lambda: NOW),
-        )
-        return service, store, line_client, telegram_client
-
-    async def _post_events(self, client, settings, events) -> int:
-        body = json.dumps({"events": events}, ensure_ascii=False).encode("utf-8")
+        event_type: str = "message",
+        event_id: str,
+        user_id: str,
+        text: str = "",
+    ) -> tuple[bytes, dict[str, str]]:
+        if event_type == "message":
+            event = {
+                "type": "message",
+                "webhookEventId": event_id,
+                "replyToken": f"{event_id}-reply",
+                "source": {"type": "user", "userId": user_id},
+                "message": {"id": event_id, "type": "text", "text": text},
+            }
+        else:
+            event = {
+                "type": "follow",
+                "webhookEventId": event_id,
+                "replyToken": f"{event_id}-reply",
+                "source": {"type": "user", "userId": user_id},
+                "follow": {"isUnblocked": False},
+            }
+        body = json.dumps({"events": [event]}, ensure_ascii=False).encode("utf-8")
         signature = base64.b64encode(
             hmac.new(
-                settings.line_channel_secret.encode(),
+                self.settings.line_channel_secret.encode("utf-8"),
                 body,
                 hashlib.sha256,
             ).digest()
         ).decode()
-        response = await client.post(
-            "/webhook",
-            content=body,
-            headers={
-                "x-line-signature": signature,
-                "content-type": "application/json",
-            },
-        )
-        return response.status_code
-
-    def _event(self, user_id: str, text: str) -> dict:
-        self._event_counter += 1
-        event_id = f"event-{self._event_counter}"
-        return {
-            "type": "message",
-            "webhookEventId": event_id,
-            "replyToken": f"{event_id}-reply",
-            "source": {"type": "user", "userId": user_id},
-            "message": {"id": event_id, "type": "text", "text": text},
+        return body, {
+            "x-line-signature": signature,
+            "content-type": "application/json",
         }
 
-    async def _post_event(self, client, settings, user_id, text) -> int:
-        return await self._post_events(
-            client, settings, [self._event(user_id, text)]
-        )
-
-    async def _command(self, client, settings, line, user_id, text) -> None:
-        line.reply_event.clear()
-        expected = len(line.reply_requests) + 1
-        self.assertEqual(
-            await self._post_event(client, settings, user_id, text), 200
-        )
-        await asyncio.wait_for(line.reply_event.wait(), timeout=2)
-        while len(line.reply_requests) < expected:
-            await asyncio.sleep(0)
-
-    async def _silent_event(self, client, settings, line, user_id, text) -> None:
-        line.reply_event.clear()
-        replies_before = len(line.reply_requests)
-        pushes_before = len(line.push_requests)
-        self.assertEqual(
-            await self._post_event(client, settings, user_id, text), 200
-        )
-        with self.assertRaises(asyncio.TimeoutError):
-            await asyncio.wait_for(line.reply_event.wait(), timeout=0.15)
-        self.assertEqual(len(line.reply_requests), replies_before)
-        self.assertEqual(len(line.push_requests), pushes_before)
-
-    @staticmethod
-    def _line_quick_reply_items(line: FakeLineClient) -> list[dict]:
-        payload = _message_objects(line.reply_requests[-1][1])[0]
-        return payload["quickReply"]["items"]
-
-    async def _telegram_send(
+    async def test_web_settings_flow_real_http_help_exchange_query_and_restart(
         self,
-        service,
-        settings,
-        telegram: FakeTelegramClient,
-        chat_id,
-        text: str,
     ) -> None:
-        self._event_counter += 1
-        event = normalize_update(
-            {
-                "update_id": self._event_counter,
-                "message": {
-                    "chat": {"id": chat_id, "type": "private"},
-                    "text": text,
-                },
-            },
-            settings,
+        app, client = await self._launch(
+            line=self.line, provider=self.provider
         )
-        self.assertIsNotNone(event)
-        await service.handle_inbound(event)
-
-    async def _post_line_service_event(
-        self,
-        service,
-        settings,
-        line: FakeLineClient,
-        user_id: str,
-        text: str,
-    ) -> int:
-        from travelbot.bot.base import InboundEvent, Recipient, ReplyTarget
-
-        replies_before = len(line.replies)
-        await service.handle_inbound(
-            InboundEvent(
-                recipient=Recipient(LINE_CHANNEL, user_id),
-                target=ReplyTarget(
-                    f"reply-{len(line.replies)}", channel=LINE_CHANNEL
-                ),
-                kind="message",
-                text=text,
+        body, headers = self._signed_event(
+            event_id="help-1", user_id="U-a", text="/help"
+        )
+        response = await client.post("/webhook", content=body, headers=headers)
+        self.assertEqual(response.status_code, 200)
+        await asyncio.wait_for(self.line.reply_event.wait(), timeout=2)
+        help_message = self.line.reply_requests[-1][1][0]
+        self.assertTrue(
+            help_message.line_help_uri.startswith(
+                "https://line-settings.example.test/line/settings#token="
             )
         )
-        return len(line.replies) - replies_before
+        short = help_message.line_help_uri.split("#token=", 1)[1]
 
-    async def test_AC_B2_B3_B6_B10_notify_http_telegram_pending_and_restart(
-        self,
-    ) -> None:
-        settings = make_settings(self.root)
-        provider = SearchSettingsProvider()
-        line = FakeLineClient()
-        app, client = await self._launch(settings, provider, line)
+        # Static page is public; settings require the exchanged long token.
+        page = await client.get("/line/settings")
+        self.assertEqual(page.status_code, 200)
+        self.assertEqual(page.headers["referrer-policy"], "no-referrer")
+        unauthorized = await client.get("/api/line-web/settings")
+        self.assertEqual(unauthorized.status_code, 401)
 
-        await self._command(client, settings, line, "U-a", "/help")
-        help_text = line.reply_requests[-1][1][0].text
-        self.assertIn("/notify", help_text)
-        self.assertIn("HH:MM", help_text)
-        self.assertIn("off", help_text)
-        self.assertNotIn("/days", help_text)
+        exchanged = await client.post(
+            "/api/line-web/token/exchange", json={"token": short}
+        )
+        self.assertEqual(exchanged.status_code, 200)
+        long_token = exchanged.json()["token"]
+        auth = {"Authorization": f"Bearer {long_token}"}
+        reused = await client.post(
+            "/api/line-web/token/exchange", json={"token": short}
+        )
+        self.assertEqual(reused.status_code, 401)
+
+        settings = await client.get("/api/line-web/settings", headers=auth)
+        self.assertEqual(settings.status_code, 200)
+        self.assertEqual(settings.json()["destination"], "FUK")
+        self.assertIn("FUK", [a["code"] for a in settings.json()["airports"]])
+
+        destination = await client.put(
+            "/api/line-web/settings/destination",
+            headers=auth,
+            json={"destination": "kix"},
+        )
+        self.assertEqual(destination.status_code, 200)
+        dates = await client.put(
+            "/api/line-web/settings/dates",
+            headers=auth,
+            json={"date_start": "2027-02-08", "date_end": "2027-02-14"},
+        )
+        self.assertEqual(dates.status_code, 200)
+        airlines = await client.put(
+            "/api/line-web/settings/airlines",
+            headers=auth,
+            json={"airlines": ["ci", "br"]},
+        )
+        self.assertEqual(airlines.status_code, 200)
+        self.assertEqual(airlines.json()["airlines"], ["BR", "CI"])
+        notify = await client.put(
+            "/api/line-web/notify",
+            headers=auth,
+            json={"enabled": True, "time": "10:30"},
+        )
+        self.assertEqual(notify.status_code, 200)
         self.assertEqual(
-            self._line_quick_reply_items(line),
-            expected_line_command_quick_reply_items(),
+            notify.json()["notify"], {"enabled": True, "time": "10:30"}
         )
 
-        await self._command(client, settings, line, "U-a", "/notify")
-        self.assertEqual(
-            line.reply_requests[-1][1][0].text, "目前每日推播：關閉"
-        )
-        self.assertEqual(
-            self._line_quick_reply_items(line),
-            expected_line_command_quick_reply_items(),
-        )
-        self.assertEqual(provider.plans, [])
-        self.assertEqual(app.state.store.search_count(NOW.date()), 0)
+        query = await client.post("/api/line-web/query", headers=auth)
+        self.assertEqual(query.status_code, 200)
+        self.assertEqual(query.json()["status"], "results")
+        self.assertEqual(len(self.provider.plans), 1)
+        plan = self.provider.plans[0]
+        self.assertEqual(plan.destination, "KIX")
+        self.assertEqual(plan.date_start, date(2027, 2, 8))
+        self.assertEqual(plan.date_end, date(2027, 2, 14))
+        self.assertEqual(plan.airlines, ("BR", "CI"))
+        self.assertEqual(self.line.push_requests, [])
+        cached = await client.post("/api/line-web/query", headers=auth)
+        self.assertEqual(cached.status_code, 200)
+        self.assertEqual(len(self.provider.plans), 1)
 
-        await self._command(client, settings, line, "U-a", "/notify 24:00")
-        self.assertIn("用法：/notify", line.reply_requests[-1][1][0].text)
-        self.assertFalse(
-            app.state.store.get_notify_setting("line:U-a").enabled
-        )
+        # Old slash commands through the signed webhook are pure no-ops.
+        replies_before = len(self.line.reply_requests)
+        for event_id, text in (
+            ("old-dest", "/destination NRT"),
+            ("old-notify", "/notify off"),
+            ("old-reset", "/reset"),
+        ):
+            old_body, old_headers = self._signed_event(
+                event_id=event_id, user_id="U-a", text=text
+            )
+            old_response = await client.post(
+                "/webhook", content=old_body, headers=old_headers
+            )
+            self.assertEqual(old_response.status_code, 200)
+        await asyncio.sleep(0.1)
+        self.assertEqual(len(self.line.reply_requests), replies_before)
+        unchanged = await client.get("/api/line-web/settings", headers=auth)
+        self.assertEqual(unchanged.json()["destination"], "KIX")
+        self.assertEqual(unchanged.json()["notify"]["enabled"], True)
 
-        await self._command(client, settings, line, "U-a", "/notify 21:30")
-        self.assertEqual(
-            line.reply_requests[-1][1][0].text,
-            "已開啟每日推播：每日 21:30。",
-        )
-        saved = app.state.store.get_notify_setting("line:U-a")
-        self.assertTrue(saved.enabled)
-        self.assertEqual(saved.daily_time, "21:30")
-        self.assertEqual(saved.start_date, NOW.date())
+        # Restart the real server/store; the long token and settings persist.
+        first_client, first_server, first_task = self.servers.pop()
+        await first_client.aclose()
+        first_server.should_exit = True
+        await first_task
 
-        await self._command(client, settings, line, "U-a", "/notify")
-        self.assertEqual(
-            line.reply_requests[-1][1][0].text,
-            "目前每日推播：開啟（每日 21:30）",
-        )
-
-        # /notify cancels a pending airline add without consuming it.
-        await self._command(client, settings, line, "U-a", "/airlines add")
-        await self._command(client, settings, line, "U-a", "/notify")
-        self.assertEqual(
-            line.reply_requests[-1][1][0].text,
-            "目前每日推播：開啟（每日 21:30）",
-        )
-        await self._silent_event(client, settings, line, "U-a", "CX")
-        self.assertIsNone(
-            app.state.store.get_user_search_settings("line:U-a").airlines
-        )
-
-        # /reset clears both search and notify settings.
-        await self._command(client, settings, line, "U-a", "/destination kix")
-        await self._command(client, settings, line, "U-a", "/dates 2027-02-08 2027-02-14")
-        await self._command(client, settings, line, "U-a", "/reset")
-        reset_text = line.reply_requests[-1][1][0].text
-        self.assertIn("每日推播：已關閉", reset_text)
-        self.assertNotIn("天", reset_text)
-        self.assertEqual(
-            app.state.store.get_user_search_settings("line:U-a"),
-            UserSearchSettings(),
-        )
-        self.assertFalse(
-            app.state.store.get_notify_setting("line:U-a").enabled
-        )
-        await self._command(client, settings, line, "U-a", "/notify")
-        self.assertEqual(
-            line.reply_requests[-1][1][0].text, "目前每日推播：關閉"
-        )
-        self.assertEqual(provider.plans, [])
-        self.assertEqual(app.state.store.search_count(NOW.date()), 0)
-
-        await self._command(client, settings, line, "U-a", "/notify 21:30")
-        await self._stop_server(*self._servers.pop())
-        provider2 = SearchSettingsProvider()
         line2 = FakeLineClient()
-        app2, client2 = await self._launch(settings, provider2, line2)
-        await self._command(client2, settings, line2, "U-a", "/notify")
+        provider2 = SearchSettingsProvider()
+        app2, client2 = await self._launch(line=line2, provider=provider2)
+        persisted = await client2.get("/api/line-web/settings", headers=auth)
+        self.assertEqual(persisted.status_code, 200)
+        data = persisted.json()
+        self.assertEqual(data["destination"], "KIX")
+        self.assertEqual(data["date_start"], "2027-02-08")
+        self.assertEqual(data["date_end"], "2027-02-14")
+        self.assertEqual(data["airlines"], ["BR", "CI"])
+        self.assertEqual(data["notify"], {"enabled": True, "time": "10:30"})
         self.assertEqual(
-            line2.reply_requests[-1][1][0].text,
-            "目前每日推播：開啟（每日 21:30）",
-        )
-        await self._stop_server(*self._servers.pop())
-
-        # Telegram /start welcome and /notify with @botname; LINE and
-        # Telegram keep independent settings even with the same raw id.
-        tg_root = self.root / "telegram-notify"
-        tg_root.mkdir()
-        tg_settings = make_settings(tg_root)
-        service, store, line_t, telegram_t = self._new_line_service(
-            tg_settings, SearchSettingsProvider()
-        )
-        await self._telegram_send(service, tg_settings, telegram_t, 123, "/start")
-        welcome = telegram_t.replies[-1][1]
-        self.assertIn("歡迎", welcome.text)
-        self.assertIn("/notify", welcome.text)
-        self.assertIn("HH:MM", welcome.text)
-        self.assertIn("off", welcome.text)
-        self.assertNotIn("/days", welcome.text)
-
-        await self._telegram_send(service, tg_settings, telegram_t, 123, "/notify")
-        self.assertEqual(telegram_t.replies[-1][1].text, "目前每日推播：關閉")
-        await self._telegram_send(
-            service, tg_settings, telegram_t, 123, "/notify@mybot 21:30"
-        )
-        self.assertEqual(
-            telegram_t.replies[-1][1].text,
-            "已開啟每日推播：每日 21:30。",
-        )
-        await self._telegram_send(
-            service, tg_settings, telegram_t, 123, "/notify OFF"
-        )
-        self.assertIn(
-            "用法：/notify", telegram_t.replies[-1][1].text
-        )
-        self.assertEqual(
-            store.get_notify_setting("telegram:123").daily_time, "21:30"
+            app2.state.store.get_notify_setting("line:U-a").start_date,
+            NOW.date(),
         )
 
-        await self._post_line_service_event(
-            service, tg_settings, line_t, "123", "/notify 09:00"
-        )
+        reset = await client2.post("/api/line-web/reset", headers=auth)
+        self.assertEqual(reset.status_code, 200)
+        self.assertEqual(reset.json()["destination"], "FUK")
+        self.assertEqual(reset.json()["notify"], {"enabled": False, "time": None})
         self.assertEqual(
-            store.get_notify_setting("line:123").daily_time, "09:00"
+            app2.state.store.get_user_search_settings("line:U-a").destination,
+            None,
         )
-        self.assertEqual(
-            store.get_notify_setting("telegram:123").daily_time, "21:30"
-        )
-        await self._telegram_send(
-            service, tg_settings, telegram_t, 123, "/notify off"
-        )
-        self.assertFalse(
-            store.get_notify_setting("telegram:123").enabled
-        )
-        self.assertEqual(
-            store.get_notify_setting("line:123").daily_time, "09:00"
-        )
+        self.assertEqual(verify_signature(b"{}", "", "secret"), False)
 
 
 if __name__ == "__main__":

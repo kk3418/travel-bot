@@ -1,0 +1,160 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from travelbot.store import NotificationStore
+from travelbot.web_auth import (
+    LONG_TOKEN_TTL,
+    SHORT_TOKEN_TTL,
+    LineWebAuth,
+    build_settings_url,
+    hash_token,
+)
+
+NOW = datetime(2026, 12, 23, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+
+
+class LineWebAuthTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp_dir.name) / "state.sqlite3"
+        self.store = NotificationStore(self.path)
+        self.auth = LineWebAuth(self.store)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.temp_dir.cleanup()
+
+    def test_AC11_short_token_is_hashed_10_min_and_exchanged_for_7_day_long(self) -> None:
+        self.assertEqual(SHORT_TOKEN_TTL, timedelta(minutes=10))
+        self.assertEqual(LONG_TOKEN_TTL, timedelta(days=7))
+        short = self.auth.issue_short_token("line:U-1", now=NOW)
+        self.assertGreaterEqual(len(short), 32)
+        row = self.store._connection.execute(
+            "SELECT token_hash, user_key, expires_at_us, used_at_us "
+            "FROM line_web_short_tokens"
+        ).fetchone()
+        self.assertEqual(row["token_hash"], hash_token(short))
+        self.assertNotEqual(row["token_hash"], short)
+        self.assertEqual(row["user_key"], "line:U-1")
+        self.assertIsNone(row["used_at_us"])
+        self.assertEqual(
+            row["expires_at_us"],
+            int((NOW + timedelta(minutes=10)).timestamp() * 1_000_000),
+        )
+
+        result = self.auth.exchange_short_token(
+            short, now=NOW + timedelta(minutes=9, seconds=59)
+        )
+        self.assertIsNotNone(result)
+        long_token, expires_at = result
+        self.assertEqual(expires_at, NOW + timedelta(minutes=9, seconds=59, days=7))
+        self.assertNotEqual(long_token, short)
+        long_row = self.store._connection.execute(
+            "SELECT token_hash, user_key, expires_at_us FROM line_web_long_tokens"
+        ).fetchone()
+        self.assertEqual(long_row["token_hash"], hash_token(long_token))
+        self.assertNotEqual(long_row["token_hash"], long_token)
+        self.assertEqual(long_row["user_key"], "line:U-1")
+        self.assertEqual(
+            self.auth.authenticate_long_token(long_token, now=expires_at), None
+        )
+        self.assertEqual(
+            self.auth.authenticate_long_token(
+                long_token, now=expires_at - timedelta(microseconds=1)
+            ),
+            "line:U-1",
+        )
+
+    def test_AC11_short_token_is_single_use_and_expires_at_10_minutes(self) -> None:
+        short = self.auth.issue_short_token("line:U-1", now=NOW)
+        first = self.auth.exchange_short_token(short, now=NOW)
+        self.assertIsNotNone(first)
+        self.assertIsNone(
+            self.auth.exchange_short_token(short, now=NOW + timedelta(seconds=1))
+        )
+
+        expired = self.auth.issue_short_token("line:U-2", now=NOW)
+        self.assertIsNone(
+            self.auth.exchange_short_token(
+                expired, now=NOW + timedelta(minutes=10)
+            )
+        )
+        self.assertIsNotNone(
+            self.auth.exchange_short_token(
+                expired, now=NOW + timedelta(minutes=10) - timedelta(microseconds=1)
+            )
+        )
+
+    def test_AC11_each_exchange_adds_independent_long_token(self) -> None:
+        first_short = self.auth.issue_short_token("line:U-1", now=NOW)
+        first = self.auth.exchange_short_token(first_short, now=NOW)
+        second_short = self.auth.issue_short_token("line:U-1", now=NOW)
+        second = self.auth.exchange_short_token(second_short, now=NOW)
+        assert first is not None and second is not None
+        self.assertNotEqual(first[0], second[0])
+        self.assertEqual(
+            self.auth.authenticate_long_token(first[0], now=NOW), "line:U-1"
+        )
+        self.assertEqual(
+            self.auth.authenticate_long_token(second[0], now=NOW), "line:U-1"
+        )
+
+    def test_AC11_concurrent_exchange_allows_only_one_winner(self) -> None:
+        short = self.auth.issue_short_token("line:U-1", now=NOW)
+
+        def attempt() -> object:
+            return self.auth.exchange_short_token(short, now=NOW)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: attempt(), range(4)))
+        winners = [result for result in results if result is not None]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(
+            self.store._connection.execute(
+                "SELECT COUNT(*) FROM line_web_long_tokens"
+            ).fetchone()[0],
+            1,
+        )
+
+    def test_invalid_short_and_long_tokens_are_rejected(self) -> None:
+        for token in ("", "unknown", "x" * 513):
+            self.assertIsNone(self.auth.exchange_short_token(token, now=NOW))
+        for token in ("", "unknown", "x" * 513):
+            self.assertIsNone(self.auth.authenticate_long_token(token, now=NOW))
+        short = self.auth.issue_short_token("line:U-1", now=NOW)
+        self.assertIsNone(
+            self.auth.exchange_short_token(" " + short, now=NOW)
+        )
+
+    def test_AC11_tokens_survive_store_reopen(self) -> None:
+        short = self.auth.issue_short_token("line:U-1", now=NOW)
+        result = self.auth.exchange_short_token(short, now=NOW)
+        assert result is not None
+        long_token, _ = result
+        self.store.close()
+        reopened = NotificationStore(self.path)
+        try:
+            auth = LineWebAuth(reopened)
+            self.assertEqual(
+                auth.authenticate_long_token(long_token, now=NOW), "line:U-1"
+            )
+            self.assertIsNone(auth.exchange_short_token(short, now=NOW))
+        finally:
+            reopened.close()
+            self.store = NotificationStore(self.path)
+
+    def test_build_settings_url_puts_token_in_fragment(self) -> None:
+        url = build_settings_url("https://line.example.test", "abcDEF_-")
+        self.assertEqual(
+            url, "https://line.example.test/line/settings#token=abcDEF_-"
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
