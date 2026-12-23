@@ -41,6 +41,8 @@ _KNOWN_TABLES = (
     "user_airline_settings",
     "user_notify_settings",
     "user_daily_push_state",
+    "line_web_short_tokens",
+    "line_web_long_tokens",
 )
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS webhook_events (
@@ -100,6 +102,23 @@ CREATE TABLE IF NOT EXISTS user_daily_push_state (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (user_id, local_date)
 );
+CREATE TABLE IF NOT EXISTS line_web_short_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_key TEXT NOT NULL,
+    expires_at_us INTEGER NOT NULL,
+    used_at_us INTEGER,
+    created_at_us INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_line_web_short_tokens_expires
+    ON line_web_short_tokens(expires_at_us);
+CREATE TABLE IF NOT EXISTS line_web_long_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_key TEXT NOT NULL,
+    expires_at_us INTEGER NOT NULL,
+    created_at_us INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_line_web_long_tokens_expires
+    ON line_web_long_tokens(expires_at_us);
 """
 _AIRPORT_PATTERN = re.compile(r"^[A-Z]{3}$")
 _AIRLINE_PATTERN = re.compile(r"^[A-Z0-9]{2}$")
@@ -770,6 +789,107 @@ class NotificationStore:
                 """,
                 (_TELEGRAM_OFFSET_KEY, offset, now.isoformat()),
             )
+
+    def create_web_short_token(
+        self,
+        token_hash: str,
+        user_key: str,
+        expires_at: datetime,
+        now: datetime,
+    ) -> None:
+        """Insert a short-lived web token hash and prune expired tokens."""
+        now_us = _to_epoch_us(now)
+        expires_us = _to_epoch_us(expires_at)
+        with self._lock:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._connection.execute(
+                    "DELETE FROM line_web_short_tokens WHERE expires_at_us <= ?",
+                    (now_us,),
+                )
+                self._connection.execute(
+                    "DELETE FROM line_web_long_tokens WHERE expires_at_us <= ?",
+                    (now_us,),
+                )
+                self._connection.execute(
+                    """
+                    INSERT INTO line_web_short_tokens(
+                        token_hash, user_key, expires_at_us, used_at_us,
+                        created_at_us
+                    ) VALUES (?, ?, ?, NULL, ?)
+                    """,
+                    (token_hash, user_key, expires_us, now_us),
+                )
+                self._connection.execute("COMMIT")
+            except Exception:
+                self._connection.execute("ROLLBACK")
+                raise
+
+    def consume_web_short_token(
+        self, token_hash: str, now: datetime
+    ) -> str | None:
+        """Atomically mark a live short token used; return its bound user key."""
+        now_us = _to_epoch_us(now)
+        with self._lock:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = self._connection.execute(
+                    """
+                    UPDATE line_web_short_tokens
+                    SET used_at_us = ?
+                    WHERE token_hash = ?
+                      AND used_at_us IS NULL
+                      AND expires_at_us > ?
+                    """,
+                    (now_us, token_hash, now_us),
+                )
+                if cursor.rowcount != 1:
+                    self._connection.execute("ROLLBACK")
+                    return None
+                row = self._connection.execute(
+                    "SELECT user_key FROM line_web_short_tokens WHERE token_hash = ?",
+                    (token_hash,),
+                ).fetchone()
+                self._connection.execute("COMMIT")
+                return None if row is None else str(row["user_key"])
+            except Exception:
+                self._connection.execute("ROLLBACK")
+                raise
+
+    def create_web_long_token(
+        self,
+        token_hash: str,
+        user_key: str,
+        expires_at: datetime,
+        now: datetime,
+    ) -> None:
+        """Insert a long-lived web token hash; each exchange adds a new row."""
+        now_us = _to_epoch_us(now)
+        expires_us = _to_epoch_us(expires_at)
+        with self._lock:
+            self._connection.execute(
+                """
+                INSERT INTO line_web_long_tokens(
+                    token_hash, user_key, expires_at_us, created_at_us
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (token_hash, user_key, expires_us, now_us),
+            )
+
+    def get_web_long_token_user(
+        self, token_hash: str, now: datetime
+    ) -> str | None:
+        """Return the bound user key for a live long token, else None."""
+        now_us = _to_epoch_us(now)
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT user_key FROM line_web_long_tokens
+                WHERE token_hash = ? AND expires_at_us > ?
+                """,
+                (token_hash, now_us),
+            ).fetchone()
+        return None if row is None else str(row["user_key"])
 
     def close(self) -> None:
         with self._lock:

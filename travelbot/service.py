@@ -15,26 +15,20 @@ from .bot.base import (
     TransportError,
     TransportRouter,
 )
-from .bot.commands import CommandError, SlashCommand, parse_slash_command
+from .bot.commands import (
+    CommandError,
+    SlashCommand,
+    is_removed_line_setting_command,
+    parse_slash_command,
+)
 from .bot.interactive import (
     ChannelBinding,
     DateBoundaries,
     InteractiveSettingFlow,
     PendingSetting,
 )
-from .bot.line import (
-    _LINE_DATES_END_PICKER_DATA,
-    _LINE_DATES_END_PICKER_LABEL,
-    _LINE_DATES_START_PICKER_DATA,
-    _LINE_DATES_START_PICKER_LABEL,
-    _LINE_INTERACTIVE_MAX_END_DATE,
-    _LINE_INTERACTIVE_MAX_START_DATE,
-    _LINE_INTERACTIVE_MIN_DATE,
-)
 from .bot.message import (
     CarouselMessage,
-    LineDatePickerAction,
-    LineMenu,
     Message,
     StatusMessage,
 )
@@ -62,6 +56,8 @@ from .bot.texts import (
     DATES_START_PROMPT_TEMPLATE,
     DESTINATION_PROMPT_TEMPLATE,
     GLOBAL_ERROR_MESSAGE,
+    LINE_HELP_MESSAGE,
+    LINE_WELCOME_MESSAGE_TEMPLATE,
     NO_PUSH_CONTENT_MESSAGE,
     QUERY_IN_PROGRESS_MESSAGE,
     QUOTA_EXHAUSTED_MESSAGE,
@@ -96,8 +92,15 @@ from .models import (
 from .pricing import MAX_RESULT_OFFERS, select_outcome
 from .provider import FlightProvider, FlightSourceNotConfigured
 from .store import NOTIFY_TIME_PATTERN, NotificationStore, mask_user_id
+from .web_auth import LineWebAuth, build_settings_url
 
 logger = logging.getLogger(__name__)
+
+
+def notify_start_date(time_value: str, current: datetime) -> date:
+    """Return the old /notify HH:MM start date rule (today if still ahead)."""
+    today = current.date()
+    return today if time_value > current.strftime("%H:%M") else today + timedelta(days=1)
 
 
 class TravelBotService:
@@ -108,22 +111,22 @@ class TravelBotService:
         transport: TransportRouter,
         store: NotificationStore,
         clock: Callable[[], datetime] | None = None,
+        *,
+        web_auth: LineWebAuth | None = None,
     ) -> None:
         self.settings = settings
         self.provider = provider
         self.transport = transport
         self.store = store
+        self.web_auth = web_auth or LineWebAuth(store)
         self._clock = clock or (lambda: datetime.now(self.settings.timezone))
         self._search_lock = asyncio.Lock()
         self._cache: dict[tuple[object, ...], SearchOutcome] = {}
         self._skip_log_dates: dict[str, date] = {}
         self._pending_telegram_settings: dict[str, PendingSetting] = {}
         self._telegram_callback_locks: dict[str, asyncio.Lock] = {}
-        self._pending_line_settings: dict[str, PendingSetting] = {}
-        # The two channels share one interactive-setting state machine
-        # (bot/interactive.py); only the delivery hooks, date boundaries and
-        # prompt payloads below differ. The pending dicts stay separate and
-        # service-owned so their existing access pattern is unchanged.
+        # Telegram keeps the shared interactive-setting state machine
+        # (bot/interactive.py); LINE settings were replaced by the web page.
         effective = lambda recipient, today: self.effective_criteria(
             recipient, today=today
         )
@@ -153,40 +156,6 @@ class TravelBotService:
                 send_airlines_menu=self._send_airlines_menu,
             ),
         )
-        self._line_flow = InteractiveSettingFlow(
-            settings=self.settings,
-            store=self.store,
-            now=self.now,
-            effective_criteria=effective,
-            pending=self._pending_line_settings,
-            binding=ChannelBinding(
-                label="LINE",
-                # Picker range: start tops out 2100-12-30 so a latest-possible
-                # start can still get a return date by 2100-12-31.
-                boundaries=DateBoundaries(
-                    min_date=_LINE_INTERACTIVE_MIN_DATE,
-                    max_start_date=_LINE_INTERACTIVE_MAX_START_DATE,
-                    max_end_date=_LINE_INTERACTIVE_MAX_END_DATE,
-                ),
-                destination_prompt_payload=None,
-                dates_start_prompt_payload=lambda today: LineDatePickerAction(
-                    label=_LINE_DATES_START_PICKER_LABEL,
-                    data=_LINE_DATES_START_PICKER_DATA,
-                    max_date=_LINE_INTERACTIVE_MAX_START_DATE,
-                ),
-                airline_add_prompt_payload=None,
-                dates_end_prompt_payload=lambda start: LineDatePickerAction(
-                    label=_LINE_DATES_END_PICKER_LABEL,
-                    data=_LINE_DATES_END_PICKER_DATA,
-                    initial=start,
-                    min_date=start,
-                    max_date=_LINE_INTERACTIVE_MAX_END_DATE,
-                ),
-                terminal_dates_payload=None,
-                send_status=self._reply_line_status,
-                send_airlines_menu=self._send_airlines_menu,
-            ),
-        )
         self._background_tasks: set[asyncio.Task[object]] = set()
         self._active_claims: dict[
             asyncio.Task[object], tuple[tuple[str, ...], date]
@@ -205,6 +174,13 @@ class TravelBotService:
         if current.tzinfo is None:
             return current.replace(tzinfo=self.settings.timezone)
         return current.astimezone(self.settings.timezone)
+
+    def line_settings_url(self, user_id: str) -> str:
+        """Mint a fresh short-lived token URL for one LINE user's settings page."""
+        token = self.web_auth.issue_short_token(
+            f"{LINE_CHANNEL}:{user_id}", now=self.now()
+        )
+        return build_settings_url(self.settings.public_base_url, token)
 
     async def close(self) -> None:
         """Stop accepting scheduled work and cancel in-flight push tasks."""
@@ -525,38 +501,42 @@ class TravelBotService:
         recipient: Recipient,
         command: SlashCommand,
     ) -> None:
-        """Handle setting/display slash commands without searching."""
+        """Handle Telegram setting/display slash commands or LINE /help."""
         action = command.action
-        if action in {"get_destination", "get_dates"}:
-            if recipient.channel == TELEGRAM_CHANNEL:
-                await self._telegram_flow.start_prompt(
-                    target, recipient, action
+        if action == "help" and recipient.channel == LINE_CHANNEL:
+            try:
+                await self.transport.reply(
+                    target,
+                    (
+                        StatusMessage(
+                            LINE_HELP_MESSAGE,
+                            line_help_uri=self.line_settings_url(
+                                recipient.user_id
+                            ),
+                        ),
+                    ),
                 )
-                return
-            if recipient.channel == LINE_CHANNEL:
-                await self._line_flow.start_prompt(target, recipient, action)
-                return
+            except TransportError:
+                logger.warning("LINE help reply failed.", exc_info=True)
+            return
+        if action in {"get_destination", "get_dates"}:
+            await self._telegram_flow.start_prompt(target, recipient, action)
+            return
         if action in {"get_notify", "set_notify", "disable_notify"}:
             await self._handle_notify_action(target, recipient, command)
             return
         if action == "add_airlines":
-            if recipient.channel == TELEGRAM_CHANNEL:
-                await self._telegram_flow.start_airline_add_prompt(
-                    target, recipient
-                )
-                return
-            if recipient.channel == LINE_CHANNEL:
-                await self._line_flow.start_airline_add_prompt(
-                    target, recipient
-                )
-                return
+            await self._telegram_flow.start_airline_add_prompt(
+                target, recipient
+            )
+            return
         if action in {"get_airlines", "toggle_airlines", "reset_airlines"}:
             await self._handle_airlines_action(target, recipient, command)
             return
         try:
             today = self.now().date()
             if action == "help":
-                message = self._welcome_message()
+                message = self._welcome_message(recipient.channel)
             elif action == "reset":
                 # Clear first so /reset also works when a config change made
                 # the stored overrides invalid.
@@ -672,11 +652,7 @@ class TravelBotService:
                 )
             else:
                 time_value = command.notify_time
-                start_date = (
-                    today
-                    if time_value > current.strftime("%H:%M")
-                    else today + timedelta(days=1)
-                )
+                start_date = notify_start_date(time_value, current)
                 self.store.save_notify_setting(
                     key, time_value, start_date, current
                 )
@@ -774,25 +750,11 @@ class TravelBotService:
             f"{prefix}目前航空公司：{'、'.join(current)}\n"
             "點選按鈕可將航空公司加入或移除（至少保留 1 家）。"
         )
-        if channel == TELEGRAM_CHANNEL:
-            return StatusMessage(
-                body,
-                reply_markup=_telegram_airline_keyboard(toggle_codes),
-            )
-        buttons = tuple(
-            (
-                (f"✅ {code}" if code in selected else f"⬜ {code}"),
-                f"/airlines toggle {code}",
-            )
-            for code in toggle_codes
-        ) + (("新增代碼", "/airlines add"), ("重設", "/airlines reset"))
+        if channel != TELEGRAM_CHANNEL:
+            raise ValueError("Airlines menu is only available on Telegram now.")
         return StatusMessage(
             body,
-            line_menu=LineMenu(
-                title="航空公司設定",
-                body=body,
-                buttons=buttons,
-            ),
+            reply_markup=_telegram_airline_keyboard(toggle_codes),
         )
 
     async def _send_airlines_menu(
@@ -931,59 +893,19 @@ class TravelBotService:
                     self._pending_telegram_settings.pop(key, None)
                 return
 
-    async def _reply_line_status(
-        self,
-        target: ReplyTarget,
-        text: str,
-        line_date_picker: LineDatePickerAction | None = None,
-    ) -> bool:
-        try:
-            await self.transport.reply(
-                target,
-                (
-                    StatusMessage(
-                        text, line_date_picker=line_date_picker
-                    ),
-                ),
-            )
-            return True
-        except TransportError:
-            logger.warning("LINE setting reply failed.", exc_info=True)
-            return False
-
-    async def _handle_line_postback(
-        self,
-        target: ReplyTarget,
-        recipient: Recipient,
-        event: InboundEvent,
-    ) -> None:
-        key = recipient.key
-        pending = self._pending_line_settings.get(key)
-        if pending is None or event.postback_date is None:
-            return
-        if (
-            pending.action == "dates_start"
-            and event.postback_data == _LINE_DATES_START_PICKER_DATA
-        ) or (
-            pending.action == "dates_end"
-            and event.postback_data == _LINE_DATES_END_PICKER_DATA
-        ):
-            await self._line_flow.handle_pending(
-                target,
-                recipient,
-                pending,
-                postback_date=event.postback_date,
-            )
-
-    def _welcome_message(self) -> str:
-        # LINE and Telegram share the same welcome copy.
-        return WELCOME_MESSAGE_TEMPLATE.format(
+    def _welcome_message(self, channel: str) -> str:
+        template = (
+            LINE_WELCOME_MESSAGE_TEMPLATE
+            if channel == LINE_CHANNEL
+            else WELCOME_MESSAGE_TEMPLATE
+        )
+        return template.format(
             origin=self.settings.origin,
             destination=self.settings.destination,
         )
 
     async def handle_follow(self, target: ReplyTarget) -> None:
-        message = self._welcome_message()
+        message = self._welcome_message(target.channel)
         try:
             await self.transport.reply(target, (StatusMessage(message),))
         except TransportError:
@@ -994,11 +916,17 @@ class TravelBotService:
         is_telegram = event.recipient.channel == TELEGRAM_CHANNEL
         is_line = event.recipient.channel == LINE_CHANNEL
         if event.kind == "unfollow":
-            if is_line:
-                self._pending_line_settings.pop(event.recipient.key, None)
             self.store.unregister_recipient(
                 event.recipient.channel, event.recipient.user_id
             )
+            return
+        if is_line and event.kind == "postback":
+            # LINE's old date-picker postbacks are too late to be processed
+            # and must not re-register a previously unfollowed user.
+            return
+        if is_line and is_removed_line_setting_command(event.text):
+            # Removed setting commands are pure no-ops: ignore before the
+            # recipient registry is touched, before any parsing or reply.
             return
 
         # Every accepted one-to-one event registers the sender for daily
@@ -1012,19 +940,10 @@ class TravelBotService:
         if event.kind == "welcome":
             if is_telegram:
                 self._pending_telegram_settings.pop(event.recipient.key, None)
-            elif is_line:
-                self._pending_line_settings.pop(event.recipient.key, None)
             if event.target is not None:
                 await self.handle_follow(event.target)
             return
         if event.kind == "postback":
-            if is_line and event.target is not None:
-                try:
-                    await self._handle_line_postback(
-                        event.target, event.recipient, event
-                    )
-                except Exception:
-                    logger.exception("Could not process LINE postback.")
             return
         if event.kind == "callback":
             if is_telegram and event.target is not None:
@@ -1056,26 +975,6 @@ class TravelBotService:
                     except Exception:
                         logger.exception(
                             "Could not process pending Telegram setting."
-                        )
-                    return
-        if is_line and stripped:
-            if stripped.startswith("/"):
-                self._pending_line_settings.pop(event.recipient.key, None)
-            else:
-                pending = self._pending_line_settings.get(
-                    event.recipient.key
-                )
-                if pending is not None:
-                    try:
-                        await self._line_flow.handle_pending(
-                            event.target,
-                            event.recipient,
-                            pending,
-                            text=stripped,
-                        )
-                    except Exception:
-                        logger.exception(
-                            "Could not process pending LINE setting."
                         )
                     return
         try:

@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,10 @@ class Settings:
     line_channel_access_token: str
     telegram_bot_token: str
     query_token: str = ""
+    # Public HTTPS origin used by LINE settings-page buttons. load_settings
+    # requires PUBLIC_BASE_URL; the default only keeps direct Settings()
+    # construction in unit tests convenient.
+    public_base_url: str = "https://example.test"
     legacy_line_user_ids: tuple[str, ...] = ()
     legacy_telegram_chat_ids: tuple[str, ...] = ()
     rate_limit: RateLimitSettings = RateLimitSettings()
@@ -144,6 +149,7 @@ def load_settings(
     legacy_telegram_chat_ids = _split_user_ids(
         env.get("TELEGRAM_ALLOWED_CHAT_IDS", "")
     )
+    public_base_url = _public_base_url(env.get("PUBLIC_BASE_URL", ""))
 
     state_value = raw.get("state_file", "data/travelbot.sqlite3")
     if not isinstance(state_value, str) or not state_value.strip():
@@ -164,10 +170,42 @@ def load_settings(
         line_channel_access_token=env.get("LINE_CHANNEL_ACCESS_TOKEN", ""),
         telegram_bot_token=env.get("TELEGRAM_BOT_TOKEN", "").strip(),
         query_token=env.get("HTTP_QUERY_TOKEN", "").strip(),
+        public_base_url=public_base_url,
         legacy_line_user_ids=legacy_line_user_ids,
         legacy_telegram_chat_ids=legacy_telegram_chat_ids,
         rate_limit=rate_limit,
     )
+
+
+def _public_base_url(value: Any) -> str:
+    """Validate the required PUBLIC_BASE_URL used by LINE settings links.
+
+    Only a root-origin absolute https URL is accepted. The value is trimmed
+    and has trailing slashes removed so callers can append route paths.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigurationError(
+            "PUBLIC_BASE_URL must be set to a valid absolute https:// URL "
+            "(for example https://your-public-domain.example)."
+        )
+    candidate = value.strip().rstrip("/")
+    parts = urlsplit(candidate)
+    if (
+        parts.scheme.lower() != "https"
+        or not parts.netloc
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path not in {"", "/"}
+        or parts.query
+        or parts.fragment
+        or any(ch.isspace() for ch in candidate)
+    ):
+        raise ConfigurationError(
+            "PUBLIC_BASE_URL must be a valid absolute https:// URL without "
+            "a path, query, or fragment (for example "
+            "https://your-public-domain.example)."
+        )
+    return candidate
 
 
 def _parse_rate_limit(value: Any) -> RateLimitSettings:

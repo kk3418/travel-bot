@@ -48,12 +48,14 @@ class ReplyTarget:
 
     ``channel`` routes the reply to the right adapter; ``key`` is the
     channel-specific reply identifier (a LINE reply token, a Telegram chat
-    id). The pipeline treats it as an opaque capability and never inspects
-    ``key``.
+    id). LINE replies also carry the inbound ``user_id`` so the LINE adapter
+    can mint a per-recipient settings-page token; Telegram ignores it. The
+    pipeline treats ``key`` as an opaque capability and never inspects it.
     """
 
     key: str
     channel: str = LINE_CHANNEL
+    user_id: str = ""
 
 
 @dataclass(frozen=True)
