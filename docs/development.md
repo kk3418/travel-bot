@@ -13,6 +13,7 @@ cp .env.example .env
 ```
 
 - 既有 `config.json` 若含已移除的 `schedule`／`daily_at`、`trip_days`、`date_start`／`date_end` 欄位需先移除，否則啟動失敗（完整清單見 `configuration.md`）。
+- `.env` 的 `PUBLIC_BASE_URL` 為必填：合法 `https://` 根網址（例如既有 ngrok reserved domain），缺少或非法時啟動失敗；更新 `.env` 後才重啟新版服務。
 - 服務以單一 uvicorn process 運行（快取與查詢鎖在記憶體，不要多 worker）：
 
 ```sh
@@ -30,10 +31,11 @@ TRAVEL_BOT_CONFIG=config.json nohup .venv/bin/python -m travelbot >> travelbot.l
 ```
 
 - 測試一律使用 fake transport／mock HTTP，不送真 LINE／Telegram 訊息、不呼叫真 Google Flights。
-- fast-flights 真實網路呼叫不在 unit test；需要時另跑 live smoke test：
+- `tests/test_web_logic.py` 會用 `node` 執行 `travelbot/web/logic.js` 的純函式檢查（Node 僅測試用，未安裝時該項 skip）；全套 Python 測試不需 Node。
+- fast-flights 真實網路呼叫不在 unit test；需要時另跑 live smoke test（腳本內暫存設定的 `PUBLIC_BASE_URL` 已自帶，不需正式 `.env`）：
 
 ```sh
 .venv/bin/python scripts/live_behavior_check.py
 ```
 
-此腳本建立暫存 config 與 SQLite、以動態預設日期跑一次每日搜尋、檢查記錄的 LINE payload（最多 4 則、每則最多 5 筆、最多 20 筆）與同日快取（不送真 LINE 訊息），並以真 HTTP socket 驗證 `GET /explore-flights-price`。
+此腳本建立暫存 config 與 SQLite、以動態預設日期跑一次每日搜尋、檢查記錄的 LINE payload（最多 4 則、每則最多 5 筆、最多 20 筆；quick reply 2 顆）與同日快取（不送真 LINE 訊息），並以真 HTTP socket 驗證 `GET /explore-flights-price`。
