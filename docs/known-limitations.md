@@ -12,7 +12,7 @@
 - LINE 設定網頁的短效 token 放在訊息連結的 URL fragment，效期 10 分鐘且一次性（每則訊息 token 不同）；舊訊息／分享出去的連結過期後需從最新 LINE 訊息重新點「設定」或桌面輸入 `/help`。長效 token 效期 7 天、存於該瀏覽器 `localStorage`（不可用時 fallback 記憶體），7 天內同一瀏覽器重新整理不需再換發；目前沒有登出／遠端撤銷 UI，清除瀏覽器網站資料或等過期即可。長效 token 以 Bearer header 傳送，不可放查詢參數；短效 token 一律經 fragment 讀取後以 POST body 換發。
 - 設定網頁的日期下拉範圍 180／30 天只約束前端選項；日期更新 API 沿用 criteria 驗證（格式、出發日不得早於今天、回程不得早於出發日），不設伺服器上限。既有超範圍日期仍會顯示與查詢，直到使用者重新從下拉選擇。
 - 目的地機場清單（東亞、東南亞熱門旅遊國際機場＋義大利）與航空公司名稱對照表為 repo 內靜態資料，非即時外部清單；fast-flights 沒有機場／航空公司查詢 API，因此不提供外部即時搜尋。清單外仍可直接輸入合法 3 碼 IATA；航空公司查無名稱時顯示代碼。
-- `PUBLIC_BASE_URL` 為必填的新環境變數（合法 `https://` 根網址）；缺少或非法會使新版服務啟動失敗，既有 `.env` 需先更新再重啟。經既有 ngrok 免費方案對外時，瀏覽器導覽 HTML 可能遇到 interstitial 警告頁，需以實際公開網域／LINE 裝置確認。`/explore-flights-price` 與設定網頁 API 的認證完全分離。
+- `PUBLIC_BASE_URL` 為必填的新環境變數（合法 `https://` 根網址）；缺少或非法會使新版服務啟動失敗，既有 `.env` 需先更新再重啟。經既有 ngrok 免費方案對外時，首次瀏覽器導覽 HTML 仍會遇到每次瀏覽器約 7 天一輪的 `ERR_NGROK_6024` 警告頁，按 **Visit Site** 後即可；頁面 CSS／JS 已內嵌於 HTML，且所有網頁 API `fetch` 皆附 `ngrok-skip-browser-warning: 1` header，不會再被 ngrok 警告頁替換成 HTML 而造成空白；頁面在 token 換發與設定載入期間顯示載入提示。`/explore-flights-price` 與設定網頁 API 的認證完全分離。
 - `GET /explore-flights-price` 經 ngrok 對外公開，僅單一靜態 token 保護（無 per-client 金鑰或嘗試次數鎖定）；token 外洩時更換 `.env` 的 `HTTP_QUERY_TOKEN` 並重啟。
 - Telegram 出發日 inline 月曆在點選日期時以 `editMessageReplyMarkup` 清除、slash／手動輸入出發日後舊訊息上的月曆按鈕可能殘留，過期或範圍外 callback 只回答並忽略、不改 pending／設定；`/notify` 無待填、無時間範圍外選項；時間一律以 config `timezone` 計算本地時間，無個人時區。
 - 前端 JS 測試（`tests/test_web_logic.py`、`tests/test_web_settings_js.py`）需要本機 `node`；未安裝時該些測試會 skip，其餘 Python 測試不受影響。網頁與 `settings.js` 的瀏覽器端互動行為在後續行為測試以真服務＋HTTP／人工目視補強。

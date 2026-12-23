@@ -53,6 +53,7 @@
 
   function cacheElements() {
     [
+      "bootStatus",
       "app",
       "authError",
       "authErrorMessage",
@@ -134,7 +135,7 @@
 
   async function requestJson(path, options) {
     const settings = options || {};
-    const headers = {};
+    const headers = { "ngrok-skip-browser-warning": "1" };
     if (settings.token) headers.Authorization = "Bearer " + settings.token;
     if (settings.body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -166,12 +167,14 @@
     elements.authErrorMessage.textContent = message;
     elements.authError.hidden = false;
     elements.app.hidden = true;
+    elements.bootStatus.hidden = true;
   }
 
   function hideAuthError() {
     elements.authError.hidden = true;
     elements.authErrorMessage.textContent = "";
     elements.app.hidden = false;
+    elements.bootStatus.hidden = true;
   }
 
   function showError(message) {

@@ -101,19 +101,20 @@ console.log("OK");
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("OK", result.stdout)
 
-    def test_settings_page_has_no_inline_script_or_html_injection_apis(self) -> None:
+    def test_settings_page_template_avoids_html_injection_apis(self) -> None:
         html = (ROOT / "travelbot" / "web" / "settings.html").read_text(
             encoding="utf-8"
         )
         script = (ROOT / "travelbot" / "web" / "settings.js").read_text(
             encoding="utf-8"
         )
-        self.assertNotIn("<script>", html)
+        self.assertIn("<!-- INLINE_SETTINGS_STYLE -->", html)
+        self.assertIn("<!-- INLINE_SETTINGS_SCRIPT -->", html)
+        self.assertIn('id="bootStatus"', html)
         self.assertNotIn("onclick=", html)
         self.assertNotIn("innerHTML", script)
         self.assertNotIn("eval(", script)
-        self.assertIn('src="/line/settings/assets/logic.js"', html)
-        self.assertIn('src="/line/settings/assets/settings.js"', html)
+        self.assertIn("ngrok-skip-browser-warning", script)
 
 
 if __name__ == "__main__":

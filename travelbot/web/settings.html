@@ -4,9 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>機票提醒設定</title>
-  <link rel="stylesheet" href="/line/settings/assets/settings.css">
+  <!-- INLINE_SETTINGS_STYLE -->
 </head>
 <body>
+  <noscript>此設定頁需要 JavaScript，請啟用後重新整理。</noscript>
+  <div id="bootStatus" class="boot-status" role="status">正在載入設定，請稍候…</div>
   <main id="app" class="page" hidden>
     <header class="page-header">
       <h1>機票提醒設定</h1>
@@ -101,7 +103,6 @@
     <p id="authErrorMessage"></p>
   </section>
 
-  <script src="/line/settings/assets/logic.js" defer></script>
-  <script src="/line/settings/assets/settings.js" defer></script>
+  <!-- INLINE_SETTINGS_SCRIPT -->
 </body>
 </html>

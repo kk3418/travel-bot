@@ -6,10 +6,10 @@ LINE 使用者透過每則 bot 訊息 quick reply 的「設定」按鈕（桌面
 
 | 路徑 | 說明 |
 | --- | --- |
-| `GET /line/settings` | 單頁 HTML（無設定值、無 token）。回應含 `Cache-Control: no-store`、`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff` 與嚴格 CSP（僅同源資源）。 |
-| `GET /line/settings/assets/settings.css` | 樣式表。 |
-| `GET /line/settings/assets/logic.js` | 前端純邏輯（日期選項／調整、機場搜尋、航空公司名稱 fallback、通知時間驗證、金額／時長格式、URL 驗證），可由 Node 測試。 |
-| `GET /line/settings/assets/settings.js` | 頁面控制、token 換發、API 呼叫與結果列表渲染（動態文字一律 `textContent`，不用 `innerHTML`／`eval`）。 |
+| `GET /line/settings` | 單頁 HTML（無設定值、無 token）；CSS／JS 直接內嵌於同一份 HTML（CSP 以 `sha256-...` hash 放行），瀏覽器只需一次文件請求，避免 ngrok 免費方案瀏覽器警告頁攔截子資源；頁面先顯示「正在載入設定，請稍候…」，載入完成或錯誤才切換畫面。回應含 `Cache-Control: no-store`、`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff` 與嚴格 CSP（僅同源 API 連線）。 |
+| `GET /line/settings/assets/settings.css` | 樣式表原始資源（頁面已內嵌；保留路徑供測試／直接檢視）。 |
+| `GET /line/settings/assets/logic.js` | 前端純邏輯（日期選項／調整、機場搜尋、航空公司名稱 fallback、通知時間驗證、金額／時長格式、URL 驗證），可由 Node 測試；已內嵌於頁面。 |
+| `GET /line/settings/assets/settings.js` | 頁面控制、token 換發、API 呼叫與結果列表渲染（動態文字一律 `textContent`，不用 `innerHTML`／`eval`）；已內嵌於頁面。 |
 
 ## 認證流程（短效 token → 長效 token）
 
@@ -51,4 +51,6 @@ LINE 使用者透過每則 bot 訊息 quick reply 的「設定」按鈕（桌面
 
 - **必填 `PUBLIC_BASE_URL`**：需為合法 `https://` 根網址（例如既有 ngrok reserved domain `https://<domain>`，不可含 path／query／fragment，尾端斜線正規化移除）；缺少或非法時服務啟動失敗並給明確錯誤。部署新版前先更新 `.env` 的 `PUBLIC_BASE_URL`，再重啟服務；舊版 rollback 會忽略此新變數。
 - 新網頁由既有單一 FastAPI 服務直接提供，經既有公開 HTTPS 入口（例如 ngrok）在 LINE in-app browser 開啟；不需新增服務或依賴。若公開入口有 ngrok 免費方案 interstitial，請在實際裝置確認導覽可正常開啟。
+- 前端所有 `fetch`（GET／POST）皆附 `ngrok-skip-browser-warning: 1` 請求 header，避免 ngrok 免費方案把 API GET 回應換成瀏覽器警告 HTML（進而造成頁面資料解析失敗／空白）。頁面資源已內嵌於 HTML，不會另外被警告頁攔截。
+- 首次以瀏覽器開啟 ngrok 免費網域的文件導覽仍會看到一次 ngrok 瀏覽器警告頁（`ERR_NGROK_6024`，每個瀏覽器／網域約 7 天一次；付費方案可移除）；按 **Visit Site** 後設定 cookie 並重新載入即可。這是 ngrok 免費方案限制，無法由 repo 設定移除。
 - 短效 token 位於 LINE 訊息網址 fragment 與聊天記錄中，10 分鐘後失效；請勿轉分享設定連結。長效 token 存於該瀏覽器 `localStorage`，7 天後失效；目前沒有登出／遠端撤銷 UI，清除瀏覽器儲存或等過期即可，從 LINE 重新開頁會換發新 token。

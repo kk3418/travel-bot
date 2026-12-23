@@ -93,7 +93,7 @@ async function flush(ms) {
 function makeEnv(fetchImpl, options) {
   const opts = options || {};
   const ids = [
-    "app", "authError", "authErrorMessage", "routeSummary", "errorBanner",
+    "bootStatus", "app", "authError", "authErrorMessage", "routeSummary", "errorBanner",
     "statusBanner", "destinationCombo", "destinationInput", "destinationApply",
     "destinationList", "startDate", "endDate", "airlineList", "addAirlineInput",
     "addAirlineButton", "resetAirlinesButton", "resetSettingsButton",
@@ -165,6 +165,7 @@ function makeEnv(fetchImpl, options) {
     assert.strictEqual(env.historyCalls.length, 0);
     assert.strictEqual(env.window.location.hash, "#token=short-token");
     assert.strictEqual(env.elements.authError.hidden, false);
+    assert.strictEqual(env.elements.bootStatus.hidden, true);
     assert.match(env.elements.authErrorMessage.textContent, /無法連線/);
   }
 
@@ -177,7 +178,7 @@ function makeEnv(fetchImpl, options) {
     const saveResponse = new Promise((resolve) => { resolveSave = resolve; });
     const fetchImpl = async (url, init) => {
       const method = (init && init.method) || "GET";
-      calls.push({ url, method });
+      calls.push({ url, method, headers: (init && init.headers) || {} });
       if (url === "/api/line-web/token/exchange") {
         return { ok: true, status: 200, json: async () => ({ token: "long-token" }) };
       }
@@ -214,7 +215,14 @@ function makeEnv(fetchImpl, options) {
       "long-token"
     );
     assert.strictEqual(env.elements.app.hidden, false);
+    assert.strictEqual(env.elements.bootStatus.hidden, true);
     assert.strictEqual(env.elements.destinationInput.value, "FUK");
+    assert.ok(
+      calls.every(
+        (call) => call.headers["ngrok-skip-browser-warning"] === "1"
+      ),
+      "every settings request must bypass the ngrok browser warning"
+    );
 
     env.elements.destinationInput.value = "XX";
     env.elements.destinationApply.click();
