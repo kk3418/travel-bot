@@ -7,13 +7,45 @@
     "連結已失效或已使用，請回到 LINE 點選最新訊息上的「設定」按鈕（桌面版可輸入 /help）。";
   const AUTH_MISSING_MESSAGE =
     "請從 LINE 訊息中的「設定」按鈕開啟此頁（桌面版可輸入 /help）。";
+  const AUTH_RETRY_MESSAGE =
+    "目前無法連線至伺服器，請稍後重新整理此頁再試。";
 
   let memoryToken = null;
   let activeToken = null;
   let state = null;
   let queryInFlight = false;
+  let pendingSaves = new Set();
+  let saveQueue = Promise.resolve();
 
   const elements = {};
+
+  function runSave(task) {
+    const next = saveQueue.then(task, task);
+    saveQueue = next.then(
+      function () {},
+      function () {}
+    );
+    let tracked;
+    tracked = next.then(
+      function (value) {
+        pendingSaves.delete(tracked);
+        return value;
+      },
+      function () {
+        pendingSaves.delete(tracked);
+        showError("儲存失敗，請稍後再試。");
+        return undefined;
+      }
+    );
+    pendingSaves.add(tracked);
+    return tracked;
+  }
+
+  async function waitForPendingSaves() {
+    while (pendingSaves.size > 0) {
+      await Promise.allSettled(Array.from(pendingSaves));
+    }
+  }
 
   function byId(id) {
     return document.getElementById(id);
@@ -279,45 +311,51 @@
   }
 
   async function saveDates(startIso, endIso) {
-    const result = await callApi("/api/line-web/settings/dates", {
-      method: "PUT",
-      body: { date_start: startIso, date_end: endIso },
+    return runSave(async function () {
+      const result = await callApi("/api/line-web/settings/dates", {
+        method: "PUT",
+        body: { date_start: startIso, date_end: endIso },
+      });
+      if (result.authFailed) return;
+      if (!result.ok || !result.data) {
+        showError(errorMessage(result.data, "日期設定失敗，請稍後再試。"));
+        await reloadSettings();
+        return;
+      }
+      clearError();
+      applySettings(result.data);
+      showStatus("日期已儲存。");
     });
-    if (result.authFailed) return;
-    if (!result.ok || !result.data) {
-      showError(errorMessage(result.data, "日期設定失敗，請稍後再試。"));
-      await reloadSettings();
-      return;
-    }
-    clearError();
-    applySettings(result.data);
-    showStatus("日期已儲存。");
   }
 
   async function saveDestination(rawValue) {
     const code = String(rawValue || "").trim().toUpperCase();
     if (!/^[A-Z]{3}$/.test(code)) {
       showError("目的地需為 3 碼 IATA 機場代碼。");
+      elements.destinationInput.value = state.destination;
       return;
     }
     if (code === state.origin) {
       showError("目的地不得與出發地相同（" + state.origin + "）。");
+      elements.destinationInput.value = state.destination;
       return;
     }
-    const result = await callApi("/api/line-web/settings/destination", {
-      method: "PUT",
-      body: { destination: code },
+    return runSave(async function () {
+      const result = await callApi("/api/line-web/settings/destination", {
+        method: "PUT",
+        body: { destination: code },
+      });
+      if (result.authFailed) return;
+      if (!result.ok || !result.data) {
+        showError(errorMessage(result.data, "目的地設定失敗，請稍後再試。"));
+        await reloadSettings();
+        return;
+      }
+      clearError();
+      hideDestinationOptions();
+      applySettings(result.data);
+      showStatus("目的地已儲存。");
     });
-    if (result.authFailed) return;
-    if (!result.ok || !result.data) {
-      showError(errorMessage(result.data, "目的地設定失敗，請稍後再試。"));
-      await reloadSettings();
-      return;
-    }
-    clearError();
-    hideDestinationOptions();
-    applySettings(result.data);
-    showStatus("目的地已儲存。");
   }
 
   function hideDestinationOptions() {
@@ -395,19 +433,21 @@
       renderAirlines();
       return;
     }
-    const result = await callApi("/api/line-web/settings/airlines", {
-      method: "PUT",
-      body: { airlines: unique },
+    return runSave(async function () {
+      const result = await callApi("/api/line-web/settings/airlines", {
+        method: "PUT",
+        body: { airlines: unique },
+      });
+      if (result.authFailed) return;
+      if (!result.ok || !result.data) {
+        showError(errorMessage(result.data, "航空公司設定失敗，請稍後再試。"));
+        await reloadSettings();
+        return;
+      }
+      clearError();
+      applySettings(result.data);
+      showStatus("航空公司清單已儲存。");
     });
-    if (result.authFailed) return;
-    if (!result.ok || !result.data) {
-      showError(errorMessage(result.data, "航空公司設定失敗，請稍後再試。"));
-      await reloadSettings();
-      return;
-    }
-    clearError();
-    applySettings(result.data);
-    showStatus("航空公司清單已儲存。");
   }
 
   function saveAirlinesFromCheckboxes() {
@@ -418,18 +458,20 @@
   }
 
   async function resetAirlines() {
-    const result = await callApi("/api/line-web/settings/airlines/reset", {
-      method: "POST",
+    return runSave(async function () {
+      const result = await callApi("/api/line-web/settings/airlines/reset", {
+        method: "POST",
+      });
+      if (result.authFailed) return;
+      if (!result.ok || !result.data) {
+        showError(errorMessage(result.data, "航空公司重設失敗，請稍後再試。"));
+        await reloadSettings();
+        return;
+      }
+      clearError();
+      applySettings(result.data);
+      showStatus("航空公司清單已重設為預設。");
     });
-    if (result.authFailed) return;
-    if (!result.ok || !result.data) {
-      showError(errorMessage(result.data, "航空公司重設失敗，請稍後再試。"));
-      await reloadSettings();
-      return;
-    }
-    clearError();
-    applySettings(result.data);
-    showStatus("航空公司清單已重設為預設。");
   }
 
   function renderNotify() {
@@ -439,19 +481,21 @@
 
   async function saveNotify(enabled, time) {
     const body = enabled ? { enabled: true, time: time } : { enabled: false };
-    const result = await callApi("/api/line-web/notify", {
-      method: "PUT",
-      body: body,
+    return runSave(async function () {
+      const result = await callApi("/api/line-web/notify", {
+        method: "PUT",
+        body: body,
+      });
+      if (result.authFailed) return;
+      if (!result.ok || !result.data) {
+        showError(errorMessage(result.data, "推播設定失敗，請稍後再試。"));
+        await reloadSettings();
+        return;
+      }
+      clearError();
+      applySettings(result.data);
+      showStatus(enabled ? "每日推播已開啟。" : "每日推播已關閉。");
     });
-    if (result.authFailed) return;
-    if (!result.ok || !result.data) {
-      showError(errorMessage(result.data, "推播設定失敗，請稍後再試。"));
-      await reloadSettings();
-      return;
-    }
-    clearError();
-    applySettings(result.data);
-    showStatus(enabled ? "每日推播已開啟。" : "每日推播已關閉。");
   }
 
   async function onNotifyToggle() {
@@ -485,17 +529,24 @@
   }
 
   async function resetSettings() {
-    const result = await callApi("/api/line-web/reset", { method: "POST" });
-    if (result.authFailed) return;
-    if (!result.ok || !result.data) {
-      showError(errorMessage(result.data, "重設失敗，請稍後再試。"));
-      await reloadSettings();
-      return;
-    }
-    clearError();
-    applySettings(result.data);
-    clearResults("");
-    showStatus("已重設個人設定。");
+    elements.resetSettingsButton.disabled = true;
+    return runSave(async function () {
+      try {
+        const result = await callApi("/api/line-web/reset", { method: "POST" });
+        if (result.authFailed) return;
+        if (!result.ok || !result.data) {
+          showError(errorMessage(result.data, "重設失敗，請稍後再試。"));
+          await reloadSettings();
+          return;
+        }
+        clearError();
+        applySettings(result.data);
+        clearResults("");
+        showStatus("已重設個人設定。");
+      } finally {
+        elements.resetSettingsButton.disabled = false;
+      }
+    });
   }
 
   function clearResults(statusText) {
@@ -577,6 +628,12 @@
     queryInFlight = true;
     elements.queryButton.disabled = true;
     clearResults("查詢中…");
+    await waitForPendingSaves();
+    if (!activeToken) {
+      queryInFlight = false;
+      elements.queryButton.disabled = false;
+      return;
+    }
     const result = await callApi("/api/line-web/query", { method: "POST" });
     queryInFlight = false;
     elements.queryButton.disabled = false;
@@ -686,18 +743,25 @@
         method: "POST",
         body: { token: hashToken },
       });
-      clearHash();
       if (
         exchanged.ok &&
         exchanged.data &&
         typeof exchanged.data.token === "string"
       ) {
+        clearHash();
         token = exchanged.data.token;
         storeToken(token);
       } else {
+        if (exchanged.status === 400 || exchanged.status === 401) {
+          clearHash();
+        }
         token = readStoredToken() || "";
         if (!token) {
-          showAuthError(AUTH_EXPIRED_MESSAGE);
+          showAuthError(
+            exchanged.networkError || exchanged.status >= 500
+              ? AUTH_RETRY_MESSAGE
+              : AUTH_EXPIRED_MESSAGE
+          );
           return;
         }
       }

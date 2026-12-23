@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 from typing import Callable
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -302,13 +303,21 @@ def _line_alt_text(text: str) -> str:
 
 
 def _line_uri(uri: str) -> str:
-    if (
-        not isinstance(uri, str)
-        or not uri
-        or len(uri) > LINE_MAX_URI_CHARS
-        or not uri.startswith("https://")
-        or any(ch.isspace() for ch in uri)
-    ):
+    if not isinstance(uri, str) or not uri or len(uri) > LINE_MAX_URI_CHARS:
+        raise LineApiError(
+            "LINE URI action requires an https:// URL within the length limit."
+        )
+    if any(ch.isspace() or ch == "\\" for ch in uri):
+        raise LineApiError(
+            "LINE URI action requires an https:// URL within the length limit."
+        )
+    try:
+        parts = urlsplit(uri)
+    except ValueError as error:
+        raise LineApiError(
+            "LINE URI action requires an https:// URL within the length limit."
+        ) from error
+    if parts.scheme.lower() != "https" or not parts.netloc:
         raise LineApiError(
             "LINE URI action requires an https:// URL within the length limit."
         )

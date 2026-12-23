@@ -39,7 +39,7 @@ cp .env.example .env
 .venv/bin/python -m pip check
 ```
 
-`tests/test_web_logic.py` 會以本機 `node` 檢查前端純函式（`travelbot/web/logic.js`）；未安裝 Node 時該項會 skip。fast-flights 真實網路呼叫不在 unit test；需要時另跑 live smoke test（`scripts/live_behavior_check.py`，會自行以暫存設定與 SQLite 執行，需可連網）。
+`tests/test_web_logic.py` 與 `tests/test_web_settings_js.py` 會以本機 `node` 檢查前端純函式（`travelbot/web/logic.js`）與 `settings.js` 的置換／表單／儲存佇列行為；未安裝 Node 時該些測試會 skip。fast-flights 真實網路呼叫不在 unit test；需要時另跑 live smoke test（`scripts/live_behavior_check.py`，會自行以暫存設定與 SQLite 執行，需可連網）。
 
 ## 文件
 

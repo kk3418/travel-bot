@@ -311,6 +311,11 @@ class SettingsTests(unittest.TestCase):
             "https://example.test/?x=1",
             "https://example.test/#frag",
             "https://user:pass@example.test",
+            "https://example.test:abc",
+            "https://example.test:0",
+            "https://example.test:99999",
+            "https://example.test:",
+            "https://example.test\\path",
             "not a url",
             "https://exa mple.test",
         )
@@ -326,7 +331,7 @@ class SettingsTests(unittest.TestCase):
                         )
                     self.assertIn("PUBLIC_BASE_URL", str(raised.exception))
 
-    def test_public_base_url_normalizes_trailing_slash(self) -> None:
+    def test_public_base_url_normalizes_trailing_slash_and_scheme(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             path = write_config(Path(temp_dir), BASE_CONFIG)
             settings = load_settings(
@@ -335,6 +340,13 @@ class SettingsTests(unittest.TestCase):
             )
             self.assertEqual(
                 settings.public_base_url, "https://line.example.test"
+            )
+            settings = load_settings(
+                path,
+                environ={"PUBLIC_BASE_URL": "HTTPS://Line.Example.Test/"},
+            )
+            self.assertEqual(
+                settings.public_base_url, "https://Line.Example.Test"
             )
 
     def test_rate_limit_defaults_when_omitted_or_empty(self) -> None:

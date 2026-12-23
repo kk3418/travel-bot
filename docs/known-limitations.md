@@ -15,4 +15,4 @@
 - `PUBLIC_BASE_URL` 為必填的新環境變數（合法 `https://` 根網址）；缺少或非法會使新版服務啟動失敗，既有 `.env` 需先更新再重啟。經既有 ngrok 免費方案對外時，瀏覽器導覽 HTML 可能遇到 interstitial 警告頁，需以實際公開網域／LINE 裝置確認。`/explore-flights-price` 與設定網頁 API 的認證完全分離。
 - `GET /explore-flights-price` 經 ngrok 對外公開，僅單一靜態 token 保護（無 per-client 金鑰或嘗試次數鎖定）；token 外洩時更換 `.env` 的 `HTTP_QUERY_TOKEN` 並重啟。
 - Telegram 出發日 inline 月曆在點選日期時以 `editMessageReplyMarkup` 清除、slash／手動輸入出發日後舊訊息上的月曆按鈕可能殘留，過期或範圍外 callback 只回答並忽略、不改 pending／設定；`/notify` 無待填、無時間範圍外選項；時間一律以 config `timezone` 計算本地時間，無個人時區。
-- 前端 JS 純邏輯測試（`tests/test_web_logic.py`）需要本機 `node`；未安裝時該測試會 skip，其餘 Python 測試不受影響。網頁與 `settings.js` 的瀏覽器端互動行為在後續行為測試以真服務＋HTTP／人工目視補強。
+- 前端 JS 測試（`tests/test_web_logic.py`、`tests/test_web_settings_js.py`）需要本機 `node`；未安裝時該些測試會 skip，其餘 Python 測試不受影響。網頁與 `settings.js` 的瀏覽器端互動行為在後續行為測試以真服務＋HTTP／人工目視補強。

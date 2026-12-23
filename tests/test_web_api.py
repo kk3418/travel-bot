@@ -113,6 +113,14 @@ class LineWebApiTestBase(unittest.IsolatedAsyncioTestCase):
     def bearer(self, token: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {token}"}
 
+    async def _wait_for(self, predicate, *, timeout: float = 2.0) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while not predicate():
+            if loop.time() > deadline:
+                self.fail("Timed out waiting for webhook behavior condition.")
+            await asyncio.sleep(0.01)
+
 
 class LineWebAuthApiTests(LineWebApiTestBase):
     async def test_AC11_exchange_contract_and_short_token_reuse(self) -> None:
@@ -981,13 +989,11 @@ class LineWebWebhookTests(LineWebApiTestBase):
         )
         response = await self.client.post("/webhook", content=body, headers=headers)
         self.assertEqual(response.status_code, 200)
-        for _ in range(50):
-            if self.line.reply_requests and any(
-                "U-query" in key or len(self.line.reply_requests) >= 3
-                for key, _ in self.line.reply_requests
-            ):
-                break
-            await asyncio.sleep(0.01)
+        await self._wait_for(
+            lambda: {"rt-follow", "rt-query"}
+            <= {key for key, _ in self.line.reply_requests}
+            and bool(self.line.push_requests)
+        )
 
         # /help replies a Flex link with a real exchangeable short token
         help_replies = [
@@ -1025,13 +1031,6 @@ class LineWebWebhookTests(LineWebApiTestBase):
         )
 
         # /query was accepted and went through the existing ACK + push path
-        for _ in range(100):
-            if (
-                "rt-query" in [key for key, _ in self.line.reply_requests]
-                and self.line.push_requests
-            ):
-                break
-            await asyncio.sleep(0.01)
         query_replies = [
             messages[0]
             for key, messages in self.line.reply_requests
@@ -1059,10 +1058,7 @@ class LineWebWebhookTests(LineWebApiTestBase):
         )
         response = await self.client.post("/webhook", content=body, headers=headers)
         self.assertEqual(response.status_code, 200)
-        for _ in range(50):
-            if self.line.replies:
-                break
-            await asyncio.sleep(0.01)
+        await self._wait_for(lambda: bool(self.line.replies))
         self.assertEqual(len(self.line.replies), 1)
         message = self.line.replies[0][1]
         self.assertIsInstance(message, StatusMessage)

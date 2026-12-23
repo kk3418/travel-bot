@@ -361,6 +361,23 @@ class LineQuickReplyAndHelpRenderTests(unittest.TestCase):
                         StatusMessage("說明", line_help_uri=bad_uri)
                     )
 
+    def test_AC8_uri_action_accepts_uppercase_https_scheme(self) -> None:
+        payload = render_line_message(
+            StatusMessage("查詢中"),
+            settings_uri="HTTPS://line.example.test/line/settings#token=abc",
+        )
+        self.assertEqual(
+            payload["quickReply"]["items"][1]["action"]["uri"],
+            "HTTPS://line.example.test/line/settings#token=abc",
+        )
+
+    def test_AC8_uri_action_rejects_backslash(self) -> None:
+        with self.assertRaises(LineApiError):
+            render_line_message(
+                StatusMessage("查詢中"),
+                settings_uri="https://line.example.test\\line#token=abc",
+            )
+
     def test_message_objects_requires_factory(self) -> None:
         with self.assertRaises(LineApiError):
             _message_objects((StatusMessage("查詢中"),))

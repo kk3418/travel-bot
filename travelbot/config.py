@@ -189,23 +189,42 @@ def _public_base_url(value: Any) -> str:
             "(for example https://your-public-domain.example)."
         )
     candidate = value.strip().rstrip("/")
-    parts = urlsplit(candidate)
-    if (
-        parts.scheme.lower() != "https"
-        or not parts.netloc
-        or parts.username is not None
-        or parts.password is not None
-        or parts.path not in {"", "/"}
-        or parts.query
-        or parts.fragment
-        or any(ch.isspace() for ch in candidate)
+    if not candidate or "\\" in candidate or any(
+        ch.isspace() for ch in candidate
     ):
         raise ConfigurationError(
             "PUBLIC_BASE_URL must be a valid absolute https:// URL without "
             "a path, query, or fragment (for example "
             "https://your-public-domain.example)."
         )
-    return candidate
+    try:
+        parts = urlsplit(candidate)
+        port = parts.port
+        hostname = parts.hostname
+    except ValueError as error:
+        raise ConfigurationError(
+            "PUBLIC_BASE_URL must be a valid absolute https:// URL without "
+            "a path, query, or fragment (for example "
+            "https://your-public-domain.example)."
+        ) from error
+    if (
+        parts.scheme.lower() != "https"
+        or not parts.netloc
+        or not hostname
+        or parts.netloc.endswith(":")
+        or (port is not None and not (1 <= port <= 65535))
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path not in {"", "/"}
+        or parts.query
+        or parts.fragment
+    ):
+        raise ConfigurationError(
+            "PUBLIC_BASE_URL must be a valid absolute https:// URL without "
+            "a path, query, or fragment (for example "
+            "https://your-public-domain.example)."
+        )
+    return f"https://{parts.netloc}"
 
 
 def _parse_rate_limit(value: Any) -> RateLimitSettings:
