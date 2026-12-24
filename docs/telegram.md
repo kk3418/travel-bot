@@ -27,7 +27,7 @@ Telegram 只保留三個指令，使用英文 slash 指令與繁體中文回覆�
 
 ## 已移除的設定指令與舊流程
 
-- `/destination`、`/dates`、`/airlines`、`/notify`、`/reset`（不論有無參數或 `@botname` 後綴）與舊 Reply keyboard 送出的相同指令文字全部移除：收到時**靜默忽略**，不回覆、不改任何個人設定或推播、不查價、不扣額度、不建立待填狀態，且**不會把寄件者寫入推播登記名單**（在登記前即早退）。
+- `/destination`、`/dates`、`/airlines`、`/notify`、`/reset`（不論有無參數或 `@botname` 後綴）與舊 Reply keyboard 送出的相同指令文字、舊日期 Reply keyboard 按鈕送出的 `YYYY-MM-DD` 日期文字全部移除：收到時**靜默忽略**，不回覆、不改任何個人設定或推播、不查價、不扣額度、不建立待填狀態，且**不會把寄件者寫入推播登記名單**（在登記前即早退）。
 - 舊 inline 月曆／設定按鈕 callback（導覽、日期、noop 等任何 `callback_query`）只以 `answerCallbackQuery` 回應（避免用戶端一直轉圈），不編輯訊息、不改鍵盤、不改設定、不建立待填、不登記收件者；`answerCallbackQuery` 失敗只記 warning、不影響其他更新。`getUpdates` 的 `allowed_updates` 維持同時接收 `message` 與 `callback_query`，讓舊訊息上的按鈕仍能被安全忽略。
 - 舊待填流程、ForceReply、Reply keyboard、inline 月曆與航空公司選單程式碼均已移除；Telegram 不再產生任何設定鍵盤／月曆。一般文字訊息（非指令）不會修改設定、不建立待填；未知指令維持靜默忽略。`/query`、`/help`、`/start` 與其他被接受的一對一訊息仍依既有規則登記收件者。
 

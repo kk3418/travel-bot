@@ -7,7 +7,7 @@
   - LINE webhook（簽名驗證）；
   - LINE／Telegram 共用設定單頁 `GET /line/settings` 與新 `/api/line-web/*` JSON API（短效換 1 天長效 token、整表原子儲存、讀取設定、查詢，見 `web-settings.md`）；
   - 既有 token 保護的 `GET /explore-flights-price` JSON 查詢（見 `http-api.md`，契約不變）。
-- **APScheduler（`travelbot/scheduler.py`）**：每分鐘 tick，把「每日推播已開啟（兩位使用者在共用設定網頁開啟）、到點（config `timezone` 的本地 HH:MM）且仍在登記名單」的使用者分組推播；服務在該分鐘未運行或時間已過**不補推**，每人每日最多一次（legacy reset API 清除當日已推狀態例外，見 `web-settings.md`／`telegram.md`）。
+- **APScheduler（`travelbot/scheduler.py`）**：每分鐘 tick，把「每日推播已開啟（每位使用者在共用設定網頁開啟）、到點（config `timezone` 的本地 HH:MM）且仍在登記名單」的使用者分組推播；服務在該分鐘未運行或時間已過**不補推**，每人每日最多一次（legacy reset API 清除當日已推狀態例外，見 `web-settings.md`／`telegram.md`）。
 - **Telegram long poller（`travelbot/bot/telegram.py`）**：`TELEGRAM_BOT_TOKEN` 空白＝停用；HTTP read timeout 大於長輪詢 timeout（預設 50 秒，read 60 秒）。
 - **SQLite（`travelbot/store.py`）**：所有持久狀態存單一檔案（config `state_file`）。
 

@@ -10,6 +10,7 @@ from travelbot.bot.commands import (
     CommandError,
     SlashCommand,
     is_removed_line_setting_command,
+    is_removed_telegram_keyboard_text,
     is_removed_telegram_setting_command,
     parse_slash_command,
 )
@@ -152,6 +153,25 @@ class TelegramCommandTests(unittest.TestCase):
                     parse_slash_command(text, channel=TELEGRAM_CHANNEL)
                 )
                 self.assertTrue(is_removed_telegram_setting_command(text))
+
+    def test_AC12_telegram_old_date_keyboard_texts_are_removed_buttons(self) -> None:
+        for text in ("2027-02-08", " 2027-02-15 "):
+            with self.subTest(text=text):
+                self.assertTrue(is_removed_telegram_keyboard_text(text))
+                self.assertIsNone(
+                    parse_slash_command(text, channel=TELEGRAM_CHANNEL)
+                )
+        for text in (
+            "",
+            "hello",
+            "/query",
+            "2027-2-8",
+            "2027-02-30",
+            "2027-02-08 extra",
+            "20270208",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(is_removed_telegram_keyboard_text(text))
 
     def test_AC12_telegram_other_unknown_or_start_text_is_not_removed(self) -> None:
         for text in ("", "   ", "/start", "/start now", "/days", "/foo", "hello"):

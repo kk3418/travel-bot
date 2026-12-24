@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+from datetime import date
 
 from .base import LINE_CHANNEL, TELEGRAM_CHANNEL
 
@@ -46,6 +48,24 @@ def is_removed_telegram_setting_command(text: str) -> bool:
     if not parts:
         return False
     return _strip_bot_suffix(parts[0]) in REMOVED_SETTING_COMMANDS
+
+
+_DATE_BUTTON_TEXT = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def is_removed_telegram_keyboard_text(text: str) -> bool:
+    """Old Telegram date Reply-keyboard buttons sent ISO date strings.
+
+    Those messages are ignored before registration like the removed commands.
+    """
+    stripped = text.strip()
+    if _DATE_BUTTON_TEXT.fullmatch(stripped) is None:
+        return False
+    try:
+        date.fromisoformat(stripped)
+    except ValueError:
+        return False
+    return True
 
 
 # Registered with Telegram's setMyCommands (command names must be Latin).

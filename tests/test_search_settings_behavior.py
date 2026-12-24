@@ -418,6 +418,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
             "/airlines toggle CI",
             "/reset",
             "/notify@mybot off",
+            "2027-02-08",
         ):
             await service.handle_inbound(
                 InboundEvent(

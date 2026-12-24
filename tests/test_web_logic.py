@@ -85,8 +85,22 @@ assert.strictEqual(L.isValidAirlineCode("!!"), false);
 
 assert.strictEqual(
   L.draftsEqual(
-    { destination: " fuk ", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI", "BR"], notifyEnabled: false, notifyTime: "9:00" },
+    { destination: " fuk ", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI", "BR"], notifyEnabled: false, notifyTime: "" },
     { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["BR", "CI"], notifyEnabled: false, notifyTime: "" }
+  ),
+  true
+);
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], notifyEnabled: false, notifyTime: "9:00" },
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], notifyEnabled: false, notifyTime: "" }
+  ),
+  false
+);
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], notifyEnabled: false, notifyTime: " 10:00 " },
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], notifyEnabled: false, notifyTime: "10:00" }
   ),
   true
 );
@@ -170,6 +184,7 @@ console.log("OK");
         self.assertIn("表單最下方「套用」", html)
         self.assertIn('type="date"', html)
         self.assertNotIn("inputmode", html)
+        self.assertNotIn('maxlength="2"', html)
         self.assertNotIn("resetSettingsButton", html)
         self.assertNotIn("resetAirlinesButton", html)
         self.assertNotIn("destinationApply", html)

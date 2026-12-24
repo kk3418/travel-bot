@@ -742,8 +742,11 @@ class WebSettingsJsTests(unittest.TestCase):
   assert.strictEqual(env.elements.airlineSelection.children.length, 1);
   assert.match(env.elements.toastError.textContent, /至少需保留 1 家航空公司/);
 
-  // Invalid and duplicate custom airline codes.
+  // Invalid (including over-2-character) and duplicate custom codes.
   env.elements.addAirlineInput.value = "c";
+  env.elements.addAirlineButton.click();
+  assert.match(env.elements.toastError.textContent, /2 碼英數/);
+  env.elements.addAirlineInput.value = "ABC";
   env.elements.addAirlineButton.click();
   assert.match(env.elements.toastError.textContent, /2 碼英數/);
   env.elements.addAirlineInput.value = " 9c ";
@@ -777,6 +780,15 @@ class WebSettingsJsTests(unittest.TestCase):
   assert.ok(savedBodies[0].airlines.includes("9C"));
   assert.strictEqual(env.elements.notifyTime.value, "");
   assert.strictEqual(env.elements.toastSuccess.textContent, "設定已套用。");
+  env.runTimers();
+
+  // While notify is disabled, editing the time field is still an unsaved draft.
+  env.elements.notifyTime.value = "10:00";
+  env.elements.queryButton.click();
+  await flush(10);
+  assert.ok(!calls.some((call) => call.url === "/api/line-web/query"));
+  assert.match(env.elements.toastError.textContent, /尚未套用/);
+  assert.strictEqual(env.elements.notifyTime.value, "10:00");
   env.runTimers();
 
   // Blank return date: start change keeps it blank; Apply shows validation error.

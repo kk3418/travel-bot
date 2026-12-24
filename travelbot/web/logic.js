@@ -167,9 +167,7 @@
       : [];
     const notifyEnabled = Boolean(source.notifyEnabled);
     const notifyTime =
-      notifyEnabled && typeof source.notifyTime === "string"
-        ? source.notifyTime.trim()
-        : "";
+      typeof source.notifyTime === "string" ? source.notifyTime.trim() : "";
     return {
       destination:
         typeof source.destination === "string"

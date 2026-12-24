@@ -18,6 +18,7 @@ from .bot.commands import (
     CommandError,
     SlashCommand,
     is_removed_line_setting_command,
+    is_removed_telegram_keyboard_text,
     is_removed_telegram_setting_command,
     parse_slash_command,
 )
@@ -154,9 +155,10 @@ class TravelBotService:
         *,
         today: date,
         user_id: str | None = None,
+        persist_normalized: bool = True,
     ) -> SearchCriteria:
         normalized, changed = normalize_stored_overrides(overrides, today=today)
-        if changed and user_id is not None:
+        if changed and user_id is not None and persist_normalized:
             try:
                 self.store.save_user_search_settings(
                     user_id, normalized, self.now()
@@ -187,13 +189,18 @@ class TravelBotService:
             return recovered
 
     def effective_criteria(
-        self, recipient: Recipient, *, today: date | None = None
+        self,
+        recipient: Recipient,
+        *,
+        today: date | None = None,
+        persist_normalized: bool = True,
     ) -> SearchCriteria:
         local_today = today or self.now().date()
         return self._criteria_from_overrides(
             self.store.get_user_search_settings(recipient.key),
             today=local_today,
             user_id=recipient.key,
+            persist_normalized=persist_normalized,
         )
 
     def default_criteria_for_day(self, *, today: date | None = None) -> SearchCriteria:
@@ -566,9 +573,9 @@ class TravelBotService:
                     event.callback_query_id
                 )
                 return
-            if (
-                event.kind == "message"
-                and is_removed_telegram_setting_command(event.text)
+            if event.kind == "message" and (
+                is_removed_telegram_setting_command(event.text)
+                or is_removed_telegram_keyboard_text(event.text)
             ):
                 return
 

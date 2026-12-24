@@ -778,6 +778,37 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
         self.assertEqual(self.line.replies, [])
         self.assertEqual(self.line.pushes, [])
 
+    async def test_AC3_get_settings_normalizes_expired_dates_without_writeback(
+        self,
+    ) -> None:
+        token = await self.long_token()
+        old_start = TODAY - timedelta(days=5)
+        old_end = old_start + timedelta(days=7)
+        self.store.save_user_search_settings(
+            "line:U-user",
+            UserSearchSettings(
+                destination="KIX",
+                date_start=old_start,
+                date_end=old_end,
+            ),
+            NOW,
+        )
+        response = await self.client.get(
+            "/api/line-web/settings", headers=self.bearer(token)
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        shifted_start = TODAY + timedelta(days=1)
+        self.assertEqual(data["date_start"], shifted_start.isoformat())
+        self.assertEqual(
+            data["date_end"],
+            (shifted_start + timedelta(days=7)).isoformat(),
+        )
+        stored = self.store.get_user_search_settings("line:U-user")
+        self.assertEqual(stored.date_start, old_start)
+        self.assertEqual(stored.date_end, old_end)
+        self.assertEqual(stored.destination, "KIX")
+
     async def test_AC3_destination_update_normalizes_validates_and_persists(
         self,
     ) -> None:
@@ -1357,6 +1388,7 @@ class LineWebStaticPageTests(LineWebApiTestBase):
         self.assertNotIn("id=\"resetAirlinesButton\"", html)
         self.assertNotIn("id=\"destinationApply\"", html)
         self.assertNotIn("inputmode=\"numeric\"", html)
+        self.assertNotIn("maxlength=\"2\"", html)
         self.assertNotIn("重設航空公司", html)
         self.assertNotIn("重設個人設定", html)
         self.assertNotIn("U-user", html)

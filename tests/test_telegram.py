@@ -722,6 +722,8 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
             "/reset",
             "/reset 8",
             "/reset@mybot",
+            "2027-02-08",
+            "2027-02-15",
         )
         for text in removed_texts:
             with self.subTest(text=text):

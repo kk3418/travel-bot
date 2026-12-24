@@ -471,7 +471,11 @@ def _settings_payload(
     store: NotificationStore,
 ) -> dict[str, object]:
     today = service.now().date()
-    criteria = service.effective_criteria(recipient, today=today)
+    # Settings reads (initial load and Revert) must stay side-effect free:
+    # normalize expired ranges in memory without writing them back.
+    criteria = service.effective_criteria(
+        recipient, today=today, persist_normalized=False
+    )
     notify_setting = store.get_notify_setting(recipient.key)
     return {
         "origin": criteria.origin,
