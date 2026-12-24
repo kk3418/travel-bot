@@ -31,11 +31,7 @@ from travelbot.bot.base import (
     ReplyTarget,
     TransportRouter,
 )
-from travelbot.bot.commands import (
-    INVALID_AIRLINE_MESSAGE,
-    NOTIFY_USAGE_MESSAGE,
-    parse_slash_command,
-)
+from travelbot.bot.commands import parse_slash_command
 from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.bot.telegram import message_payloads
 from travelbot.criteria import SearchValidationError
@@ -46,8 +42,6 @@ from travelbot.models import (
     UserSearchSettings,
 )
 from travelbot.service import (
-    AIRLINES_ADD_PROMPT,
-    AIRLINES_AT_LEAST_ONE_MESSAGE,
     GLOBAL_ERROR_MESSAGE,
     NO_PUSH_CONTENT_MESSAGE,
     QUERY_IN_PROGRESS_MESSAGE,
@@ -4345,7 +4339,7 @@ class CompatibilityAndCacheTests(ServiceTestsBase):
             )
             # Upgrading a legacy v3 database must default notify settings
             # to off for every registered recipient: no surprise pushes
-            # after migration and /notify remains usable on the old DB.
+            # after migration and the shared settings page can enable them.
             for key in ("line:U-legacy", "telegram:999"):
                 self.assertEqual(
                     reopened.get_notify_setting(key), UserNotifySettings()

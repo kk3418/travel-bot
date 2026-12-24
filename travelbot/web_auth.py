@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from .store import NotificationStore
 
 SHORT_TOKEN_TTL = timedelta(minutes=10)
-LONG_TOKEN_TTL = timedelta(days=7)
+LONG_TOKEN_TTL = timedelta(days=1)
 _MAX_TOKEN_CHARS = 512
 
 
@@ -21,12 +21,16 @@ def hash_token(token: str) -> str:
 
 
 def build_settings_url(public_base_url: str, token: str) -> str:
-    """Build the LINE settings-page URL with the short token in the fragment."""
+    """Build the settings-page URL with the short token in the fragment."""
     return f"{public_base_url}/line/settings#token={token}"
 
 
 class LineWebAuth:
-    """Short-lived one-time LINE entry tokens exchanged for reusable long tokens."""
+    """Short-lived one-time chat entry tokens exchanged for reusable long tokens.
+
+    Tokens are channel-neutral: callers bind them to ``line:<userId>`` or
+    ``telegram:<chat id>`` user keys and the web API serves either.
+    """
 
     def __init__(self, store: NotificationStore) -> None:
         self.store = store
@@ -69,5 +73,5 @@ class LineWebAuth:
         ):
             return None
         return self.store.get_web_long_token_user(
-            hash_token(long_token), now
+            hash_token(long_token), now, max_age=LONG_TOKEN_TTL
         )

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import replace
 from datetime import date, datetime, timedelta
 from typing import Callable
 
@@ -19,42 +18,17 @@ from .bot.commands import (
     CommandError,
     SlashCommand,
     is_removed_line_setting_command,
+    is_removed_telegram_setting_command,
     parse_slash_command,
-)
-from .bot.interactive import (
-    ChannelBinding,
-    DateBoundaries,
-    InteractiveSettingFlow,
-    PendingSetting,
 )
 from .bot.message import (
     CarouselMessage,
     Message,
     StatusMessage,
 )
-from .bot.telegram import (
-    _TELEGRAM_CALENDAR_DAY_PREFIX,
-    _TELEGRAM_CALENDAR_MAX_MONTHS,
-    _TELEGRAM_CALENDAR_NAV_PREFIX,
-    _TELEGRAM_CALENDAR_NOOP,
-    _TELEGRAM_REMOVE_KEYBOARD,
-    _add_calendar_months,
-    _calendar_month,
-    _force_reply_markup,
-    _parse_calendar_day,
-    _parse_calendar_month,
-    _telegram_airline_keyboard,
-    _telegram_calendar_keyboard,
-    _telegram_date_keyboard,
-)
 # Message templates live in bot.texts; re-exported here because callers
 # (api.py) and tests import them from travelbot.service.
 from .bot.texts import (
-    AIRLINES_ADD_PROMPT,
-    AIRLINES_AT_LEAST_ONE_MESSAGE,
-    DATES_END_PROMPT_TEMPLATE,
-    DATES_START_PROMPT_TEMPLATE,
-    DESTINATION_PROMPT_TEMPLATE,
     GLOBAL_ERROR_MESSAGE,
     LINE_HELP_MESSAGE,
     LINE_WELCOME_MESSAGE_TEMPLATE,
@@ -63,18 +37,15 @@ from .bot.texts import (
     QUOTA_EXHAUSTED_MESSAGE,
     RATE_LIMITED_MESSAGE,
     SOURCE_UNCONFIGURED_MESSAGE,
+    TELEGRAM_HELP_MESSAGE,
     WELCOME_MESSAGE_TEMPLATE,
 )
 from .config import Settings
 from .criteria import (
     SearchValidationError,
     default_criteria,
-    normalize_airline_code,
-    normalize_airlines,
-    normalize_destination,
     normalize_stored_overrides,
     recover_effective_criteria,
-    repair_user_settings,
     resolve_criteria,
     validate_criteria,
 )
@@ -91,7 +62,7 @@ from .models import (
 )
 from .pricing import MAX_RESULT_OFFERS, select_outcome
 from .provider import FlightProvider, FlightSourceNotConfigured
-from .store import NOTIFY_TIME_PATTERN, NotificationStore, mask_user_id
+from .store import NotificationStore, mask_user_id
 from .web_auth import LineWebAuth, build_settings_url
 
 logger = logging.getLogger(__name__)
@@ -123,39 +94,6 @@ class TravelBotService:
         self._search_lock = asyncio.Lock()
         self._cache: dict[tuple[object, ...], SearchOutcome] = {}
         self._skip_log_dates: dict[str, date] = {}
-        self._pending_telegram_settings: dict[str, PendingSetting] = {}
-        self._telegram_callback_locks: dict[str, asyncio.Lock] = {}
-        # Telegram keeps the shared interactive-setting state machine
-        # (bot/interactive.py); LINE settings were replaced by the web page.
-        effective = lambda recipient, today: self.effective_criteria(
-            recipient, today=today
-        )
-        self._telegram_flow = InteractiveSettingFlow(
-            settings=self.settings,
-            store=self.store,
-            now=self.now,
-            effective_criteria=effective,
-            pending=self._pending_telegram_settings,
-            binding=ChannelBinding(
-                label="Telegram",
-                # Free-text dates: only the "not before today" rule applies.
-                boundaries=DateBoundaries(),
-                destination_prompt_payload=_force_reply_markup(
-                    "3碼IATA，例如 KIX"
-                ),
-                dates_start_prompt_payload=lambda today: (
-                    _telegram_calendar_keyboard(today, _calendar_month(today))
-                ),
-                airline_add_prompt_payload=_force_reply_markup(
-                    "2碼航空代碼，例如 CI"
-                ),
-                # Return date offered as a 14-day one-time reply keyboard.
-                dates_end_prompt_payload=_telegram_date_keyboard,
-                terminal_dates_payload=_TELEGRAM_REMOVE_KEYBOARD,
-                send_status=self._reply_telegram_status,
-                send_airlines_menu=self._send_airlines_menu,
-            ),
-        )
         self._background_tasks: set[asyncio.Task[object]] = set()
         self._active_claims: dict[
             asyncio.Task[object], tuple[tuple[str, ...], date]
@@ -175,12 +113,18 @@ class TravelBotService:
             return current.replace(tzinfo=self.settings.timezone)
         return current.astimezone(self.settings.timezone)
 
+    def settings_url(self, recipient: Recipient) -> str:
+        """Mint a fresh short-lived token URL for one recipient's settings page."""
+        token = self.web_auth.issue_short_token(recipient.key, now=self.now())
+        return build_settings_url(self.settings.public_base_url, token)
+
     def line_settings_url(self, user_id: str) -> str:
         """Mint a fresh short-lived token URL for one LINE user's settings page."""
-        token = self.web_auth.issue_short_token(
-            f"{LINE_CHANNEL}:{user_id}", now=self.now()
-        )
-        return build_settings_url(self.settings.public_base_url, token)
+        return self.settings_url(Recipient(LINE_CHANNEL, user_id))
+
+    def telegram_settings_url(self, chat_id: str) -> str:
+        """Mint a fresh short-lived token URL for one Telegram chat's page."""
+        return self.settings_url(Recipient(TELEGRAM_CHANNEL, chat_id))
 
     async def close(self) -> None:
         """Stop accepting scheduled work and cancel in-flight push tasks."""
@@ -501,10 +445,11 @@ class TravelBotService:
         recipient: Recipient,
         command: SlashCommand,
     ) -> None:
-        """Handle Telegram setting/display slash commands or LINE /help."""
-        action = command.action
-        if action == "help" and recipient.channel == LINE_CHANNEL:
-            try:
+        """Handle the shared /help command (LINE Flex or Telegram URL button)."""
+        if command.action != "help":
+            return
+        try:
+            if recipient.channel == LINE_CHANNEL:
                 await self.transport.reply(
                     target,
                     (
@@ -516,279 +461,28 @@ class TravelBotService:
                         ),
                     ),
                 )
-            except TransportError:
-                logger.warning("LINE help reply failed.", exc_info=True)
-            return
-        if action in {"get_destination", "get_dates"}:
-            await self._telegram_flow.start_prompt(target, recipient, action)
-            return
-        if action in {"get_notify", "set_notify", "disable_notify"}:
-            await self._handle_notify_action(target, recipient, command)
-            return
-        if action == "add_airlines":
-            await self._telegram_flow.start_airline_add_prompt(
-                target, recipient
-            )
-            return
-        if action in {"get_airlines", "toggle_airlines", "reset_airlines"}:
-            await self._handle_airlines_action(target, recipient, command)
-            return
-        try:
-            today = self.now().date()
-            if action == "help":
-                message = self._welcome_message(recipient.channel)
-            elif action == "reset":
-                # Clear first so /reset also works when a config change made
-                # the stored overrides invalid.
-                self.store.clear_user_search_settings(recipient.key)
-                self.store.clear_notify_setting(
-                    recipient.key, today, self.now()
-                )
-                criteria = resolve_criteria(
-                    self.settings,
-                    UserSearchSettings(),
-                    today=today,
-                )
-                message = (
-                    "已重設個人設定。\n"
-                    f"目的地：{criteria.destination}\n"
-                    f"出發日期：{criteria.date_start.isoformat()}\n"
-                    f"回程日期：{criteria.date_end.isoformat()}\n"
-                    "每日推播：已關閉"
-                )
-            else:
-                current_settings = self.store.get_user_search_settings(
-                    recipient.key
-                )
-                if action == "get_destination":
-                    criteria = self.effective_criteria(
-                        recipient, today=today
-                    )
-                    message = (
-                        f"目前旅遊目的地：{criteria.destination}"
-                        f"（出發地：{criteria.origin}）。"
-                    )
-                elif action == "set_destination":
-                    baseline = repair_user_settings(
-                        self.settings, current_settings, today=today
-                    )
-                    destination = normalize_destination(
-                        command.destination or "", origin=self.settings.origin
-                    )
-                    candidate = replace(
-                        baseline, destination=destination
-                    )
-                    criteria = resolve_criteria(
-                        self.settings, candidate, today=today
-                    )
-                    self.store.save_user_search_settings(
-                        recipient.key, candidate, self.now()
-                    )
-                    message = (
-                        f"已將旅遊目的地設為 {criteria.destination}"
-                        f"（{criteria.origin} ⇄ {criteria.destination}）。"
-                    )
-                elif action == "get_dates":
-                    criteria = self.effective_criteria(
-                        recipient, today=today
-                    )
-                    message = (
-                        f"目前出發日期：{criteria.date_start.isoformat()}"
-                        f"（回程日期：{criteria.date_end.isoformat()}）。"
-                    )
-                elif action == "set_dates":
-                    if command.date_start is None or command.date_end is None:
-                        raise ValueError("Missing date range values.")
-                    baseline = repair_user_settings(
-                        self.settings, current_settings, today=today
-                    )
-                    candidate = replace(
-                        baseline,
-                        date_start=command.date_start,
-                        date_end=command.date_end,
-                    )
-                    criteria = resolve_criteria(
-                        self.settings, candidate, today=today
-                    )
-                    self.store.save_user_search_settings(
-                        recipient.key, candidate, self.now()
-                    )
-                    message = (
-                        f"已將出發日期設為 {criteria.date_start.isoformat()}、"
-                        f"回程日期設為 {criteria.date_end.isoformat()}。"
-                    )
-                else:
-                    raise ValueError(
-                        f"Unknown slash command action: {action}"
-                    )
-        except SearchValidationError as error:
-            message = str(error)
-        try:
-            await self.transport.reply(target, (StatusMessage(message),))
-        except TransportError:
-            logger.warning("Search command reply failed.", exc_info=True)
-
-    async def _handle_notify_action(
-        self,
-        target: ReplyTarget,
-        recipient: Recipient,
-        command: SlashCommand,
-    ) -> None:
-        key = recipient.key
-        current = self.now()
-        today = current.date()
-        if command.action == "get_notify":
-            setting = self.store.get_notify_setting(key)
-            if setting.enabled and setting.daily_time is not None:
-                message = f"目前每日推播：開啟（每日 {setting.daily_time}）"
-            else:
-                message = "目前每日推播：關閉"
-        elif command.action == "set_notify":
-            if command.notify_time is None or not _is_notify_time(
-                command.notify_time
-            ):
-                message = (
-                    "時間格式需為 HH:MM（24 小時制，00:00～23:59）。"
-                )
-            else:
-                time_value = command.notify_time
-                start_date = notify_start_date(time_value, current)
-                self.store.save_notify_setting(
-                    key, time_value, start_date, current
-                )
-                message = f"已開啟每日推播：每日 {time_value}。"
-        elif command.action == "disable_notify":
-            self.store.disable_notify(key, current)
-            message = "已關閉每日推播。"
-        else:
-            raise ValueError(f"Unknown notify action: {command.action}")
-        try:
-            await self.transport.reply(target, (StatusMessage(message),))
-        except TransportError:
-            logger.warning("Notify command reply failed.", exc_info=True)
-
-    async def _handle_airlines_action(
-        self,
-        target: ReplyTarget,
-        recipient: Recipient,
-        command: SlashCommand,
-    ) -> None:
-        key = recipient.key
-        today = self.now().date()
-        try:
-            criteria = self.effective_criteria(recipient, today=today)
-            if command.action == "get_airlines":
-                await self._send_airlines_menu(target, recipient, criteria)
-                return
-            current_settings = self.store.get_user_search_settings(key)
-            baseline = repair_user_settings(
-                self.settings, current_settings, today=today
-            )
-            if command.action == "toggle_airlines":
-                if command.airline_code is None:
-                    raise ValueError("Missing airline code.")
-                code = normalize_airline_code(command.airline_code)
-                selected = set(criteria.airlines)
-                if code in selected:
-                    if len(selected) <= 1:
-                        raise SearchValidationError(
-                            AIRLINES_AT_LEAST_ONE_MESSAGE, field="airlines"
-                        )
-                    selected.remove(code)
-                else:
-                    selected.add(code)
-                candidate = replace(
-                    baseline,
-                    airlines=normalize_airlines(tuple(selected)),
-                )
-                new_criteria = resolve_criteria(
-                    self.settings, candidate, today=today
-                )
-                self.store.save_user_search_settings(
-                    key, candidate, self.now()
-                )
-                await self._send_airlines_menu(
-                    target, recipient, new_criteria
-                )
-            elif command.action == "reset_airlines":
-                candidate = replace(baseline, airlines=None)
-                new_criteria = resolve_criteria(
-                    self.settings, candidate, today=today
-                )
-                self.store.save_user_search_settings(
-                    key, candidate, self.now()
-                )
-                await self._send_airlines_menu(
+            elif recipient.channel == TELEGRAM_CHANNEL:
+                await self.transport.reply(
                     target,
-                    recipient,
-                    new_criteria,
-                    prefix="已將航空公司清單重設為預設。\n",
+                    (
+                        StatusMessage(
+                            TELEGRAM_HELP_MESSAGE,
+                            reply_markup=self._telegram_settings_markup(
+                                self.telegram_settings_url(recipient.user_id)
+                            ),
+                        ),
+                    ),
                 )
-            else:
-                raise ValueError(
-                    f"Unknown airlines action: {command.action}"
-                )
-        except SearchValidationError as error:
-            try:
-                await self.transport.reply(target, (StatusMessage(str(error)),))
-            except TransportError:
-                logger.warning("Airlines error reply failed.", exc_info=True)
-
-    def _airlines_menu_message(
-        self,
-        channel: str,
-        criteria: SearchCriteria,
-        *,
-        prefix: str = "",
-    ) -> StatusMessage:
-        current = tuple(sorted(criteria.airlines))
-        selected = set(current)
-        toggle_codes = tuple(
-            sorted(set(self.settings.airlines) | selected)
-        )
-        body = (
-            f"{prefix}目前航空公司：{'、'.join(current)}\n"
-            "點選按鈕可將航空公司加入或移除（至少保留 1 家）。"
-        )
-        if channel != TELEGRAM_CHANNEL:
-            raise ValueError("Airlines menu is only available on Telegram now.")
-        return StatusMessage(
-            body,
-            reply_markup=_telegram_airline_keyboard(toggle_codes),
-        )
-
-    async def _send_airlines_menu(
-        self,
-        target: ReplyTarget,
-        recipient: Recipient,
-        criteria: SearchCriteria,
-        *,
-        prefix: str = "",
-    ) -> bool:
-        message = self._airlines_menu_message(
-            recipient.channel, criteria, prefix=prefix
-        )
-        try:
-            await self.transport.reply(target, (message,))
-            return True
         except TransportError:
-            logger.warning("Airlines menu reply failed.", exc_info=True)
-            return False
+            logger.warning("Help reply failed.", exc_info=True)
 
-    async def _reply_telegram_status(
-        self,
-        target: ReplyTarget,
-        text: str,
-        reply_markup: dict[str, object] | None = None,
-    ) -> bool:
-        try:
-            await self.transport.reply(
-                target, (StatusMessage(text, reply_markup=reply_markup),)
-            )
-            return True
-        except TransportError:
-            logger.warning("Telegram setting reply failed.", exc_info=True)
-            return False
+    @staticmethod
+    def _telegram_settings_markup(url: str) -> dict[str, object]:
+        return {
+            "inline_keyboard": [
+                [{"text": "開啟設定", "url": url}]
+            ]
+        }
 
     def _telegram_transport(self) -> object | None:
         if TELEGRAM_CHANNEL not in self.transport:
@@ -809,105 +503,41 @@ class TravelBotService:
                 "Telegram callback answer failed.", exc_info=True
             )
 
-    async def _edit_telegram_reply_markup(
+    async def handle_follow(
         self,
         target: ReplyTarget,
-        message_id: int,
-        reply_markup: dict[str, object],
+        recipient: Recipient | None = None,
     ) -> None:
-        transport = self._telegram_transport()
-        edit = getattr(transport, "edit_message_reply_markup", None)
-        if edit is None:
-            return
-        try:
-            await edit(target.key, message_id, reply_markup)
-        except TransportError:
-            logger.warning(
-                "Telegram calendar keyboard update failed.", exc_info=True
-            )
-
-    async def _handle_telegram_callback(
-        self,
-        target: ReplyTarget,
-        recipient: Recipient,
-        event: InboundEvent,
-    ) -> None:
-        await self._answer_telegram_callback(event.callback_query_id)
-        if event.callback_message_id is None:
-            return
-        key = recipient.key
-        lock = self._telegram_callback_locks.setdefault(key, asyncio.Lock())
-        async with lock:
-            data = event.callback_data
-            if data == _TELEGRAM_CALENDAR_NOOP:
-                return
-            pending = self._pending_telegram_settings.get(key)
-            if pending is None or pending.action != "dates_start":
-                return
-            today = self.now().date()
-            try:
-                max_date = _add_calendar_months(
-                    today, _TELEGRAM_CALENDAR_MAX_MONTHS
-                )
-            except OverflowError:
-                return
-            if data.startswith(_TELEGRAM_CALENDAR_NAV_PREFIX):
-                target_month = _parse_calendar_month(data)
-                if target_month is None:
-                    return
-                if not (
-                    _calendar_month(today)
-                    <= target_month
-                    <= _calendar_month(max_date)
-                ):
-                    return
-                await self._edit_telegram_reply_markup(
-                    target,
-                    event.callback_message_id,
-                    _telegram_calendar_keyboard(today, target_month),
-                )
-                return
-            if data.startswith(_TELEGRAM_CALENDAR_DAY_PREFIX):
-                selected = _parse_calendar_day(data)
-                if selected is None or selected < today or selected > max_date:
-                    return
-                next_pending = PendingSetting(
-                    "dates_end", date_start=selected
-                )
-                self._pending_telegram_settings[key] = next_pending
-                await self._edit_telegram_reply_markup(
-                    target,
-                    event.callback_message_id,
-                    {"inline_keyboard": []},
-                )
-                message = DATES_END_PROMPT_TEMPLATE.format(
-                    date_start=selected.isoformat(),
-                )
-                delivered = await self._reply_telegram_status(
-                    target, message, _telegram_date_keyboard(selected)
-                )
-                if (
-                    not delivered
-                    and self._pending_telegram_settings.get(key) is next_pending
-                ):
-                    self._pending_telegram_settings.pop(key, None)
-                return
-
-    def _welcome_message(self, channel: str) -> str:
-        template = (
+        channel = recipient.channel if recipient is not None else target.channel
+        message_template = (
             LINE_WELCOME_MESSAGE_TEMPLATE
             if channel == LINE_CHANNEL
             else WELCOME_MESSAGE_TEMPLATE
         )
-        return template.format(
+        message = message_template.format(
             origin=self.settings.origin,
             destination=self.settings.destination,
         )
-
-    async def handle_follow(self, target: ReplyTarget) -> None:
-        message = self._welcome_message(target.channel)
         try:
-            await self.transport.reply(target, (StatusMessage(message),))
+            if channel == TELEGRAM_CHANNEL:
+                user_id = (
+                    recipient.user_id
+                    if recipient is not None
+                    else target.user_id or target.key
+                )
+                await self.transport.reply(
+                    target,
+                    (
+                        StatusMessage(
+                            message,
+                            reply_markup=self._telegram_settings_markup(
+                                self.telegram_settings_url(user_id)
+                            ),
+                        ),
+                    ),
+                )
+            else:
+                await self.transport.reply(target, (StatusMessage(message),))
         except TransportError:
             logger.warning("Follow welcome reply failed.", exc_info=True)
 
@@ -928,6 +558,19 @@ class TravelBotService:
             # Removed setting commands are pure no-ops: ignore before the
             # recipient registry is touched, before any parsing or reply.
             return
+        if is_telegram:
+            if event.kind == "callback":
+                # Old calendar/setting callbacks are answer-only no-ops and
+                # must not register the sender.
+                await self._answer_telegram_callback(
+                    event.callback_query_id
+                )
+                return
+            if (
+                event.kind == "message"
+                and is_removed_telegram_setting_command(event.text)
+            ):
+                return
 
         # Every accepted one-to-one event registers the sender for daily
         # pushes, even when the text/command itself is ignored.
@@ -938,45 +581,15 @@ class TravelBotService:
         )
 
         if event.kind == "welcome":
-            if is_telegram:
-                self._pending_telegram_settings.pop(event.recipient.key, None)
             if event.target is not None:
-                await self.handle_follow(event.target)
+                await self.handle_follow(event.target, event.recipient)
             return
         if event.kind == "postback":
             return
         if event.kind == "callback":
-            if is_telegram and event.target is not None:
-                try:
-                    await self._handle_telegram_callback(
-                        event.target, event.recipient, event
-                    )
-                except Exception:
-                    logger.exception("Could not process Telegram callback.")
             return
         if event.target is None:
             return
-        stripped = event.text.strip()
-        if is_telegram and stripped:
-            if stripped.startswith("/"):
-                self._pending_telegram_settings.pop(event.recipient.key, None)
-            else:
-                pending = self._pending_telegram_settings.get(
-                    event.recipient.key
-                )
-                if pending is not None:
-                    try:
-                        await self._telegram_flow.handle_pending(
-                            event.target,
-                            event.recipient,
-                            pending,
-                            text=stripped,
-                        )
-                    except Exception:
-                        logger.exception(
-                            "Could not process pending Telegram setting."
-                        )
-                    return
         try:
             command = parse_slash_command(
                 event.text, channel=event.recipient.channel
@@ -1181,7 +794,3 @@ class TravelBotService:
             Recipient(channel, user_id)
             for channel, user_id in self.store.list_recipients()
         )
-
-
-def _is_notify_time(value: object) -> bool:
-    return isinstance(value, str) and NOTIFY_TIME_PATTERN.fullmatch(value) is not None

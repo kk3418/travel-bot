@@ -9,33 +9,19 @@ ROOT = Path(__file__).resolve().parents[1]
 SETTINGS_JS = ROOT / "travelbot" / "web" / "settings.js"
 LOGIC_JS = ROOT / "travelbot" / "web" / "logic.js"
 
-
-class WebSettingsJsTests(unittest.TestCase):
-    """Node DOM-stub checks for settings.js bootstrap/save/query edge cases."""
-
-    def _run(self, script: str) -> None:
-        node = shutil.which("node")
-        if node is None:
-            self.skipTest("node is required for JS settings tests")
-        result = subprocess.run(
-            [node, "-e", script, str(SETTINGS_JS), str(LOGIC_JS)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-
-    def test_bootstrap_validation_and_save_before_query(self) -> None:
-        self._run(r"""
+HARNESS = r"""
 const assert = require("assert");
 const fs = require("fs");
 const vm = require("vm");
 const code = fs.readFileSync(process.argv[1], "utf8");
 const logicCode = fs.readFileSync(process.argv[2], "utf8");
 
-function makeElement(id) {
-  return {
-    id,
+let focusCalls = 0;
+
+function makeElement(tag) {
+  const el = {
+    id: "",
+    tagName: String(tag || "").toUpperCase(),
     value: "",
     checked: false,
     hidden: false,
@@ -46,18 +32,50 @@ function makeElement(id) {
     href: "",
     rel: "",
     target: "",
+    min: "",
+    max: "",
     children: [],
+    parent: null,
     listeners: {},
     attrs: {},
+    _classes: new Set(),
+    classList: {
+      add(name) { el._classes.add(name); },
+      remove(name) { el._classes.delete(name); },
+      contains(name) { return el._classes.has(name); },
+    },
     addEventListener(type, fn) {
       (this.listeners[type] ||= []).push(fn);
     },
-    setAttribute(key, value) { this.attrs[key] = value; },
-    appendChild(child) { this.children.push(child); return child; },
-    replaceChildren() { this.children = []; },
-    focus() {},
-    click() { (this.listeners.click || []).forEach((fn) => fn({})); },
+    setAttribute(key, value) { this.attrs[key] = String(value); },
+    getAttribute(key) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, key)
+        ? this.attrs[key]
+        : null;
+    },
+    appendChild(child) {
+      child.parent = this;
+      this.children.push(child);
+      return child;
+    },
+    replaceChildren() {
+      this.children.forEach((child) => { child.parent = null; });
+      this.children = [];
+    },
+    contains(node) {
+      if (node === this) return true;
+      return this.children.some((child) => child.contains(node));
+    },
+    focus() { focusCalls += 1; },
+    click() {
+      (this.listeners.click || []).forEach((fn) => fn({
+        preventDefault() {},
+        target: this,
+        currentTarget: this,
+      }));
+    },
   };
+  return el;
 }
 
 function settingsData(overrides) {
@@ -69,41 +87,73 @@ function settingsData(overrides) {
     airlines: ["BR", "CI", "CX", "IT", "JL", "JX"],
     notify: { enabled: false, time: null },
     today: "2026-12-23",
-    date_bounds: {
-      start_min: "2026-12-23",
-      start_max: "2027-06-21",
-      return_max_offset_days: 30,
-    },
+    date_bounds: { start_min: "2026-12-23" },
     airports: [
       { code: "FUK", zh: "福岡機場", en: "Fukuoka Airport" },
       { code: "TPE", zh: "桃園國際機場", en: "Taoyuan International Airport" },
+      { code: "KIX", zh: "關西國際機場", en: "Kansai International Airport" },
     ],
     airlines_catalog: [
       { code: "CI", zh: "中華航空", en: "China Airlines" },
       { code: "BR", zh: "長榮航空", en: "EVA Air" },
+      { code: "JL", zh: "日本航空", en: "Japan Airlines" },
       { code: "U2", zh: null, en: "easyJet" },
     ],
   }, overrides || {});
 }
 
-async function flush(ms) {
-  await new Promise((resolve) => setTimeout(resolve, ms || 0));
+function flush(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms || 0));
+}
+
+function fireEvent(el, type, extra) {
+  (el.listeners[type] || []).forEach((fn) => fn(Object.assign({
+    preventDefault() {},
+    target: el,
+    currentTarget: el,
+  }, extra || {})));
+}
+
+function walk(node, visit) {
+  visit(node);
+  node.children.forEach((child) => walk(child, visit));
+}
+
+function buttons(root) {
+  const result = [];
+  walk(root, (node) => {
+    if (node.tagName === "BUTTON") result.push(node);
+  });
+  return result;
+}
+
+function findButton(root, text) {
+  return buttons(root).find((button) => button.textContent.includes(text));
 }
 
 function makeEnv(fetchImpl, options) {
   const opts = options || {};
   const ids = [
-    "bootStatus", "app", "authError", "authErrorMessage", "routeSummary", "errorBanner",
-    "statusBanner", "destinationCombo", "destinationInput", "destinationApply",
-    "destinationList", "startDate", "endDate", "airlineList", "addAirlineInput",
-    "addAirlineButton", "resetAirlinesButton", "resetSettingsButton",
-    "notifyEnabled", "notifyTime", "queryButton", "queryStatus", "resultsList",
+    "bootStatus", "app", "authError", "authErrorMessage", "toastSuccess",
+    "toastError", "routeSummary", "settingsForm", "destinationCombo",
+    "destinationInput", "destinationList", "startDate", "endDate",
+    "airlineSelection", "airlineCombo", "airlineSearchInput", "airlineList",
+    "addAirlineInput", "addAirlineButton", "notifyEnabled", "notifyTime",
+    "applySettingsButton", "revertSettingsButton", "queryButton",
+    "queryStatus", "resultsList",
   ];
   const elements = {};
-  ids.forEach((id) => { elements[id] = makeElement(id); });
+  ids.forEach((id) => {
+    elements[id] = makeElement(id);
+    elements[id].id = id;
+  });
+  elements.destinationList.parent = elements.destinationCombo;
+  elements.destinationInput.parent = elements.destinationCombo;
+  elements.airlineList.parent = elements.airlineCombo;
+  elements.airlineSearchInput.parent = elements.airlineCombo;
   const docListeners = {};
   const document = {
-    getElementById(id) { return elements[id] || makeElement(id); },
+    getElementById(id) { return elements[id] || null; },
     addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
     createElement(tag) { return makeElement(tag); },
   };
@@ -120,6 +170,18 @@ function makeEnv(fetchImpl, options) {
     pathname: "/line/settings",
     search: "",
   };
+  let nextTimerId = 1;
+  let timers = [];
+  function fakeSetTimeout(fn, delay) {
+    const id = nextTimerId;
+    nextTimerId += 1;
+    timers.push({ id, fn, delay, cleared: false });
+    return id;
+  }
+  function fakeClearTimeout(id) {
+    const timer = timers.find((item) => item.id === id);
+    if (timer) timer.cleared = true;
+  }
   const window = {
     localStorage: storage,
     location,
@@ -129,7 +191,10 @@ function makeEnv(fetchImpl, options) {
         location.hash = "";
       },
     },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
   };
+  if (opts.baseUrl) window.location = Object.assign(window.location, opts.baseUrl);
   const context = {
     window,
     document,
@@ -137,25 +202,132 @@ function makeEnv(fetchImpl, options) {
     URL,
     URLSearchParams,
     console,
-    setTimeout,
     Promise,
     navigator: {},
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
   };
   context.globalThis = context;
   vm.createContext(context);
   vm.runInContext(logicCode, context);
-  vm.runInContext("window.TravelBotLogic = TravelBotLogic;", context);
+  window.TravelBotLogic = context.TravelBotLogic;
   vm.runInContext(code, context);
   async function fire() {
     const fns = docListeners.DOMContentLoaded || [];
     await Promise.all(fns.map((fn) => fn()));
     await flush(0);
   }
-  return { elements, window, historyCalls, storage, fire };
+  function runTimers() {
+    const pending = timers.filter((timer) => !timer.cleared);
+    timers = [];
+    pending.forEach((timer) => timer.fn());
+  }
+  function pendingTimerCount() {
+    return timers.filter((timer) => !timer.cleared).length;
+  }
+  return {
+    elements, window, historyCalls, storage, fire, runTimers,
+    pendingTimerCount, document,
+  };
 }
 
+function bootstrapFetch(calls, savedBodies, options) {
+  const opts = options || {};
+  let getCount = 0;
+  return async function fetchImpl(url, init) {
+    const method = (init && init.method) || "GET";
+    const headers = (init && init.headers) || {};
+    const body = init && init.body !== undefined ? JSON.parse(init.body) : undefined;
+    calls.push({ url, method, headers, body });
+    if (url === "/api/line-web/token/exchange") {
+      return { ok: true, status: 200, json: async () => ({ token: "long-token" }) };
+    }
+    if (url === "/api/line-web/settings" && method === "GET") {
+      getCount += 1;
+      if (opts.getImpl) return opts.getImpl(getCount);
+      return { ok: true, status: 200, json: async () => settingsData() };
+    }
+    if (url === "/api/line-web/settings" && method === "PUT") {
+      savedBodies.push(body);
+      if (opts.putImpl) return opts.putImpl(body);
+      const notify = body.notify.enabled
+        ? { enabled: true, time: body.notify.time }
+        : { enabled: false, time: null };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => settingsData({
+          destination: body.destination,
+          date_start: body.date_start,
+          date_end: body.date_end,
+          airlines: body.airlines,
+          notify,
+        }),
+      };
+    }
+    if (url === "/api/line-web/query") {
+      if (opts.queryImpl) return opts.queryImpl();
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: "results",
+          offers: [{
+            origin: "TPE",
+            destination: "FUK",
+            departure_date: "2026-12-24",
+            return_date: "2026-12-31",
+            departure_time: "08:30:00",
+            arrival_time: "12:00:00",
+            duration_minutes: 210,
+            total_price_twd: 16780,
+            booking_url: "https://www.google.com/travel/flights/search?x=1",
+            source: "Google Flights（fast-flights）",
+            queried_at: "2026-12-23T09:00:00+08:00",
+            airline: "台灣虎航",
+            airline_code: "IT",
+          }],
+          failed_dates: [],
+        }),
+      };
+    }
+    throw new Error("unexpected request " + method + " " + url);
+  };
+}
+"""
+
+
+class WebSettingsJsTests(unittest.TestCase):
+    """Node DOM-stub checks for the draft/apply/revert/toast settings page."""
+
+    def _run(self, script: str) -> None:
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is required for JS settings tests")
+        result = subprocess.run(
+            [node, "-e", HARNESS + script, str(SETTINGS_JS), str(LOGIC_JS)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+    def test_bootstrap_exchange_auth_errors_and_rendering(self) -> None:
+        self._run(r"""
 (async () => {
-  // 1) Network failure during exchange keeps the short-token fragment and shows a retryable error.
+  // Missing token: channel-neutral auth error, no request.
+  {
+    let called = false;
+    const env = makeEnv(async () => { called = true; throw new Error("no"); });
+    await env.fire();
+    assert.strictEqual(called, false);
+    assert.strictEqual(env.elements.authError.hidden, false);
+    assert.strictEqual(env.elements.app.hidden, true);
+    assert.match(env.elements.authErrorMessage.textContent, /聊天室/);
+    assert.doesNotMatch(env.elements.authErrorMessage.textContent, /LINE/);
+  }
+
+  // Network failure during exchange keeps fragment and shows retry message.
   {
     const env = makeEnv(
       async () => { throw new Error("offline"); },
@@ -169,90 +341,457 @@ function makeEnv(fetchImpl, options) {
     assert.match(env.elements.authErrorMessage.textContent, /無法連線/);
   }
 
-  // 2) Successful bootstrap: exchange clears hash, stores long token, renders settings.
-  // 3) Invalid destination input is reverted to the current effective destination.
-  // 4) A pending date save settles before "立即查詢" sends the query request.
+  // Reused/expired short token without stored long token: neutral message.
+  {
+    const env = makeEnv(
+      async () => ({ ok: false, status: 401, json: async () => ({ error: "invalid_token" }) }),
+      { hash: "#token=used-token" }
+    );
+    await env.fire();
+    assert.strictEqual(env.elements.authError.hidden, false);
+    assert.match(env.elements.authErrorMessage.textContent, /聊天室/);
+    assert.doesNotMatch(env.elements.authErrorMessage.textContent, /LINE/);
+  }
+
+  // Successful bootstrap exchanges, clears hash, renders all server values.
   {
     const calls = [];
-    let resolveSave;
-    const saveResponse = new Promise((resolve) => { resolveSave = resolve; });
-    const fetchImpl = async (url, init) => {
-      const method = (init && init.method) || "GET";
-      calls.push({ url, method, headers: (init && init.headers) || {} });
-      if (url === "/api/line-web/token/exchange") {
-        return { ok: true, status: 200, json: async () => ({ token: "long-token" }) };
-      }
-      if (url === "/api/line-web/settings" && method === "GET") {
-        return { ok: true, status: 200, json: async () => settingsData() };
-      }
-      if (url === "/api/line-web/settings/dates") {
-        return saveResponse.then(() => ({
-          ok: true,
-          status: 200,
-          json: async () => settingsData({ date_start: "2026-12-25" }),
-        }));
-      }
-      if (url === "/api/line-web/query") {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            status: "no_results",
-            offers: [],
-            failed_dates: [],
-            message: "查無符合條件的機票。",
-          }),
-        };
-      }
-      throw new Error("unexpected request " + method + " " + url);
-    };
-    const env = makeEnv(fetchImpl, { hash: "#token=short-token" });
+    const savedBodies = [];
+    const env = makeEnv(bootstrapFetch(calls, savedBodies), {
+      hash: "#token=short-token",
+    });
     await env.fire();
     assert.strictEqual(env.historyCalls.length, 1);
     assert.strictEqual(env.window.location.hash, "");
     assert.strictEqual(
-      env.storage.getItem("travelbot.lineWeb.longToken"),
-      "long-token"
+      env.storage.getItem("travelbot.lineWeb.longToken"), "long-token"
     );
     assert.strictEqual(env.elements.app.hidden, false);
     assert.strictEqual(env.elements.bootStatus.hidden, true);
     assert.strictEqual(env.elements.destinationInput.value, "FUK");
-    assert.ok(
-      calls.every(
-        (call) => call.headers["ngrok-skip-browser-warning"] === "1"
-      ),
-      "every settings request must bypass the ngrok browser warning"
-    );
+    assert.strictEqual(env.elements.startDate.value, "2026-12-24");
+    assert.strictEqual(env.elements.endDate.value, "2026-12-31");
+    assert.strictEqual(env.elements.startDate.min, "2026-12-23");
+    assert.strictEqual(env.elements.endDate.min, "2026-12-24");
+    assert.strictEqual(env.elements.startDate.max, "");
+    assert.strictEqual(env.elements.endDate.max, "");
+    assert.strictEqual(env.elements.notifyEnabled.checked, false);
+    assert.strictEqual(env.elements.notifyTime.value, "");
+    assert.match(env.elements.routeSummary.textContent, /TPE ⇄ FUK/);
+    const chipTexts = env.elements.airlineSelection.children.map((c) => c.textContent);
+    assert.ok(chipTexts.includes("中華航空（CI）"));
+    assert.ok(chipTexts.includes("長榮航空（BR）"));
+    assert.strictEqual(calls.length, 2);
+    assert.ok(calls.every(
+      (call) => call.headers["ngrok-skip-browser-warning"] === "1"
+    ));
+  }
 
-    env.elements.destinationInput.value = "XX";
-    env.elements.destinationApply.click();
-    assert.match(env.elements.errorBanner.textContent, /目的地需為 3 碼/);
-    assert.strictEqual(env.elements.destinationInput.value, "FUK");
-
-    env.elements.startDate.value = "2026-12-25";
-    (env.elements.startDate.listeners.change || []).forEach((fn) => fn({}));
-    await flush(0);
-    assert.ok(calls.some((call) => call.url === "/api/line-web/settings/dates"));
-    env.elements.queryButton.click();
-    await flush(0);
-    assert.strictEqual(
-      calls.filter((call) => call.url === "/api/line-web/query").length,
-      0,
-      "query must wait for the pending date save"
+  // Stored token valid, but GET 401: clears stored token and shows neutral error.
+  {
+    const env = makeEnv(
+      async () => ({ ok: false, status: 401, json: async () => ({ error: "unauthorized" }) }),
+      { stored: "old-token" }
     );
-    resolveSave();
-    await flush(10);
-    const queryIndex = calls.findIndex((call) => call.url === "/api/line-web/query");
-    const saveIndex = calls.findIndex((call) => call.url === "/api/line-web/settings/dates");
-    assert.ok(saveIndex >= 0 && queryIndex > saveIndex);
-    assert.strictEqual(env.elements.queryStatus.textContent, "查無符合條件的機票。");
-    assert.strictEqual(env.elements.queryButton.disabled, false);
+    await env.fire();
+    assert.strictEqual(env.storage.getItem("travelbot.lineWeb.longToken"), null);
+    assert.strictEqual(env.elements.authError.hidden, false);
+    assert.match(env.elements.authErrorMessage.textContent, /聊天室/);
+    assert.doesNotMatch(env.elements.authErrorMessage.textContent, /LINE/);
   }
   console.log("OK");
-})().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
+    def test_draft_edit_whole_form_apply_and_toast_dismiss(self) -> None:
+        self._run(r"""
+(async () => {
+  const calls = [];
+  const savedBodies = [];
+  const env = makeEnv(bootstrapFetch(calls, savedBodies), {
+    hash: "#token=short-token",
+  });
+  await env.fire();
+  assert.strictEqual(calls.length, 2);
+
+  // Edits are draft-only: no API request is sent.
+  env.elements.destinationInput.value = " kix ";
+  env.elements.startDate.value = "2028-01-01";
+  fireEvent(env.elements.startDate, "change");
+  assert.strictEqual(env.elements.endDate.value, "2028-01-01");
+  assert.strictEqual(env.elements.endDate.min, "2028-01-01");
+  env.elements.endDate.value = "2030-01-01";
+  fireEvent(env.elements.endDate, "change");
+
+  // Airline multi-select dropdown: search, toggle, add custom code.
+  fireEvent(env.elements.airlineSearchInput, "focus");
+  assert.strictEqual(env.elements.airlineList.hidden, false);
+  assert.strictEqual(env.elements.airlineSearchInput.attrs["aria-expanded"], "true");
+  env.elements.airlineSearchInput.value = "長榮";
+  fireEvent(env.elements.airlineSearchInput, "input");
+  assert.strictEqual(buttons(env.elements.airlineList).length, 1);
+  assert.match(buttons(env.elements.airlineList)[0].textContent, /長榮航空（BR）/);
+  buttons(env.elements.airlineList)[0].click();
+  let chips = env.elements.airlineSelection.children.map((c) => c.textContent);
+  assert.ok(!chips.some((text) => text.includes("BR")));
+  env.elements.airlineSearchInput.value = "";
+  fireEvent(env.elements.airlineSearchInput, "input");
+  const brButton = findButton(env.elements.airlineList, "長榮航空（BR）");
+  brButton.click();
+  chips = env.elements.airlineSelection.children.map((c) => c.textContent);
+  assert.ok(chips.some((text) => text.includes("BR")));
+
+  env.elements.addAirlineInput.value = " zz ";
+  env.elements.addAirlineButton.click();
+  assert.strictEqual(env.elements.addAirlineInput.value, "");
+  chips = env.elements.airlineSelection.children.map((c) => c.textContent);
+  assert.ok(chips.includes("ZZ"));
+
+  env.elements.notifyEnabled.checked = true;
+  env.elements.notifyTime.value = " 10:30 ";
+  assert.strictEqual(calls.length, 2, "draft edits must not save");
+
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 1);
+  assert.deepStrictEqual(savedBodies[0], {
+    destination: "KIX",
+    date_start: "2028-01-01",
+    date_end: "2030-01-01",
+    airlines: ["BR", "CI", "CX", "IT", "JL", "JX", "ZZ"],
+    notify: { enabled: true, time: "10:30" },
+  });
+  const putCall = calls.find((call) => call.method === "PUT");
+  assert.ok(putCall);
+  assert.strictEqual(putCall.url, "/api/line-web/settings");
+  assert.strictEqual(putCall.headers.Authorization, "Bearer long-token");
+  assert.strictEqual(env.elements.destinationInput.value, "KIX");
+  assert.strictEqual(env.elements.startDate.value, "2028-01-01");
+  assert.strictEqual(env.elements.endDate.value, "2030-01-01");
+  assert.strictEqual(env.elements.notifyEnabled.checked, true);
+  assert.strictEqual(env.elements.notifyTime.value, "10:30");
+  assert.ok(
+    env.elements.airlineSelection.children.some((c) => c.textContent === "ZZ")
+  );
+  assert.strictEqual(env.elements.toastSuccess.classList.contains("is-visible"), true);
+  assert.strictEqual(env.elements.toastSuccess.textContent, "設定已套用。");
+  assert.strictEqual(env.elements.applySettingsButton.disabled, false);
+  assert.strictEqual(env.elements.revertSettingsButton.disabled, false);
+  assert.strictEqual(focusCalls, 0);
+
+  env.runTimers();
+  assert.strictEqual(env.elements.toastSuccess.classList.contains("is-visible"), false);
+  assert.strictEqual(env.elements.toastSuccess.textContent, "");
+  assert.strictEqual(focusCalls, 0);
+  console.log("OK");
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
+    def test_apply_validation_server_failure_and_pending_guard(self) -> None:
+        self._run(r"""
+(async () => {
+  let putImpl = null;
+  const calls = [];
+  const savedBodies = [];
+  const env = makeEnv(
+    bootstrapFetch(calls, savedBodies, {
+      putImpl: async (body) => putImpl(body),
+    }),
+    { stored: "long-token" }
+  );
+  await env.fire();
+  const initialCalls = calls.length;
+  env.elements.notifyEnabled.checked = true;
+  env.elements.notifyTime.value = "10:30";
+
+  // Invalid destination: no request, error toast, all draft preserved.
+  env.elements.destinationInput.value = "XX";
+  env.elements.addAirlineInput.value = "zz";
+  env.elements.addAirlineButton.click();
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(calls.length, initialCalls);
+  assert.match(env.elements.toastError.textContent, /目的地需為 3 碼/);
+  assert.strictEqual(env.elements.toastError.classList.contains("is-visible"), true);
+  assert.strictEqual(env.elements.destinationInput.value, "XX");
+  assert.ok(
+    env.elements.airlineSelection.children.some((c) => c.textContent === "ZZ")
+  );
+
+  // Invalid notify time while enabled.
+  env.elements.destinationInput.value = "KIX";
+  env.elements.notifyTime.value = "9:00";
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(calls.length, initialCalls);
+  assert.match(env.elements.toastError.textContent, /時間格式需為 HH:MM/);
+
+  // Invalid dates client-side.
+  env.elements.notifyTime.value = "10:30";
+  env.elements.startDate.value = "2027-03-10";
+  env.elements.endDate.value = "2027-03-09";
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(calls.length, initialCalls);
+  assert.match(env.elements.toastError.textContent, /出發日不得晚於回程日/);
+
+  env.elements.startDate.value = "2026-12-22";
+  env.elements.endDate.value = "2026-12-25";
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(calls.length, initialCalls);
+  assert.match(env.elements.toastError.textContent, /出發日不得早於今天/);
+
+  // Server validation error (400) and 500/network keep draft.
+  env.elements.startDate.value = "2026-12-24";
+  env.elements.endDate.value = "2026-12-31";
+  putImpl = async () => ({
+    ok: false,
+    status: 400,
+    json: async () => ({
+      error: "invalid_request",
+      field: "destination",
+      message: "伺服器拒絕此設定",
+    }),
+  });
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 1);
+  assert.match(env.elements.toastError.textContent, /伺服器拒絕此設定/);
+  assert.strictEqual(env.elements.destinationInput.value, "KIX");
+  assert.strictEqual(env.elements.applySettingsButton.disabled, false);
+
+  putImpl = async () => ({ ok: false, status: 500, json: async () => ({ error: "internal_error" }) });
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.match(env.elements.toastError.textContent, /套用失敗/);
+  assert.strictEqual(savedBodies.length, 2);
+
+  putImpl = async () => { throw new Error("offline"); };
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.match(env.elements.toastError.textContent, /套用失敗/);
+  assert.strictEqual(savedBodies.length, 3);
+
+  // Pending apply disables buttons and prevents duplicate PUTs.
+  let resolveApply;
+  putImpl = (body) => new Promise((resolve) => {
+    resolveApply = resolve;
+  });
+  env.elements.applySettingsButton.click();
+  env.elements.applySettingsButton.click();
+  await flush(0);
+  assert.strictEqual(savedBodies.length, 4);
+  assert.strictEqual(env.elements.applySettingsButton.disabled, true);
+  assert.strictEqual(env.elements.revertSettingsButton.disabled, true);
+  resolveApply({
+    ok: true,
+    status: 200,
+    json: async () => settingsData({
+      destination: "KIX",
+      date_start: "2026-12-24",
+      date_end: "2026-12-31",
+      airlines: ["BR", "CI", "CX", "IT", "JL", "JX", "ZZ"],
+      notify: { enabled: true, time: "10:30" },
+    }),
+  });
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 4);
+  assert.strictEqual(env.elements.applySettingsButton.disabled, false);
+  assert.strictEqual(env.elements.toastSuccess.textContent, "設定已套用。");
+
+  // Separate error toast was not overwritten by the success toast.
+  assert.strictEqual(env.elements.toastError.classList.contains("is-visible"), true);
+  env.runTimers();
+  assert.strictEqual(env.elements.toastSuccess.classList.contains("is-visible"), false);
+  assert.strictEqual(env.elements.toastError.classList.contains("is-visible"), false);
+  assert.strictEqual(focusCalls, 0);
+  console.log("OK");
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
+    def test_revert_reloads_server_and_query_requires_no_draft(self) -> None:
+        self._run(r"""
+(async () => {
+  const calls = [];
+  const savedBodies = [];
+  let getImpl = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => settingsData(),
+  });
+  const env = makeEnv(
+    bootstrapFetch(calls, savedBodies, { getImpl: async (count) => getImpl(count) }),
+    { stored: "long-token" }
+  );
+  await env.fire();
+  assert.strictEqual(calls.length, 1);
+
+  env.elements.destinationInput.value = "KIX";
+  env.elements.notifyEnabled.checked = true;
+  env.elements.notifyTime.value = "10:30";
+
+  // Revert re-fetches current server values (even if changed elsewhere).
+  getImpl = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => settingsData({
+      destination: "NRT",
+      date_start: "2027-01-05",
+      date_end: "2027-01-12",
+      airlines: ["CI", "JL"],
+      notify: { enabled: true, time: "08:00" },
+    }),
+  });
+  env.elements.revertSettingsButton.click();
+  await flush(10);
+  assert.strictEqual(calls.length, 2);
+  assert.strictEqual(calls[1].method, "GET");
+  assert.strictEqual(env.elements.destinationInput.value, "NRT");
+  assert.strictEqual(env.elements.startDate.value, "2027-01-05");
+  assert.strictEqual(env.elements.endDate.value, "2027-01-12");
+  assert.strictEqual(env.elements.notifyEnabled.checked, true);
+  assert.strictEqual(env.elements.notifyTime.value, "08:00");
+  const chips = env.elements.airlineSelection.children.map((c) => c.textContent);
+  assert.deepStrictEqual(chips, ["中華航空（CI）", "日本航空（JL）"]);
+  assert.strictEqual(env.elements.toastSuccess.textContent, "已還原為目前儲存的設定。");
+  assert.strictEqual(savedBodies.length, 0);
+  env.runTimers();
+
+  // Dirty draft blocks immediate query without any query request.
+  env.elements.destinationInput.value = "KIX";
+  env.elements.queryButton.click();
+  await flush(10);
+  assert.ok(!calls.some((call) => call.url === "/api/line-web/query"));
+  assert.match(env.elements.toastError.textContent, /尚未套用/);
+  assert.strictEqual(env.elements.queryStatus.textContent, "");
+
+  // Revert failure keeps draft and shows error toast.
+  getImpl = async () => { throw new Error("offline"); };
+  env.elements.revertSettingsButton.click();
+  await flush(10);
+  assert.match(env.elements.toastError.textContent, /無法取得目前設定/);
+  assert.strictEqual(env.elements.destinationInput.value, "KIX");
+
+  // Successful revert then query uses saved settings; status stays in results area.
+  getImpl = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => settingsData({ destination: "FUK" }),
+  });
+  env.elements.revertSettingsButton.click();
+  await flush(10);
+  env.runTimers();
+  env.elements.queryButton.click();
+  await flush(10);
+  assert.ok(calls.some((call) => call.url === "/api/line-web/query" && call.method === "POST"));
+  assert.strictEqual(env.elements.queryStatus.textContent, "共 1 筆結果");
+  assert.strictEqual(env.elements.resultsList.children.length, 1);
+  assert.strictEqual(env.elements.toastSuccess.classList.contains("is-visible"), false);
+  assert.strictEqual(env.elements.toastSuccess.textContent, "");
+  assert.doesNotMatch(env.elements.toastError.textContent, /共 1 筆/);
+  console.log("OK");
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
+    def test_airlines_multiselect_dates_and_disabled_notify(self) -> None:
+        self._run(r"""
+(async () => {
+  const calls = [];
+  const savedBodies = [];
+  const env = makeEnv(bootstrapFetch(calls, savedBodies), {
+    stored: "long-token",
+  });
+  await env.fire();
+  const initialCalls = calls.length;
+
+  // Destination combobox search/select only updates the draft.
+  fireEvent(env.elements.destinationInput, "focus");
+  assert.strictEqual(env.elements.destinationList.hidden, false);
+  env.elements.destinationInput.value = "關西";
+  fireEvent(env.elements.destinationInput, "input");
+  const destinationButtons = buttons(env.elements.destinationList);
+  assert.strictEqual(destinationButtons.length, 1);
+  assert.match(destinationButtons[0].textContent, /KIX/);
+  destinationButtons[0].click();
+  assert.strictEqual(env.elements.destinationInput.value, "KIX");
+  assert.strictEqual(env.elements.destinationList.hidden, true);
+  assert.strictEqual(calls.length, initialCalls);
+  env.elements.destinationInput.value = "FUK";
+
+  // Search filters and toggles do not save until Apply.
+  fireEvent(env.elements.airlineSearchInput, "focus");
+  env.elements.airlineSearchInput.value = "中華";
+  fireEvent(env.elements.airlineSearchInput, "input");
+  assert.strictEqual(buttons(env.elements.airlineList).length, 1);
+  buttons(env.elements.airlineList)[0].click();
+  assert.ok(!env.elements.airlineSelection.children.some(
+    (c) => c.textContent.includes("CI")
+  ));
+  env.elements.airlineSearchInput.value = "";
+  fireEvent(env.elements.airlineSearchInput, "input");
+  assert.strictEqual(calls.length, initialCalls);
+
+  // Remove down to the last airline; trying to remove the last shows error.
+  while (env.elements.airlineSelection.children.length > 1) {
+    const selected = findButton(env.elements.airlineList, "✓");
+    selected.click();
+  }
+  assert.strictEqual(env.elements.airlineSelection.children.length, 1);
+  findButton(env.elements.airlineList, "✓").click();
+  assert.strictEqual(env.elements.airlineSelection.children.length, 1);
+  assert.match(env.elements.toastError.textContent, /至少需保留 1 家航空公司/);
+
+  // Invalid and duplicate custom airline codes.
+  env.elements.addAirlineInput.value = "c";
+  env.elements.addAirlineButton.click();
+  assert.match(env.elements.toastError.textContent, /2 碼英數/);
+  env.elements.addAirlineInput.value = " 9c ";
+  env.elements.addAirlineButton.click();
+  let chips = env.elements.airlineSelection.children.map((c) => c.textContent);
+  assert.ok(chips.includes("9C"));
+  env.elements.addAirlineInput.value = "9c";
+  env.elements.addAirlineButton.click();
+  assert.match(env.elements.toastError.textContent, /已在清單中/);
+  assert.strictEqual(calls.length, initialCalls);
+  env.runTimers();
+
+  // Dates: start later than end auto-adjusts; no upper caps.
+  env.elements.startDate.value = "2027-06-01";
+  fireEvent(env.elements.startDate, "change");
+  assert.strictEqual(env.elements.endDate.value, "2027-06-01");
+  assert.strictEqual(env.elements.endDate.min, "2027-06-01");
+  env.elements.endDate.value = "2030-01-01";
+  fireEvent(env.elements.endDate, "change");
+  assert.strictEqual(calls.length, initialCalls);
+
+  // Disabled notify ignores invalid time; far-future dates and custom airline apply.
+  env.elements.notifyEnabled.checked = false;
+  env.elements.notifyTime.value = "ab:cd";
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 1);
+  assert.deepStrictEqual(savedBodies[0].notify, { enabled: false });
+  assert.strictEqual(savedBodies[0].date_start, "2027-06-01");
+  assert.strictEqual(savedBodies[0].date_end, "2030-01-01");
+  assert.ok(savedBodies[0].airlines.includes("9C"));
+  assert.strictEqual(env.elements.notifyTime.value, "");
+  assert.strictEqual(env.elements.toastSuccess.textContent, "設定已套用。");
+  env.runTimers();
+
+  // Blank return date: start change keeps it blank; Apply shows validation error.
+  env.elements.endDate.value = "";
+  fireEvent(env.elements.endDate, "change");
+  env.elements.startDate.value = "2027-07-01";
+  fireEvent(env.elements.startDate, "change");
+  assert.strictEqual(env.elements.endDate.value, "");
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 1);
+  assert.match(env.elements.toastError.textContent, /日期格式需為 YYYY-MM-DD/);
+  assert.strictEqual(env.elements.endDate.value, "");
+  console.log("OK");
+})().catch((error) => { console.error(error); process.exit(1); });
 """)
 
 

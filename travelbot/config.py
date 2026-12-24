@@ -119,7 +119,7 @@ def load_settings(
             "round-trip date pair (departure date_start and return date_end) "
             "configured by origin, destination and airlines, with dynamic "
             "default dates computed from today, and daily push is configured "
-            "per user with /notify."
+            "per user on the settings web page."
         )
 
     root = path.parent

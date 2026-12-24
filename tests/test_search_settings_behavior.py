@@ -198,34 +198,75 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(settings.json()["destination"], "FUK")
         self.assertIn("FUK", [a["code"] for a in settings.json()["airports"]])
 
-        destination = await client.put(
-            "/api/line-web/settings/destination",
+        invalid = await client.put(
+            "/api/line-web/settings",
             headers=auth,
-            json={"destination": "kix"},
+            json={
+                "destination": "kix",
+                "date_start": "2027-02-08",
+                "date_end": "2027-02-14",
+                "airlines": ["ci", "br"],
+                "notify": {"enabled": True, "time": "9:00"},
+            },
         )
-        self.assertEqual(destination.status_code, 200)
-        dates = await client.put(
-            "/api/line-web/settings/dates",
-            headers=auth,
-            json={"date_start": "2027-02-08", "date_end": "2027-02-14"},
-        )
-        self.assertEqual(dates.status_code, 200)
-        airlines = await client.put(
-            "/api/line-web/settings/airlines",
-            headers=auth,
-            json={"airlines": ["ci", "br"]},
-        )
-        self.assertEqual(airlines.status_code, 200)
-        self.assertEqual(airlines.json()["airlines"], ["BR", "CI"])
-        notify = await client.put(
-            "/api/line-web/notify",
-            headers=auth,
-            json={"enabled": True, "time": "10:30"},
-        )
-        self.assertEqual(notify.status_code, 200)
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(invalid.json()["field"], "time")
+        unchanged = await client.get("/api/line-web/settings", headers=auth)
+        self.assertEqual(unchanged.json()["destination"], "FUK")
         self.assertEqual(
-            notify.json()["notify"], {"enabled": True, "time": "10:30"}
+            unchanged.json()["notify"], {"enabled": False, "time": None}
         )
+
+        applied = await client.put(
+            "/api/line-web/settings",
+            headers=auth,
+            json={
+                "destination": "kix",
+                "date_start": "2027-02-08",
+                "date_end": "2027-02-14",
+                "airlines": ["ci", "br"],
+                "notify": {"enabled": True, "time": "10:30"},
+            },
+        )
+        self.assertEqual(applied.status_code, 200, applied.text)
+        self.assertEqual(applied.json()["destination"], "KIX")
+        self.assertEqual(applied.json()["airlines"], ["BR", "CI"])
+        self.assertEqual(
+            applied.json()["notify"], {"enabled": True, "time": "10:30"}
+        )
+
+        # Telegram user shares the same page API with a telegram:<chat id> token.
+        telegram_url = app.state.service.telegram_settings_url("777")
+        self.assertTrue(
+            telegram_url.startswith(
+                "https://line-settings.example.test/line/settings#token="
+            )
+        )
+        tg_short = telegram_url.split("#token=", 1)[1]
+        tg_exchange = await client.post(
+            "/api/line-web/token/exchange", json={"token": tg_short}
+        )
+        self.assertEqual(tg_exchange.status_code, 200)
+        tg_token = tg_exchange.json()["token"]
+        tg_auth = {"Authorization": f"Bearer {tg_token}"}
+        tg_before = await client.get("/api/line-web/settings", headers=tg_auth)
+        self.assertEqual(tg_before.status_code, 200)
+        self.assertEqual(tg_before.json()["destination"], "FUK")
+        tg_applied = await client.put(
+            "/api/line-web/settings",
+            headers=tg_auth,
+            json={
+                "destination": "NRT",
+                "date_start": "2027-03-01",
+                "date_end": "2027-03-09",
+                "airlines": ["jl"],
+                "notify": {"enabled": False},
+            },
+        )
+        self.assertEqual(tg_applied.status_code, 200, tg_applied.text)
+        line_still = await client.get("/api/line-web/settings", headers=auth)
+        self.assertEqual(line_still.json()["destination"], "KIX")
+        self.assertEqual(line_still.json()["notify"]["enabled"], True)
 
         query = await client.post("/api/line-web/query", headers=auth)
         self.assertEqual(query.status_code, 200)
@@ -283,6 +324,16 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
             NOW.date(),
         )
 
+        tg_persisted = await client2.get(
+            "/api/line-web/settings", headers=tg_auth
+        )
+        self.assertEqual(tg_persisted.status_code, 200)
+        self.assertEqual(tg_persisted.json()["destination"], "NRT")
+        self.assertEqual(tg_persisted.json()["date_start"], "2027-03-01")
+        self.assertEqual(tg_persisted.json()["airlines"], ["JL"])
+
+        # The settings page no longer calls reset, but the legacy endpoint is
+        # still authenticated and isolated per user.
         reset = await client2.post("/api/line-web/reset", headers=auth)
         self.assertEqual(reset.status_code, 200)
         self.assertEqual(reset.json()["destination"], "FUK")
@@ -291,6 +342,10 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
             app2.state.store.get_user_search_settings("line:U-a").destination,
             None,
         )
+        tg_after_line_reset = await client2.get(
+            "/api/line-web/settings", headers=tg_auth
+        )
+        self.assertEqual(tg_after_line_reset.json()["destination"], "NRT")
         self.assertEqual(verify_signature(b"{}", "", "secret"), False)
 
 

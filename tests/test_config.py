@@ -173,7 +173,7 @@ class SettingsTests(unittest.TestCase):
                     )
                 message = str(raised.exception)
                 self.assertIn("no longer supported", message)
-                self.assertIn("/notify", message)
+                self.assertIn("settings web page", message)
 
     def test_daily_search_limit_defaults_to_ten_and_accepts_bounds(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

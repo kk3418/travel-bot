@@ -4,48 +4,25 @@
   const Logic = window.TravelBotLogic;
   const STORAGE_KEY = "travelbot.lineWeb.longToken";
   const AUTH_EXPIRED_MESSAGE =
-    "連結已失效或已使用，請回到 LINE 點選最新訊息上的「設定」按鈕（桌面版可輸入 /help）。";
+    "連結已失效或已使用，請回到聊天室點選最新訊息上的「設定」或「開啟設定」按鈕重新開啟。";
   const AUTH_MISSING_MESSAGE =
-    "請從 LINE 訊息中的「設定」按鈕開啟此頁（桌面版可輸入 /help）。";
+    "請從聊天室訊息中的「設定」或「開啟設定」按鈕開啟此頁。";
   const AUTH_RETRY_MESSAGE =
     "目前無法連線至伺服器，請稍後重新整理此頁再試。";
+  const TOAST_SUCCESS_MS = 3500;
+  const TOAST_ERROR_MS = 5000;
 
   let memoryToken = null;
   let activeToken = null;
   let state = null;
   let queryInFlight = false;
-  let pendingSaves = new Set();
-  let saveQueue = Promise.resolve();
+  let applyInFlight = false;
+  let revertInFlight = false;
+  let draftAirlines = [];
+  let airlineSearchQuery = "";
+  const toastTimers = { success: null, error: null };
 
   const elements = {};
-
-  function runSave(task) {
-    const next = saveQueue.then(task, task);
-    saveQueue = next.then(
-      function () {},
-      function () {}
-    );
-    let tracked;
-    tracked = next.then(
-      function (value) {
-        pendingSaves.delete(tracked);
-        return value;
-      },
-      function () {
-        pendingSaves.delete(tracked);
-        showError("儲存失敗，請稍後再試。");
-        return undefined;
-      }
-    );
-    pendingSaves.add(tracked);
-    return tracked;
-  }
-
-  async function waitForPendingSaves() {
-    while (pendingSaves.size > 0) {
-      await Promise.allSettled(Array.from(pendingSaves));
-    }
-  }
 
   function byId(id) {
     return document.getElementById(id);
@@ -57,22 +34,25 @@
       "app",
       "authError",
       "authErrorMessage",
+      "toastSuccess",
+      "toastError",
       "routeSummary",
-      "errorBanner",
-      "statusBanner",
+      "settingsForm",
       "destinationCombo",
       "destinationInput",
-      "destinationApply",
       "destinationList",
       "startDate",
       "endDate",
+      "airlineSelection",
+      "airlineCombo",
+      "airlineSearchInput",
       "airlineList",
       "addAirlineInput",
       "addAirlineButton",
-      "resetAirlinesButton",
-      "resetSettingsButton",
       "notifyEnabled",
       "notifyTime",
+      "applySettingsButton",
+      "revertSettingsButton",
       "queryButton",
       "queryStatus",
       "resultsList",
@@ -177,18 +157,23 @@
     elements.bootStatus.hidden = true;
   }
 
-  function showError(message) {
-    elements.errorBanner.textContent = message;
-    elements.errorBanner.hidden = false;
-  }
-
-  function clearError() {
-    elements.errorBanner.textContent = "";
-    elements.errorBanner.hidden = true;
-  }
-
-  function showStatus(message) {
-    elements.statusBanner.textContent = message || "";
+  function showToast(kind, message) {
+    const element =
+      kind === "error" ? elements.toastError : elements.toastSuccess;
+    if (!element) return;
+    element.textContent = message;
+    element.classList.add("is-visible");
+    if (toastTimers[kind] !== null) {
+      window.clearTimeout(toastTimers[kind]);
+    }
+    toastTimers[kind] = window.setTimeout(
+      function () {
+        element.classList.remove("is-visible");
+        element.textContent = "";
+        toastTimers[kind] = null;
+      },
+      kind === "error" ? TOAST_ERROR_MS : TOAST_SUCCESS_MS
+    );
   }
 
   function errorMessage(data, fallback) {
@@ -216,6 +201,8 @@
 
   function normalizeSettings(data) {
     const bounds = data && data.date_bounds ? data.date_bounds : {};
+    const notify = data && data.notify ? data.notify : {};
+    const enabled = notify.enabled === true;
     return {
       origin: String(data.origin || ""),
       destination: String(data.destination || ""),
@@ -224,19 +211,11 @@
       airlines: Array.isArray(data.airlines)
         ? data.airlines.map(String)
         : [],
-      notifyEnabled: Boolean(
-        data.notify && data.notify.enabled === true
-      ),
+      notifyEnabled: enabled,
       notifyTime:
-        data.notify && typeof data.notify.time === "string"
-          ? data.notify.time
-          : "",
+        enabled && typeof notify.time === "string" ? notify.time : "",
       today: String(data.today || ""),
       startMin: String(bounds.start_min || data.today || ""),
-      startMax: String(bounds.start_max || ""),
-      returnMaxOffsetDays: Number.isInteger(bounds.return_max_offset_days)
-        ? bounds.return_max_offset_days
-        : Logic.RETURN_MAX_OFFSET_DAYS,
       airports: Array.isArray(data.airports) ? data.airports : [],
       airlineCatalog: Array.isArray(data.airlines_catalog)
         ? data.airlines_catalog
@@ -246,18 +225,12 @@
 
   function applySettings(data) {
     state = normalizeSettings(data);
+    draftAirlines = state.airlines.slice().sort();
+    airlineSearchQuery = "";
+    elements.airlineSearchInput.value = "";
+    hideDestinationOptions();
+    hideAirlineOptions();
     renderAll();
-  }
-
-  async function reloadSettings() {
-    const result = await callApi("/api/line-web/settings", { method: "GET" });
-    if (result.authFailed) return false;
-    if (!result.ok || !result.data) {
-      showError(errorMessage(result.data, "無法載入設定，請稍後再試。"));
-      return false;
-    }
-    applySettings(result.data);
-    return true;
   }
 
   function renderAll() {
@@ -265,100 +238,37 @@
       "目前航線：" + state.origin + " ⇄ " + state.destination;
     elements.destinationInput.value = state.destination;
     renderDates();
-    renderAirlines();
+    renderAirlineSelection();
     renderNotify();
   }
 
-  function computeDateOptions(minIso, maxIso, selectedIso) {
-    const options = Logic.buildDateOptions(minIso, maxIso);
-    if (
-      selectedIso &&
-      options.indexOf(selectedIso) === -1 &&
-      Logic.parseIsoDate(selectedIso) !== null
-    ) {
-      options.push(selectedIso);
-      options.sort();
-    }
-    return options;
-  }
-
-  function fillSelect(select, options, selected) {
-    select.replaceChildren();
-    options.forEach(function (isoDate) {
-      const option = document.createElement("option");
-      option.value = isoDate;
-      option.textContent = isoDate;
-      select.appendChild(option);
-    });
-    if (options.indexOf(selected) !== -1) {
-      select.value = selected;
-    }
-  }
-
   function renderDates() {
-    const startMax = state.startMax || Logic.addDays(state.startMin, 180);
-    const startOptions = computeDateOptions(
-      state.startMin,
-      startMax,
-      state.dateStart
+    elements.startDate.value = state.dateStart;
+    elements.endDate.value = state.dateEnd;
+    syncDateConstraints();
+  }
+
+  function syncDateConstraints() {
+    const startMin = state.startMin || state.today || "";
+    elements.startDate.min = startMin;
+    const endMin = elements.startDate.value || startMin;
+    elements.endDate.min = endMin;
+  }
+
+  function onStartDateChange() {
+    const adjusted = Logic.adjustReturnDate(
+      elements.startDate.value,
+      elements.endDate.value
     );
-    fillSelect(elements.startDate, startOptions, state.dateStart);
-    renderReturnOptions();
-  }
-
-  function renderReturnOptions() {
-    const start = elements.startDate.value || state.dateStart;
-    const maxEnd = Logic.addDays(start, state.returnMaxOffsetDays);
-    const options = computeDateOptions(start, maxEnd, state.dateEnd);
-    fillSelect(elements.endDate, options, state.dateEnd);
-  }
-
-  async function saveDates(startIso, endIso) {
-    return runSave(async function () {
-      const result = await callApi("/api/line-web/settings/dates", {
-        method: "PUT",
-        body: { date_start: startIso, date_end: endIso },
-      });
-      if (result.authFailed) return;
-      if (!result.ok || !result.data) {
-        showError(errorMessage(result.data, "日期設定失敗，請稍後再試。"));
-        await reloadSettings();
-        return;
-      }
-      clearError();
-      applySettings(result.data);
-      showStatus("日期已儲存。");
-    });
-  }
-
-  async function saveDestination(rawValue) {
-    const code = String(rawValue || "").trim().toUpperCase();
-    if (!/^[A-Z]{3}$/.test(code)) {
-      showError("目的地需為 3 碼 IATA 機場代碼。");
-      elements.destinationInput.value = state.destination;
-      return;
+    if (adjusted !== elements.endDate.value) {
+      elements.endDate.value = adjusted;
     }
-    if (code === state.origin) {
-      showError("目的地不得與出發地相同（" + state.origin + "）。");
-      elements.destinationInput.value = state.destination;
-      return;
-    }
-    return runSave(async function () {
-      const result = await callApi("/api/line-web/settings/destination", {
-        method: "PUT",
-        body: { destination: code },
-      });
-      if (result.authFailed) return;
-      if (!result.ok || !result.data) {
-        showError(errorMessage(result.data, "目的地設定失敗，請稍後再試。"));
-        await reloadSettings();
-        return;
-      }
-      clearError();
-      hideDestinationOptions();
-      applySettings(result.data);
-      showStatus("目的地已儲存。");
-    });
+    syncDateConstraints();
+  }
+
+  function renderNotify() {
+    elements.notifyEnabled.checked = state.notifyEnabled;
+    elements.notifyTime.value = state.notifyTime || "";
   }
 
   function hideDestinationOptions() {
@@ -382,14 +292,17 @@
         button.type = "button";
         button.className = "option-button";
         button.setAttribute("role", "option");
+        button.setAttribute("aria-selected", "false");
         button.textContent =
           airport.code +
           " — " +
           (airport.zh || airport.en || "") +
-          (airport.en && airport.en !== airport.zh ? "（" + airport.en + "）" : "");
+          (airport.en && airport.en !== airport.zh
+            ? "（" + airport.en + "）"
+            : "");
         button.addEventListener("click", function () {
           elements.destinationInput.value = airport.code;
-          saveDestination(airport.code);
+          hideDestinationOptions();
         });
         item.appendChild(button);
         elements.destinationList.appendChild(item);
@@ -400,156 +313,242 @@
   }
 
   function selectableAirlineEntries() {
-    const catalog = state.airlineCatalog.slice();
-    const known = new Set(catalog.map(function (entry) { return entry.code; }));
-    const extra = state.airlines
-      .filter(function (code) { return !known.has(code); })
-      .sort()
-      .map(function (code) { return { code: code, zh: null, en: null }; });
-    return catalog.concat(extra);
+    return Logic.airlineEntries(
+      state.airlineCatalog,
+      state.airlines.concat(draftAirlines)
+    );
   }
 
-  function renderAirlines() {
-    const active = new Set(state.airlines);
-    elements.airlineList.replaceChildren();
-    selectableAirlineEntries().forEach(function (entry) {
-      const label = document.createElement("label");
-      const checkbox = document.createElement("input");
-      checkbox.type = "checkbox";
-      checkbox.value = entry.code;
-      checkbox.checked = active.has(entry.code);
-      checkbox.addEventListener("change", function () {
-        saveAirlinesFromCheckboxes();
-      });
-      const text = document.createElement("span");
-      text.textContent = Logic.formatAirlineLabel(entry);
-      label.appendChild(checkbox);
-      label.appendChild(text);
-      elements.airlineList.appendChild(label);
-    });
-  }
-
-  async function saveAirlines(codes) {
-    const unique = Array.from(new Set(codes));
-    if (!unique.length) {
-      showError("航空公司清單至少需包含 1 家航空公司。");
-      renderAirlines();
+  function renderAirlineSelection() {
+    elements.airlineSelection.replaceChildren();
+    if (!draftAirlines.length) {
+      const empty = document.createElement("p");
+      empty.className = "hint";
+      empty.textContent = "尚未選擇航空公司（至少需保留 1 家）。";
+      elements.airlineSelection.appendChild(empty);
       return;
     }
-    return runSave(async function () {
-      const result = await callApi("/api/line-web/settings/airlines", {
-        method: "PUT",
-        body: { airlines: unique },
-      });
-      if (result.authFailed) return;
-      if (!result.ok || !result.data) {
-        showError(errorMessage(result.data, "航空公司設定失敗，請稍後再試。"));
-        await reloadSettings();
-        return;
-      }
-      clearError();
-      applySettings(result.data);
-      showStatus("航空公司清單已儲存。");
+    const entries = selectableAirlineEntries();
+    const byCode = {};
+    entries.forEach(function (entry) {
+      byCode[entry.code] = entry;
+    });
+    draftAirlines.forEach(function (code) {
+      const chip = document.createElement("span");
+      chip.className = "airline-chip";
+      chip.textContent = Logic.formatAirlineLabel(
+        byCode[code] || { code: code, zh: null, en: null }
+      );
+      elements.airlineSelection.appendChild(chip);
     });
   }
 
-  function saveAirlinesFromCheckboxes() {
-    const codes = Array.from(
-      elements.airlineList.querySelectorAll("input[type=checkbox]:checked")
-    ).map(function (input) { return input.value; });
-    saveAirlines(codes);
+  function hideAirlineOptions() {
+    elements.airlineList.hidden = true;
+    elements.airlineList.replaceChildren();
+    elements.airlineSearchInput.setAttribute("aria-expanded", "false");
   }
 
-  async function resetAirlines() {
-    return runSave(async function () {
-      const result = await callApi("/api/line-web/settings/airlines/reset", {
-        method: "POST",
+  function renderAirlineList() {
+    const entries = Logic.filterAirlines(
+      selectableAirlineEntries(),
+      airlineSearchQuery
+    );
+    elements.airlineList.replaceChildren();
+    if (!entries.length) {
+      const empty = document.createElement("li");
+      empty.className = "hint";
+      empty.textContent = "找不到符合的航空公司，可於下方新增 2 碼代碼。";
+      elements.airlineList.appendChild(empty);
+    } else {
+      entries.forEach(function (entry) {
+        const selected = draftAirlines.indexOf(entry.code) !== -1;
+        const item = document.createElement("li");
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className =
+          "option-button" + (selected ? " option-selected" : "");
+        button.setAttribute("role", "option");
+        button.setAttribute("aria-selected", selected ? "true" : "false");
+        button.textContent =
+          (selected ? "✓ " : "") + Logic.formatAirlineLabel(entry);
+        button.addEventListener("click", function (event) {
+          if (event && typeof event.stopPropagation === "function") {
+            event.stopPropagation();
+          }
+          toggleAirline(entry.code);
+        });
+        item.appendChild(button);
+        elements.airlineList.appendChild(item);
       });
-      if (result.authFailed) return;
-      if (!result.ok || !result.data) {
-        showError(errorMessage(result.data, "航空公司重設失敗，請稍後再試。"));
-        await reloadSettings();
-        return;
+    }
+    elements.airlineList.hidden = false;
+    elements.airlineSearchInput.setAttribute("aria-expanded", "true");
+  }
+
+  function toggleAirline(code) {
+    const active = draftAirlines.indexOf(code) !== -1;
+    if (active && draftAirlines.length <= 1) {
+      showToast("error", "至少需保留 1 家航空公司。");
+      return;
+    }
+    if (active) {
+      draftAirlines = draftAirlines.filter(function (item) {
+        return item !== code;
+      });
+    } else {
+      draftAirlines = draftAirlines.concat([code]).sort();
+    }
+    renderAirlineSelection();
+    renderAirlineList();
+  }
+
+  function addCustomAirline() {
+    const code = Logic.normalizeAirlineCodeInput(elements.addAirlineInput.value);
+    if (!Logic.isValidAirlineCode(code)) {
+      showToast("error", "航空公司代碼需為 2 碼英數。");
+      return;
+    }
+    if (draftAirlines.indexOf(code) !== -1) {
+      showToast("error", "航空公司 " + code + " 已在清單中。");
+      return;
+    }
+    elements.addAirlineInput.value = "";
+    draftAirlines = draftAirlines.concat([code]).sort();
+    renderAirlineSelection();
+    if (!elements.airlineList.hidden) {
+      renderAirlineList();
+    }
+  }
+
+  function readDraft() {
+    return {
+      destination: elements.destinationInput.value,
+      dateStart: elements.startDate.value,
+      dateEnd: elements.endDate.value,
+      airlines: draftAirlines.slice(),
+      notifyEnabled: elements.notifyEnabled.checked,
+      notifyTime: elements.notifyTime.value,
+    };
+  }
+
+  function baselineDraft() {
+    return {
+      destination: state.destination,
+      dateStart: state.dateStart,
+      dateEnd: state.dateEnd,
+      airlines: state.airlines,
+      notifyEnabled: state.notifyEnabled,
+      notifyTime: state.notifyTime,
+    };
+  }
+
+  function isDirty() {
+    if (!state) return false;
+    return !Logic.draftsEqual(readDraft(), baselineDraft());
+  }
+
+  function validateDraft(draft) {
+    const normalized = Logic.normalizeDraft(draft);
+    if (!/^[A-Z]{3}$/.test(normalized.destination)) {
+      return "目的地需為 3 碼 IATA 機場代碼。";
+    }
+    if (normalized.destination === state.origin) {
+      return "目的地不得與出發地相同（" + state.origin + "）。";
+    }
+    if (
+      Logic.parseIsoDate(normalized.dateStart) === null ||
+      Logic.parseIsoDate(normalized.dateEnd) === null
+    ) {
+      return "日期格式需為 YYYY-MM-DD。";
+    }
+    if (normalized.dateEnd < normalized.dateStart) {
+      return "出發日不得晚於回程日。";
+    }
+    const today = state.startMin || state.today;
+    if (today && normalized.dateStart < today) {
+      return "出發日不得早於今天。";
+    }
+    if (!normalized.airlines.length) {
+      return "航空公司清單至少需包含 1 家航空公司。";
+    }
+    for (let index = 0; index < normalized.airlines.length; index += 1) {
+      if (!Logic.isValidAirlineCode(normalized.airlines[index])) {
+        return "航空公司代碼需為 2 碼英數。";
       }
-      clearError();
-      applySettings(result.data);
-      showStatus("航空公司清單已重設為預設。");
-    });
+    }
+    if (
+      normalized.notifyEnabled &&
+      !Logic.isValidNotifyTime(normalized.notifyTime)
+    ) {
+      return "時間格式需為 HH:MM（24 小時制，00:00～23:59）。";
+    }
+    return "";
   }
 
-  function renderNotify() {
-    elements.notifyEnabled.checked = state.notifyEnabled;
-    elements.notifyTime.value = state.notifyTime || "";
+  function setFormBusy(busy) {
+    elements.applySettingsButton.disabled = busy;
+    elements.revertSettingsButton.disabled = busy;
   }
 
-  async function saveNotify(enabled, time) {
-    const body = enabled ? { enabled: true, time: time } : { enabled: false };
-    return runSave(async function () {
-      const result = await callApi("/api/line-web/notify", {
+  async function applyFormSettings() {
+    if (!state || applyInFlight || revertInFlight) return;
+    const draft = readDraft();
+    const validation = validateDraft(draft);
+    if (validation) {
+      showToast("error", validation);
+      return;
+    }
+    const normalized = Logic.normalizeDraft(draft);
+    const body = {
+      destination: normalized.destination,
+      date_start: normalized.dateStart,
+      date_end: normalized.dateEnd,
+      airlines: normalized.airlines,
+      notify: normalized.notifyEnabled
+        ? { enabled: true, time: normalized.notifyTime }
+        : { enabled: false },
+    };
+    applyInFlight = true;
+    setFormBusy(true);
+    try {
+      const result = await callApi("/api/line-web/settings", {
         method: "PUT",
         body: body,
       });
       if (result.authFailed) return;
       if (!result.ok || !result.data) {
-        showError(errorMessage(result.data, "推播設定失敗，請稍後再試。"));
-        await reloadSettings();
+        showToast("error", errorMessage(result.data, "套用失敗，請稍後再試。"));
         return;
       }
-      clearError();
       applySettings(result.data);
-      showStatus(enabled ? "每日推播已開啟。" : "每日推播已關閉。");
-    });
+      showToast("success", "設定已套用。");
+    } finally {
+      applyInFlight = false;
+      setFormBusy(false);
+    }
   }
 
-  async function onNotifyToggle() {
-    if (elements.notifyEnabled.checked) {
-      const time = elements.notifyTime.value.trim();
-      if (!Logic.isValidNotifyTime(time)) {
-        elements.notifyEnabled.checked = false;
-        showError("時間格式需為 HH:MM（24 小時制，00:00～23:59）。");
-        elements.notifyTime.focus();
+  async function revertSettings() {
+    if (!state || applyInFlight || revertInFlight) return;
+    revertInFlight = true;
+    setFormBusy(true);
+    try {
+      const result = await callApi("/api/line-web/settings", { method: "GET" });
+      if (result.authFailed) return;
+      if (!result.ok || !result.data) {
+        showToast(
+          "error",
+          errorMessage(result.data, "無法取得目前設定，請稍後再試。")
+        );
         return;
       }
-      await saveNotify(true, time);
-    } else {
-      await saveNotify(false, "");
+      applySettings(result.data);
+      showToast("success", "已還原為目前儲存的設定。");
+    } finally {
+      revertInFlight = false;
+      setFormBusy(false);
     }
-  }
-
-  async function onNotifyTimeChange() {
-    const time = elements.notifyTime.value.trim();
-    if (!elements.notifyEnabled.checked) {
-      return;
-    }
-    if (!Logic.isValidNotifyTime(time)) {
-      showError("時間格式需為 HH:MM（24 小時制，00:00～23:59）。");
-      elements.notifyTime.value = state.notifyTime || "";
-      return;
-    }
-    if (time !== state.notifyTime) {
-      await saveNotify(true, time);
-    }
-  }
-
-  async function resetSettings() {
-    elements.resetSettingsButton.disabled = true;
-    return runSave(async function () {
-      try {
-        const result = await callApi("/api/line-web/reset", { method: "POST" });
-        if (result.authFailed) return;
-        if (!result.ok || !result.data) {
-          showError(errorMessage(result.data, "重設失敗，請稍後再試。"));
-          await reloadSettings();
-          return;
-        }
-        clearError();
-        applySettings(result.data);
-        clearResults("");
-        showStatus("已重設個人設定。");
-      } finally {
-        elements.resetSettingsButton.disabled = false;
-      }
-    });
   }
 
   function clearResults(statusText) {
@@ -627,44 +626,44 @@
   }
 
   async function runQuery() {
-    if (queryInFlight) return;
+    if (queryInFlight || !state || !activeToken) return;
+    if (isDirty()) {
+      showToast("error", "有尚未套用的變更，請先按「套用」再查詢。");
+      return;
+    }
     queryInFlight = true;
     elements.queryButton.disabled = true;
     clearResults("查詢中…");
-    await waitForPendingSaves();
-    if (!activeToken) {
+    try {
+      const result = await callApi("/api/line-web/query", { method: "POST" });
+      if (result.authFailed) return;
+      if (!result.ok || !result.data) {
+        elements.queryStatus.textContent = errorMessage(
+          result.data,
+          "查詢暫時無法完成，請稍後再試。"
+        );
+        return;
+      }
+      const data = result.data;
+      if (data.status === "results") {
+        const offers = Array.isArray(data.offers) ? data.offers : [];
+        renderOffers(offers);
+        elements.queryStatus.textContent = "共 " + offers.length + " 筆結果";
+        return;
+      }
+      elements.resultsList.replaceChildren();
+      const fallback =
+        data.status === "no_results"
+          ? "查無符合條件的機票。"
+          : "查詢暫時無法完成，請稍後再試。";
+      elements.queryStatus.textContent =
+        typeof data.message === "string" && data.message
+          ? data.message
+          : fallback;
+    } finally {
       queryInFlight = false;
       elements.queryButton.disabled = false;
-      return;
     }
-    const result = await callApi("/api/line-web/query", { method: "POST" });
-    queryInFlight = false;
-    elements.queryButton.disabled = false;
-    if (result.authFailed) return;
-    if (!result.ok || !result.data) {
-      elements.queryStatus.textContent = errorMessage(
-        result.data,
-        "查詢暫時無法完成，請稍後再試。"
-      );
-      return;
-    }
-    const data = result.data;
-    if (data.status === "results") {
-      const offers = Array.isArray(data.offers) ? data.offers : [];
-      renderOffers(offers);
-      elements.queryStatus.textContent =
-        "共 " + offers.length + " 筆結果";
-      return;
-    }
-    elements.resultsList.replaceChildren();
-    const fallback =
-      data.status === "no_results"
-        ? "查無符合條件的機票。"
-        : "查詢暫時無法完成，請稍後再試。";
-    elements.queryStatus.textContent =
-      typeof data.message === "string" && data.message
-        ? data.message
-        : fallback;
   }
 
   function bindEvents() {
@@ -674,64 +673,62 @@
     elements.destinationInput.addEventListener("focus", function () {
       const current = elements.destinationInput.value.trim().toUpperCase();
       renderDestinationOptions(
-        current === (state.destination || "") ? "" : elements.destinationInput.value
+        current === (state.destination || "")
+          ? ""
+          : elements.destinationInput.value
       );
     });
     elements.destinationInput.addEventListener("keydown", function (event) {
-      if (event.key === "Enter") {
+      if (event.key === "Enter" || event.key === "Escape") {
         event.preventDefault();
         hideDestinationOptions();
-        saveDestination(elements.destinationInput.value);
-      } else if (event.key === "Escape") {
-        hideDestinationOptions();
-      }
-    });
-    elements.destinationApply.addEventListener("click", function () {
-      hideDestinationOptions();
-      saveDestination(elements.destinationInput.value);
-    });
-    document.addEventListener("click", function (event) {
-      if (!elements.destinationCombo.contains(event.target)) {
-        hideDestinationOptions();
       }
     });
 
-    elements.startDate.addEventListener("change", function () {
-      const newStart = elements.startDate.value;
-      const adjustedEnd = Logic.adjustReturnDate(
-        newStart,
-        elements.endDate.value
-      );
-      saveDates(newStart, adjustedEnd);
-    });
-    elements.endDate.addEventListener("change", function () {
-      saveDates(elements.startDate.value, elements.endDate.value);
-    });
+    elements.startDate.addEventListener("change", onStartDateChange);
+    elements.endDate.addEventListener("change", syncDateConstraints);
 
-    elements.addAirlineButton.addEventListener("click", function () {
-      const code = elements.addAirlineInput.value.trim().toUpperCase();
-      if (!/^[A-Z0-9]{2}$/.test(code)) {
-        showError("航空公司代碼需為 2 碼英數。");
-        return;
-      }
-      if (state.airlines.indexOf(code) !== -1) {
-        showError("航空公司 " + code + " 已在清單中。");
-        return;
-      }
-      elements.addAirlineInput.value = "";
-      saveAirlines(state.airlines.concat([code]));
+    elements.airlineSearchInput.addEventListener("input", function () {
+      airlineSearchQuery = elements.airlineSearchInput.value;
+      renderAirlineList();
     });
+    elements.airlineSearchInput.addEventListener("focus", function () {
+      renderAirlineList();
+    });
+    elements.airlineSearchInput.addEventListener("keydown", function (event) {
+      if (event.key === "Enter" || event.key === "Escape") {
+        event.preventDefault();
+        hideAirlineOptions();
+      }
+    });
+    elements.addAirlineButton.addEventListener("click", addCustomAirline);
     elements.addAirlineInput.addEventListener("keydown", function (event) {
       if (event.key === "Enter") {
         event.preventDefault();
-        elements.addAirlineButton.click();
+        addCustomAirline();
       }
     });
-    elements.resetAirlinesButton.addEventListener("click", resetAirlines);
-    elements.resetSettingsButton.addEventListener("click", resetSettings);
 
-    elements.notifyEnabled.addEventListener("change", onNotifyToggle);
-    elements.notifyTime.addEventListener("change", onNotifyTimeChange);
+    document.addEventListener("click", function (event) {
+      if (
+        elements.destinationCombo &&
+        !elements.destinationCombo.contains(event.target)
+      ) {
+        hideDestinationOptions();
+      }
+      if (
+        elements.airlineCombo &&
+        !elements.airlineCombo.contains(event.target)
+      ) {
+        hideAirlineOptions();
+      }
+    });
+
+    elements.settingsForm.addEventListener("submit", function (event) {
+      event.preventDefault();
+    });
+    elements.applySettingsButton.addEventListener("click", applyFormSettings);
+    elements.revertSettingsButton.addEventListener("click", revertSettings);
     elements.queryButton.addEventListener("click", runQuery);
   }
 

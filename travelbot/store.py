@@ -5,7 +5,7 @@ import logging
 import re
 import sqlite3
 import threading
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, Literal
 
@@ -467,6 +467,115 @@ class NotificationStore:
                 self._connection.execute("ROLLBACK")
                 raise
 
+    def save_web_settings_bundle(
+        self,
+        user_id: str,
+        *,
+        destination: str,
+        date_start: date,
+        date_end: date,
+        airlines: tuple[str, ...],
+        notify_enabled: bool,
+        notify_time: str | None,
+        notify_start_date: date | None,
+        now: datetime,
+    ) -> None:
+        """Persist every settings-page field in one SQLite transaction.
+
+        The web API validates the full candidate first; this guard still
+        rejects invalid values before opening the write transaction so callers
+        cannot leave a partially applied bundle. Disabling notify deletes the
+        notify row (keeping today's daily-push state), matching ``disable_notify``.
+        """
+        if (
+            not isinstance(destination, str)
+            or not _AIRPORT_PATTERN.fullmatch(destination)
+        ):
+            raise ValueError("destination must be a 3-letter uppercase IATA code.")
+        if not isinstance(date_start, date) or not isinstance(date_end, date):
+            raise ValueError("date_start and date_end must be dates.")
+        if date_start > date_end:
+            raise ValueError("date_start must not be after date_end.")
+        normalized_airlines = _normalize_stored_airlines(airlines)
+        if normalized_airlines is None:
+            raise ValueError("airlines must contain at least one airline.")
+        if not isinstance(notify_enabled, bool):
+            raise ValueError("notify_enabled must be a boolean.")
+        if notify_enabled:
+            if (
+                not isinstance(notify_time, str)
+                or not NOTIFY_TIME_PATTERN.fullmatch(notify_time)
+            ):
+                raise ValueError("daily_time must use strict HH:MM (24-hour).")
+            if not isinstance(notify_start_date, date):
+                raise ValueError("start_date must be a date.")
+        with self._lock:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._connection.execute(
+                    """
+                    INSERT INTO user_search_settings(
+                        user_id, destination, date_start, date_end, updated_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        destination = excluded.destination,
+                        date_start = excluded.date_start,
+                        date_end = excluded.date_end,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        user_id,
+                        destination,
+                        date_start.isoformat(),
+                        date_end.isoformat(),
+                        now.isoformat(),
+                    ),
+                )
+                self._connection.execute(
+                    """
+                    INSERT INTO user_airline_settings(
+                        user_id, airlines, updated_at
+                    ) VALUES (?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        airlines = excluded.airlines,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        user_id,
+                        json.dumps(list(normalized_airlines)),
+                        now.isoformat(),
+                    ),
+                )
+                if notify_enabled:
+                    assert notify_time is not None and notify_start_date is not None
+                    self._connection.execute(
+                        """
+                        INSERT INTO user_notify_settings(
+                            user_id, enabled, daily_time, start_date, updated_at
+                        ) VALUES (?, 1, ?, ?, ?)
+                        ON CONFLICT(user_id) DO UPDATE SET
+                            enabled = 1,
+                            daily_time = excluded.daily_time,
+                            start_date = excluded.start_date,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            user_id,
+                            notify_time,
+                            notify_start_date.isoformat(),
+                            now.isoformat(),
+                        ),
+                    )
+                else:
+                    self._connection.execute(
+                        "DELETE FROM user_notify_settings WHERE user_id = ?",
+                        (user_id,),
+                    )
+                self._connection.execute("COMMIT")
+            except Exception:
+                self._connection.execute("ROLLBACK")
+                raise
+
     def clear_user_search_settings(self, user_id: str) -> None:
         with self._lock:
             self._connection.execute("BEGIN IMMEDIATE")
@@ -877,18 +986,39 @@ class NotificationStore:
             )
 
     def get_web_long_token_user(
-        self, token_hash: str, now: datetime
+        self,
+        token_hash: str,
+        now: datetime,
+        *,
+        max_age: timedelta | None = None,
     ) -> str | None:
-        """Return the bound user key for a live long token, else None."""
+        """Return the bound user key for a live long token, else None.
+
+        ``max_age`` caps every row's effective lifetime from its issue time, so
+        tokens stored before a shorter TTL took effect are shortened on read
+        without rewriting existing rows.
+        """
         now_us = _to_epoch_us(now)
         with self._lock:
-            row = self._connection.execute(
-                """
-                SELECT user_key FROM line_web_long_tokens
-                WHERE token_hash = ? AND expires_at_us > ?
-                """,
-                (token_hash, now_us),
-            ).fetchone()
+            if max_age is None:
+                row = self._connection.execute(
+                    """
+                    SELECT user_key FROM line_web_long_tokens
+                    WHERE token_hash = ? AND expires_at_us > ?
+                    """,
+                    (token_hash, now_us),
+                ).fetchone()
+            else:
+                max_age_us = int(max_age.total_seconds() * 1_000_000)
+                row = self._connection.execute(
+                    """
+                    SELECT user_key FROM line_web_long_tokens
+                    WHERE token_hash = ?
+                      AND expires_at_us > ?
+                      AND created_at_us + ? > ?
+                    """,
+                    (token_hash, now_us, max_age_us, now_us),
+                ).fetchone()
         return None if row is None else str(row["user_key"])
 
     def close(self) -> None:
