@@ -1,6 +1,6 @@
 # HTTP 查詢 API
 
-`GET /explore-flights-price` 回傳與 LINE／Telegram `/query` 同一管線的 JSON 結果（舊 `GET /query` 已移除）。此既有端點契約不變，使用 `HTTP_QUERY_TOKEN` 靜態 Bearer token；LINE 設定網頁使用另外的新 `/api/line-web/*` 路徑與短效換長效 token 體系（見 `web-settings.md`），不會呼叫本端點，網頁長效 token 也不能用於本端點。參數皆選填，fallback：`destination` → config `destination`、`airlines` → config `airlines`、`date_start` → 當日動態預設出發日（明天）、`date_end` → 當日動態預設回程日（出發 +7 天）。API 不讀寫個人設定；相同有效條件與聊天查詢共用快取、短時限流與每日額度。
+`GET /explore-flights-price` 回傳與 LINE／Telegram `/query` 同一管線的 JSON 結果（舊 `GET /query` 已移除）。此既有端點契約不變，使用 `HTTP_QUERY_TOKEN` 靜態 Bearer token；LINE／Telegram 共用設定網頁使用另外的新 `/api/line-web/*` 路徑與短效換 1 天長效 token 體系（見 `web-settings.md`），不會呼叫本端點，網頁長效 token 也不能用於本端點。參數皆選填，fallback：`destination` → config `destination`、`airlines` → config `airlines`、`date_start` → 當日動態預設出發日（明天）、`date_end` → 當日動態預設回程日（出發 +7 天）。API 不讀寫個人設定；相同有效條件與聊天查詢共用快取、短時限流與每日額度。
 
 ## 參數
 
@@ -18,7 +18,7 @@
 
 1. `.env` 未設 `HTTP_QUERY_TOKEN` → **503**
 2. 未帶或錯誤 `Authorization: Bearer` → **401**
-3. 參數驗證失敗 → **400**（`{"error":"invalid_query_parameters","message":"...","field":"..."}`，不呼叫 provider、不計額度、不送 LINE）
+3. 參數驗證失敗 → **400**（`{"error":"invalid_query_parameters","message":"...","field":"..."}`，不呼叫 provider、不計額度、不送聊天訊息）
 4. 合法查詢先看當日快取，快取命中直接回 200；需要實際搜尋時若短時限流已達上限回 **HTTP 429** `{"error":"rate_limited","message":"查詢次數過多，請稍後再試。"}`（不呼叫 provider、不扣每日額度、不新增搜尋事件）
 5. 每日額度用盡維持 HTTP 200 `status=quota_exhausted`；其餘一律回 200，用 `status` 區分。
 
@@ -27,7 +27,7 @@
 - 成功／其他狀態的 `status` 為 `results`／`quota_exhausted`／`unconfigured`／`no_results`／`error`；非 `results` 附可讀 `message`（`error` 另附 `error_message`）。
 - `results` 的 `offers` 最多 20 筆（依總價排序取最便宜），欄位含 `origin`／`destination`／`departure_date`／`return_date`／`airline`／`airline_code`／`departure_time`／`arrival_time`／`duration_minutes`／`total_price_twd`／`booking_url`／`source`／`queried_at`。
 - `failed_dates` 為查價失敗的日期（ISO 字串），不在 `offers` 也不在 `failed_dates` 代表查價完成但無符合航班。
-- 查詢只讀結果，不送 LINE 訊息；同日同條件（含 airlines）快取直接回傳、不計額度也不受限流影響；HTTP 搜尋與聊天查詢、LINE 設定網頁查詢共用同一個全域短時限流與每日額度。
+- 查詢只讀結果，不送聊天訊息；同日同條件（含 airlines）快取直接回傳、不計額度也不受限流影響；HTTP 搜尋與聊天查詢、設定網頁查詢共用同一個全域短時限流與每日額度。
 
 ## 呼叫範例
 
