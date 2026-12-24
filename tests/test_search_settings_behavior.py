@@ -16,7 +16,7 @@ import hmac
 import json
 import tempfile
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -25,13 +25,24 @@ import uvicorn
 
 from tests.helpers import (
     FakeLineClient,
+    FakeTelegramClient,
     make_date_result,
     make_offer,
     make_settings,
 )
 from travelbot.api import create_app
+from travelbot.bot.base import (
+    InboundEvent,
+    LINE_CHANNEL,
+    Recipient,
+    ReplyTarget,
+    TELEGRAM_CHANNEL,
+    TransportRouter,
+)
 from travelbot.bot.line import verify_signature
+from travelbot.bot.message import StatusMessage
 from travelbot.store import NotificationStore
+from travelbot.web_auth import hash_token
 
 
 NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
@@ -103,12 +114,22 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
             await task
         self.temp_dir.cleanup()
 
-    async def _launch(self, *, line: FakeLineClient, provider):
+    async def _launch(
+        self,
+        *,
+        line: FakeLineClient,
+        provider,
+        telegram: FakeTelegramClient | None = None,
+    ):
         store = NotificationStore(self.settings.state_path)
+        telegram_client = telegram if telegram is not None else FakeTelegramClient()
+        router = TransportRouter(
+            {LINE_CHANNEL: line, TELEGRAM_CHANNEL: telegram_client}
+        )
         app = create_app(
             self.settings,
             provider=provider,  # type: ignore[arg-type]
-            transport=line,
+            transport=router,
             store=store,
             start_scheduler=False,
             clock=lambda: NOW,
@@ -186,6 +207,10 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
             "/api/line-web/token/exchange", json={"token": short}
         )
         self.assertEqual(exchanged.status_code, 200)
+        self.assertEqual(
+            exchanged.json()["expires_at"],
+            (NOW + timedelta(days=1)).isoformat(),
+        )
         long_token = exchanged.json()["token"]
         auth = {"Authorization": f"Bearer {long_token}"}
         reused = await client.post(
@@ -347,6 +372,161 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(tg_after_line_reset.json()["destination"], "NRT")
         self.assertEqual(verify_signature(b"{}", "", "secret"), False)
+
+
+    async def test_AC10_AC11_AC12_real_http_telegram_entry_removed_commands_and_old_tokens(
+        self,
+    ) -> None:
+        telegram = FakeTelegramClient()
+        app, client = await self._launch(
+            line=self.line, provider=self.provider, telegram=telegram
+        )
+        # Existing long tokens are shortened to created_at + 24h on read.
+        store = app.state.store
+        old_created = NOW - timedelta(hours=25)
+        store.create_web_long_token(
+            hash_token("old-7d-real-token"),
+            "line:U-old",
+            old_created + timedelta(days=7),
+            old_created,
+        )
+        old = await client.get(
+            "/api/line-web/settings",
+            headers={"Authorization": "Bearer old-7d-real-token"},
+        )
+        self.assertEqual(old.status_code, 401)
+        recent_created = NOW - timedelta(hours=2)
+        store.create_web_long_token(
+            hash_token("recent-7d-real-token"),
+            "line:U-recent",
+            recent_created + timedelta(days=7),
+            recent_created,
+        )
+        recent = await client.get(
+            "/api/line-web/settings",
+            headers={"Authorization": "Bearer recent-7d-real-token"},
+        )
+        self.assertEqual(recent.status_code, 200)
+
+        service = app.state.service
+
+        # Removed Telegram commands and old inline callbacks are silent.
+        for text in (
+            "/notify 09:00",
+            "/destination KIX",
+            "/dates 2027-02-08 2027-02-15",
+            "/airlines toggle CI",
+            "/reset",
+            "/notify@mybot off",
+        ):
+            await service.handle_inbound(
+                InboundEvent(
+                    recipient=Recipient(TELEGRAM_CHANNEL, "456"),
+                    target=ReplyTarget("456", channel=TELEGRAM_CHANNEL),
+                    kind="message",
+                    text=text,
+                )
+            )
+        self.assertEqual(telegram.replies, [])
+        self.assertEqual(telegram.pushes, [])
+        self.assertNotIn(("telegram", "456"), store.list_recipients())
+        self.assertEqual(self.provider.plans, [])
+
+        await service.handle_inbound(
+            InboundEvent(
+                recipient=Recipient(TELEGRAM_CHANNEL, "456"),
+                target=ReplyTarget("456", channel=TELEGRAM_CHANNEL),
+                kind="callback",
+                callback_query_id="cb-old",
+                callback_message_id=50,
+                callback_data="tgd:d:2027-02-08",
+            )
+        )
+        self.assertEqual(telegram.callback_answers, ["cb-old"])
+        self.assertEqual(telegram.replies, [])
+        self.assertNotIn(("telegram", "456"), store.list_recipients())
+
+        # Telegram /start and /help open the shared page with fresh tokens.
+        await service.handle_inbound(
+            InboundEvent(
+                recipient=Recipient(TELEGRAM_CHANNEL, "777"),
+                target=ReplyTarget("777", channel=TELEGRAM_CHANNEL),
+                kind="welcome",
+            )
+        )
+        welcome = telegram.replies[-1][1]
+        self.assertIsInstance(welcome, StatusMessage)
+        assert isinstance(welcome, StatusMessage)
+        self.assertIn("/query", welcome.text)
+        button = welcome.reply_markup["inline_keyboard"][0][0]  # type: ignore[index]
+        self.assertEqual(button["text"], "開啟設定")
+        self.assertTrue(
+            button["url"].startswith(
+                "https://line-settings.example.test/line/settings#token="
+            )
+        )
+        short = button["url"].split("#token=", 1)[1]
+        exchanged = await client.post(
+            "/api/line-web/token/exchange", json={"token": short}
+        )
+        self.assertEqual(exchanged.status_code, 200)
+        self.assertEqual(
+            exchanged.json()["expires_at"],
+            (NOW + timedelta(days=1)).isoformat(),
+        )
+        tg_auth = {"Authorization": f"Bearer {exchanged.json()['token']}"}
+        tg_page = await client.get("/api/line-web/settings", headers=tg_auth)
+        self.assertEqual(tg_page.status_code, 200)
+        self.assertEqual(tg_page.json()["destination"], "FUK")
+
+        applied = await client.put(
+            "/api/line-web/settings",
+            headers=tg_auth,
+            json={
+                "destination": "KIX",
+                "date_start": "2027-02-08",
+                "date_end": "2027-02-15",
+                "airlines": ["JL", "BR"],
+                "notify": {"enabled": False, "time": "bad"},
+            },
+        )
+        self.assertEqual(applied.status_code, 200, applied.text)
+        self.assertEqual(applied.json()["destination"], "KIX")
+        self.assertEqual(applied.json()["airlines"], ["BR", "JL"])
+        self.assertEqual(
+            applied.json()["notify"], {"enabled": False, "time": None}
+        )
+        self.assertNotIn(("line", "777"), store.list_recipients())
+
+        query = await client.post("/api/line-web/query", headers=tg_auth)
+        self.assertEqual(query.status_code, 200)
+        self.assertEqual(query.json()["status"], "results")
+        self.assertEqual(self.provider.plans[-1].destination, "KIX")
+        self.assertEqual(self.provider.plans[-1].date_start, date(2027, 2, 8))
+        self.assertEqual(self.provider.plans[-1].date_end, date(2027, 2, 15))
+        self.assertEqual(self.provider.plans[-1].airlines, ("BR", "JL"))
+        self.assertEqual(self.line.push_requests, [])
+        self.assertEqual(telegram.push_requests, [])
+
+        await service.handle_inbound(
+            InboundEvent(
+                recipient=Recipient(TELEGRAM_CHANNEL, "777"),
+                target=ReplyTarget("777", channel=TELEGRAM_CHANNEL),
+                kind="message",
+                text="/help",
+            )
+        )
+        help_reply = telegram.replies[-1][1]
+        self.assertIsInstance(help_reply, StatusMessage)
+        assert isinstance(help_reply, StatusMessage)
+        self.assertIn("/query", help_reply.text)
+        help_button = help_reply.reply_markup["inline_keyboard"][0][0]  # type: ignore[index]
+        help_short = help_button["url"].split("#token=", 1)[1]
+        self.assertNotEqual(help_short, short)
+        reused = await client.post(
+            "/api/line-web/token/exchange", json={"token": help_short}
+        )
+        self.assertEqual(reused.status_code, 200)
 
 
 if __name__ == "__main__":
