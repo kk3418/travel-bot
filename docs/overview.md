@@ -5,9 +5,9 @@
 - **FastAPI（`travelbot/api.py`）**：單一 process 監聽 `127.0.0.1:8080`（可用 `HOST`／`PORT` 覆寫），提供：
   - `GET /health` 健康檢查；
   - LINE webhook（簽名驗證）；
-  - LINE／Telegram 共用設定單頁 `GET /line/settings` 與新 `/api/line-web/*` JSON API（短效換 1 天長效 token、整表原子儲存、讀取設定、查詢，見 `web-settings.md`）；
-  - 既有 token 保護的 `GET /explore-flights-price` JSON 查詢（見 `http-api.md`，契約不變）。
-- **APScheduler（`travelbot/scheduler.py`）**：每分鐘 tick，把「每日推播已開啟（每位使用者在共用設定網頁開啟）、到點（config `timezone` 的本地 HH:MM）且仍在登記名單」的使用者分組推播；服務在該分鐘未運行或時間已過**不補推**，每人每日最多一次（legacy reset API 清除當日已推狀態例外，見 `web-settings.md`／`telegram.md`）。
+  - LINE／Telegram 共用設定單頁 `GET /line/settings` 與 `/api/line-web/*` JSON API（短效換 1 天長效 token、整表原子儲存、讀取設定、查詢，見 `web-settings.md`）；
+  - 以 `HTTP_QUERY_TOKEN` 保護的 `GET /explore-flights-price` JSON 查詢（見 `http-api.md`）。
+- **APScheduler（`travelbot/scheduler.py`）**：每分鐘 tick，把「每日推播已開啟（每位使用者在共用設定網頁開啟）、到點（config `timezone` 的本地 HH:MM）且仍在登記名單」的使用者分組推播；服務在該分鐘未運行或時間已過**不補推**，每人每日最多一次。
 - **Telegram long poller（`travelbot/bot/telegram.py`）**：`TELEGRAM_BOT_TOKEN` 空白＝停用；HTTP read timeout 大於長輪詢 timeout（預設 50 秒，read 60 秒）。
 - **SQLite（`travelbot/store.py`）**：所有持久狀態存單一檔案（config `state_file`）。
 
@@ -27,13 +27,13 @@
 
 - **單一來回日期**：`date_start` 是出發日、`date_end` 是回程日，一次只查這一組日期；沒有旅遊天數與搜尋區間限制。
 - 未設定個人日期時預設「明天出發、回程＝出發 +7 天（含頭尾 8 天）」，隨本地當日動態重算。
-- 已設定的固定日期跨日後若出發日早於今天，自動順延至明天起並維持原本含頭尾天數（寫回個人設定）。
-- 出發日必須是今天或之後，回程日不得早於出發日（同日允許）；API 與 criteria 均無上限，網頁 datepicker 只以今天／出發日為 `min`，不設 180／30 天上限。
+- 已設定的固定日期跨日後若出發日早於今天，自動順延至明天起並維持相同天數（寫回個人設定）。
+- 出發日必須是今天或之後，回程日不得早於出發日（同日允許）；API 與 criteria 均無上限，網頁 datepicker 只以今天／出發日為 `min`，不設上限。
 
 ## 多使用者模型
 
-- 任何個人 1:1 聊天使用者加入或互動即可使用；無 allowlist（舊 env 只在首次啟動一次性匯入登記表，見 `configuration.md`）。
-- LINE 與 Telegram 的個人設定都由共用設定網頁編輯（網頁 API 以換發的 **1 天**長效 token 驗證，短效 token 10 分鐘一次性、存 SHA-256 雜湊；既有未過期 token 也以原簽發 +24 小時為上限縮短）。個人設定（目的地、航空公司清單、出發／回程日期、每日推播）存在 SQLite（key 為 `channel:user_id`，例如 `line:Uxxx`、`telegram:<chat id>`），重啟後保留；未設定欄位 fallback 到 config 或當日動態預設。
+- 任何個人 1:1 聊天使用者加入或互動即可使用；無 allowlist。
+- LINE 與 Telegram 的個人設定都由共用設定網頁編輯（網頁 API 以換發的 **1 天**長效 token 驗證，短效 token 10 分鐘一次性、存 SHA-256 雜湊；長效 token 有效期為簽發後 24 小時）。個人設定（目的地、航空公司清單、出發／回程日期、每日推播）存在 SQLite（key 為 `channel:user_id`，例如 `line:Uxxx`、`telegram:<chat id>`），重啟後保留；未設定欄位 fallback 到 config 或當日動態預設。
 - 設定網頁的機場清單與航空公司名稱對照表為 repo 內靜態資料（`travelbot/web_data.py`）；`PUBLIC_BASE_URL` 必填用於組 LINE／Telegram 設定頁連結（見 `configuration.md`）。
 - 每日推播依每位使用者的完整有效條件分組；相同組合共用一次搜尋、carousel 與當日快取，不同組合各自搜尋、各自計入每日額度。
 - 每日推播計入短時限流事件但不會被短時限流阻擋；`/result` 立即查詢不受推播開關影響。
@@ -41,7 +41,7 @@
 ## 快取／額度／限流模型
 
 - **當日快取**：同日同條件第一次有結果後快取在**單一 process 記憶體**，後續查詢不呼叫 provider、不扣次數；只有成功結果進快取（`error`／`no_results` 不快取）。
-- **每日額度（`daily_search_limit`）**：每日實際呼叫 Google Flights 上限，全體使用者與所有入口（LINE／Telegram 聊天、共用設定網頁、每日推播、既有 HTTP API）共用；claim 在呼叫 provider 前計次（provider 失敗仍計 1 次）。
+- **每日額度（`daily_search_limit`）**：每日實際呼叫 Google Flights 上限，全體使用者與所有入口（LINE／Telegram 聊天、共用設定網頁、每日推播、HTTP API）共用；claim 在呼叫 provider 前計次（provider 失敗仍計 1 次）。
 - **短時限流（`rate_limit`）**：全域滑動視窗，只計實際呼叫 provider 的搜尋；快取命中不受限流影響；與每日額度同時觸發時，每日額度用盡優先。
 
 ## SQLite tables 職責

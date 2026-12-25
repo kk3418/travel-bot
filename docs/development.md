@@ -12,8 +12,8 @@ cp config.example.json config.json
 cp .env.example .env
 ```
 
-- 既有 `config.json` 若含已移除的 `schedule`／`daily_at`、`trip_days`、`date_start`／`date_end` 欄位需先移除，否則啟動失敗（完整清單見 `configuration.md`）。
-- `.env` 的 `PUBLIC_BASE_URL` 為必填：合法 `https://` 根網址（例如既有 ngrok reserved domain），缺少或非法時啟動失敗；更新 `.env` 後才重啟新版服務。
+- `config.json` 使用 `config.example.json` 的欄位格式；不受支援的欄位會造成啟動失敗（見 `configuration.md`）。
+- `.env` 的 `PUBLIC_BASE_URL` 為必填：合法 `https://` 根網址（例如 ngrok reserved domain），缺少或非法時啟動失敗；修改 `.env` 後重新啟動服務。
 - 服務以單一 uvicorn process 運行（快取與查詢鎖在記憶體，不要多 worker）：
 
 ```sh
