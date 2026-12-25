@@ -7,31 +7,31 @@ LINE 與 Telegram 使用者都透過同一個單頁設定網頁 `GET /line/setti
 | 路徑 | 說明 |
 | --- | --- |
 | `GET /line/settings` | 單頁 HTML（無設定值、無 token）；CSS／JS 直接內嵌於同一份 HTML（CSP 以 `sha256-...` hash 放行），瀏覽器只需一次文件請求，避免 ngrok 免費方案瀏覽器警告頁攔截子資源；頁面先顯示「正在載入設定，請稍候…」，載入完成或錯誤才切換畫面。回應含 `Cache-Control: no-store`、`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff` 與嚴格 CSP（僅同源 API 連線）。 |
-| `GET /line/settings/assets/settings.css` | 樣式表原始資源（頁面已內嵌；保留路徑供測試／直接檢視）。 |
+| `GET /line/settings/assets/settings.css` | 樣式表資源（頁面已內嵌；保留路徑供測試／直接檢視）。 |
 | `GET /line/settings/assets/logic.js` | 前端純邏輯（日期調整、機場／航空公司搜尋、航空公司代碼正規化、草稿比較、通知時間驗證、金額／時長格式、URL 驗證），可由 Node 測試；已內嵌於頁面。 |
 | `GET /line/settings/assets/settings.js` | 頁面控制、token 換發、草稿／套用／還原、toast、API 呼叫與結果列表渲染（動態文字一律 `textContent`，不用 `innerHTML`／`eval`）；已內嵌於頁面。 |
 
 ## 認證流程（短效 token → 長效 token）
 
 1. LINE「設定」按鈕／`/help` Flex 按鈕與 Telegram `/start` 的 inline URL 按鈕的 URI 為 `{PUBLIC_BASE_URL}/line/settings#token=<short_token>`。短效 token 為隨機不透明字串，綁定 `line:<userId>` 或 `telegram:<chat id>`，效期 **10 分鐘**、**一次性**；每則訊息物件的按鈕各自簽發新 token。
-2. 頁面開啟時由 JS 讀取 URL fragment（`#token=...`）並 `POST /api/line-web/token/exchange`（JSON body `{"token":"<short>"}`），成功取得 **24 小時（1 天）**有效、可重複使用的長效 token（絕對效期、不因使用延長；每次換發新增一顆，不撤銷其他未過期長效 token）；頁面立即以 `history.replaceState` 清除 fragment，之後以 `Authorization: Bearer <long_token>` 呼叫設定 API。
-3. 長效 token 存於瀏覽器 `localStorage`（不可用時 fallback 記憶體），重新整理頁面時沿用，不需再送已使用的短效 token；若短效 token 已過期／已使用且沒有有效長效 token，頁面顯示頻道中立的錯誤（引導回到聊天室點最新訊息上的「設定」或「開啟設定」按鈕，不再只提 LINE）。
-4. 短效／長效 token 只存 SHA-256 雜湊於 SQLite（`line_web_short_tokens`／`line_web_long_tokens`，additive、不 bump schema version）；長效 token 服務重啟後仍有效。短效 token 重複使用、過期、偽造或跨使用者（owner 只由 token 推導，不接受 client 指定 `userId`）皆被拒絕；使用者 A 的長效 token 只能讀寫 A 自己的設定，LINE 與 Telegram 同 raw id 也不碰撞。
-5. **既有長效 token 縮短**：升級前已簽發且未過期的長效 token（原 7 天效期）也一體縮短，有效期限為 `min(原 expires_at, 原 created_at + 24 小時)`（以查詢時上限實作、不改寫或清除既有資料）。簽發已超過 24 小時者升級後立即失效；未滿 24 小時者可用至原簽發時間 +24 小時。LINE 與 Telegram token 相同規則。
-6. 除靜態頁面資源與換發 API 外，所有 `/api/line-web/*` API 都需要有效長效 token；未帶／無效／過期／使用既有 `HTTP_QUERY_TOKEN` 或 short token 一律 401 `{"error":"unauthorized"}`，不洩漏設定或內部錯誤。既有 `/explore-flights-price` 不認識網頁長效 token，維持只接受 `HTTP_QUERY_TOKEN`。
+2. 頁面開啟時由 JS 讀取 URL fragment（`#token=...`）並 `POST /api/line-web/token/exchange`（JSON body `{"token":"<short>"}`），成功取得 **24 小時（1 天）**有效、可重複使用的長效 token（絕對效期、不因使用延長；每次換發新增一顆，不撤銷其他有效長效 token）；頁面立即以 `history.replaceState` 清除 fragment，之後以 `Authorization: Bearer <long_token>` 呼叫設定 API。
+3. 長效 token 存於瀏覽器 `localStorage`（不可用時 fallback 記憶體），重新整理頁面時沿用，不需再送已使用的短效 token；若短效 token 已過期／已使用且沒有有效長效 token，頁面顯示頻道中立的錯誤（引導回到聊天室點最新訊息上的「設定」或「開啟設定」按鈕）。
+4. 短效／長效 token 只存 SHA-256 雜湊於 SQLite（`line_web_short_tokens`／`line_web_long_tokens`）；長效 token 服務重啟後仍有效。短效 token 重複使用、過期、偽造或跨使用者（owner 只由 token 推導，不接受 client 指定 `userId`）皆被拒絕；使用者 A 的長效 token 只能讀寫 A 自己的設定，LINE 與 Telegram 同 raw id 也不碰撞。
+5. 長效 token 有效期為簽發後 **24 小時**：驗證時以 `min(expires_at, created_at + 24 小時)` 為上限，超過即失效；LINE 與 Telegram token 相同規則。
+6. 除靜態頁面資源與換發 API 外，所有 `/api/line-web/*` API 都需要有效長效 token；未帶／無效／過期／使用 `HTTP_QUERY_TOKEN` 或 short token 一律 401 `{"error":"unauthorized"}`，不洩漏設定或內部錯誤。`/explore-flights-price` 只接受 `HTTP_QUERY_TOKEN`，不接受網頁長效 token。
 7. Token 不放 query string（避免 uvicorn access log 記錄）；換發 API 手動解析 JSON，不以 Pydantic 422 回顯輸入；API 與靜態頁皆回 `Cache-Control: no-store`，log 不輸出 token 明文。
 
 ## 網頁設定行為
 
 所有設定欄位（目的地、出發／回程日期、航空公司清單、每日推播開關與時間）都是**草稿編輯**：改動不送出儲存 API，只有按表單最下方的「**套用**」才一次儲存整份表單。
 
-- **套用（整表原子儲存）**：位於設定表單最下方（每日推播區塊之後、查詢結果之前）的唯一「套用」按鈕；目的地旁不再有個別套用按鈕，其他欄位也沒有個別儲存。按下時先驗證整份草稿並送出一次 `PUT /api/line-web/settings`：全部欄位合法才在同一 SQLite transaction 寫入 `user_search_settings`、`user_airline_settings`、`user_notify_settings`；任一欄位非法或 client／server／網路失敗時，server 全部欄位維持原值（不得部分寫入），顯示失敗 toast，所有草稿保留。成功顯示成功 toast 並以 server 回傳值更新頁面。套用進行中按鈕停用、防止重複送出。套用會把當下所有欄位（即使等於 config 預設）寫成個人 override；日後修改 config 預設不會影響已按過套用的使用者（原 reset 回預設功能已不在網頁提供）。
-- **還原變更**：原「重設個人設定」按鈕改名「還原變更」，行為改為重新 `GET /api/line-web/settings` 取得 server 當下已存值、丟棄所有未套用草稿並更新控制項；不修改 server 資料、不清除個人設定或 token。`GET` 設定與還原為純讀取：跨日過期日期等舊資料只在記憶體正規化回傳，不寫回 DB。成功顯示 toast；讀取失敗顯示錯誤 toast、server 不受影響且草稿保留。
-- **未套用防護與立即查詢**：表單值與最近一次載入／套用／還原的 server 值不同（正規化後比較：目的地 trim／大寫、航空公司集合、推播開關與時間欄內容）即視為有未儲存改動。此時按「立即查詢」不呼叫查詢 API、不查價、不扣每日額度或限流，只顯示提示先按「套用」的錯誤 toast，草稿保留。沒有未儲存改動時以 server 已存設定呼叫 `POST /api/line-web/query`；結果列表與「查詢中」／筆數／無結果／錯誤狀態維持在查詢結果區顯示（非 toast）；查詢不自動儲存草稿。查詢與 LINE／Telegram `/result`、每日推播、既有 HTTP API 共用同一 provider 管線、當日快取、每日額度與全域短時限流；快取命中不呼叫 provider、不扣額度；驗證失敗不呼叫 provider、不扣額度；不送任何 LINE／Telegram 訊息。
-- **目的地**：可輸入的搜尋下拉（combobox）＋整表「套用」。靜態清單收錄東亞、東南亞熱門旅遊地國際機場與義大利機場（每筆含 IATA 3 碼、中文名、英文名），可依代碼／中文／英文片段不分大小寫過濾並選取；選取或輸入只更新草稿，仍可直接輸入清單外合法 3 碼 IATA（trim 後轉大寫、不得等於 config `origin`）。非法格式或等於出發地於套用時顯示錯誤 toast、整表不儲存。提示文字引導選取／輸入後按表單最下方「套用」。
-- **出發／回程日期**：兩個原生 HTML `<input type="date">`（datepicker，不自行繪製月曆）。**取消 180／30 天上限**：出發日可選今天或之後任一日期（`min` 為 server 當日 `today`、無上限），回程日可選出發日或之後任一日期（`min` 為出發日、無上限），同日允許。變更出發日時若新出發日晚於目前回程日，回程日自動改為新出發日；目前回程日仍不早於新出發日則維持；目前回程日為空白時維持空白（不自動填入）。既有已儲存且超出舊 180／30 範圍的日期初始照原值顯示。按套用時驗證兩個日期皆為合法 `YYYY-MM-DD`、出發日不得早於 server 當下今天、回程日不得早於出發日；空白視為必填驗證失敗，顯示錯誤 toast、整表不儲存、草稿保留。
-- **航空公司**：可搜尋的多選下拉（與目的地類似的 combobox／listbox）：可依代碼／中文名／英文名片段不分大小寫過濾，列出內建航空公司對照表全部選項＋目前清單中的自訂代碼；選項顯示名稱與代碼（中文名優先，無中文用英文名，兩者皆無用代碼本身，例如 `U2` → `easyJet（U2）`、`CI` → `中華航空（CI）`、`ZZ` → `ZZ`），可勾選／取消多家，目前已選清單以標籤持續顯示。保留「新增 2 碼代碼」輸入：任意 2 碼英數（trim、轉大寫、去重），非法或重複顯示錯誤 toast 且不加入草稿。已移除「重設航空公司」按鈕。至少保留 1 家：嘗試取消最後一家時不變更草稿並顯示錯誤 toast；server 亦拒絕空清單。所有清單改動只更新草稿，按套用才儲存。
-- **每日推播**：開關＋時間輸入（嚴格兩位數 24 小時制 `HH:MM`，`00:00`～`23:59`）。時間輸入在手機顯示**完整鍵盤**（不使用 `inputmode="numeric"` 等只出數字鍵盤的模式，可輸入冒號）。開啟時 `start_date` 規則沿用現行 `/notify HH:MM`（`notify_start_date`：設定時間晚於目前本地時間則為今天，否則明天；不另查當日已推狀態，當日已推由每日 push claim 排除）。關閉清除時間並關閉，保留當日已推狀態（沿用舊 `/notify off`）；停用狀態下不驗證時間欄位內容（即使草稿含非法／非空字串，套用仍成功關閉並清空 server 時間）。開啟時非法時間於套用顯示錯誤 toast、整表不儲存、草稿保留。
+- **套用（整表原子儲存）**：位於設定表單最下方（每日推播區塊之後、查詢結果之前）的唯一「套用」按鈕；各欄位沒有個別套用按鈕。按下時先驗證整份草稿並送出一次 `PUT /api/line-web/settings`：全部欄位合法才在同一 SQLite transaction 寫入 `user_search_settings`、`user_airline_settings`、`user_notify_settings`；任一欄位非法或 client／server／網路失敗時，server 全部欄位維持目前值（不得部分寫入），顯示失敗 toast，所有草稿保留。成功顯示成功 toast 並以 server 回傳值更新頁面。套用進行中按鈕停用、防止重複送出。套用會把當下所有欄位（即使等於 config 預設）寫成個人 override；日後修改 config 預設不會影響已按過套用的使用者。
+- **還原變更**：按「還原變更」時重新 `GET /api/line-web/settings` 取得 server 當下已存值、丟棄所有未套用草稿並更新控制項；不修改 server 資料、不清除個人設定或 token。`GET` 設定與還原為純讀取：跨日後已過期的日期等資料只在記憶體正規化回傳，不寫回 DB。成功顯示 toast；讀取失敗顯示錯誤 toast、server 不受影響且草稿保留。
+- **未套用防護與立即查詢**：表單值與最近一次載入／套用／還原的 server 值不同（正規化後比較：目的地 trim／大寫、航空公司集合、推播開關與時間欄內容）即視為有未儲存改動。此時按「立即查詢」不呼叫查詢 API、不查價、不扣每日額度或限流，只顯示提示先按「套用」的錯誤 toast，草稿保留。沒有未儲存改動時以 server 已存設定呼叫 `POST /api/line-web/query`；結果列表與「查詢中」／筆數／無結果／錯誤狀態維持在查詢結果區顯示（非 toast）；查詢不自動儲存草稿。查詢與 LINE／Telegram `/result`、每日推播、HTTP API 共用同一 provider 管線、當日快取、每日額度與全域短時限流；快取命中不呼叫 provider、不扣額度；驗證失敗不呼叫 provider、不扣額度；不送任何 LINE／Telegram 訊息。
+- **目的地**：可輸入的搜尋下拉（combobox）＋整表「套用」。靜態清單收錄東亞、東南亞熱門旅遊地國際機場與義大利機場（每筆含 IATA 3 碼、中文名、英文名），可依代碼／中文／英文片段不分大小寫過濾並選取；選取或輸入只更新草稿，也可直接輸入清單外合法 3 碼 IATA（trim 後轉大寫、不得等於 config `origin`）。非法格式或等於出發地於套用時顯示錯誤 toast、整表不儲存。提示文字引導選取／輸入後按表單最下方「套用」。
+- **出發／回程日期**：兩個原生 HTML `<input type="date">`（datepicker，不自行繪製月曆）。出發日可選今天或之後任一日期（`min` 為 server 當日 `today`、無上限），回程日可選出發日或之後任一日期（`min` 為出發日、無上限），同日允許；已儲存的日期依儲存值顯示。變更出發日時若新出發日晚於目前回程日，回程日自動改為新出發日；目前回程日仍不早於新出發日則維持；目前回程日為空白時維持空白（不自動填入）。按套用時驗證兩個日期皆為合法 `YYYY-MM-DD`、出發日不得早於 server 當下今天、回程日不得早於出發日；空白視為必填驗證失敗，顯示錯誤 toast、整表不儲存、草稿保留。
+- **航空公司**：可搜尋的多選下拉（與目的地類似的 combobox／listbox）：可依代碼／中文名／英文名片段不分大小寫過濾，列出內建航空公司對照表全部選項＋目前清單中的自訂代碼；選項顯示名稱與代碼（中文名優先，無中文用英文名，兩者皆無用代碼本身，例如 `U2` → `easyJet（U2）`、`CI` → `中華航空（CI）`、`ZZ` → `ZZ`），可勾選／取消多家，目前已選清單以標籤持續顯示。提供「新增 2 碼代碼」輸入：任意 2 碼英數（trim、轉大寫、去重），非法或重複顯示錯誤 toast 且不加入草稿。至少需選 1 家：嘗試取消最後一家時不變更草稿並顯示錯誤 toast；server 亦拒絕空清單。所有清單改動只更新草稿，按套用才儲存。
+- **每日推播**：開關＋時間輸入（嚴格兩位數 24 小時制 `HH:MM`，`00:00`～`23:59`）。時間輸入在手機顯示**完整鍵盤**（不使用 `inputmode="numeric"` 等只出數字鍵盤的模式，可輸入冒號）。開啟時 `start_date` 由 `notify_start_date` 決定：設定時間晚於目前本地時間則為今天，否則明天；當日已推由每日 push claim 排除。關閉時清除時間並關閉推播，當日已推狀態保留；停用狀態下不驗證時間欄位內容（即使草稿含非法／非空字串，套用仍成功關閉並清空 server 時間）。開啟時非法時間於套用顯示錯誤 toast、整表不儲存、草稿保留。
 - **Toast**：表單操作結果以頁面上的兩個 live region toast 呈現（成功 `role="status"`、失敗 `role="alert"`），自動消失、不阻塞操作、不搶焦點、文字以 `textContent` 設定。範圍包含套用成功、套用失敗（欄位驗證、server、網路）、還原成功／失敗、未套用時查詢提醒、航空公司新增非法／重複、嘗試取消最後一家。查詢中／筆數／結果／查詢錯誤／無結果維持在查詢結果區，不改用 toast。載入與 token 認證失敗維持整頁提示。
 - **查詢結果**：成功以總價升冪顯示最多 20 筆，每筆含航空公司名稱＋代碼、出發地／目的地、出發日／回程日、出發／抵達時間、時長、來回總價（NT$）、來源、查詢時間與安全連結（僅 `http(s)` URL，`target="_blank" rel="noopener noreferrer"`）。狀態文案：`results` 列結果；`no_results`「查無符合條件的機票。」；`quota_exhausted`「查價額度已用盡，請明天再試。」；`rate_limited`「查詢次數過多，請稍後再試。」；`unconfigured`「目前尚未設定可用查價來源，無法查詢機票」；`error`「查詢暫時無法完成，請稍後再試。」（不回傳 provider 內部 `error_message`）。
 
@@ -42,26 +42,15 @@ LINE 與 Telegram 使用者都透過同一個單頁設定網頁 `GET /line/setti
 | Method / Path | Auth | Request | 成功回應（200）／備註 |
 | --- | --- | --- | --- |
 | `POST /api/line-web/token/exchange` | 短效 token（body） | JSON `{"token":"<short>"}` | `{"token":"<long>","expires_at":"<ISO8601 now+1 day>","token_type":"Bearer"}`；malformed body 400；無效／過期／重複使用／偽造 401 `invalid_token`；原子消費短效 token。 |
-| `GET /api/line-web/settings` | Bearer long | 無 | `origin`、`destination`、`date_start`、`date_end`、`airlines`（排序後有效清單）、`notify`（`{"enabled":bool,"time":null\|"HH:MM"}`）、`today`、`date_bounds`（只含 `start_min` = 今天；已移除舊 `start_max`／`return_max_offset_days`）、`airports`（`code/zh/en` 清單）、`airlines_catalog`（`code/zh/en` 全表，無中文者 `zh:null`）。數值為套用個人 override／config／動態預設後的有效值。 |
+| `GET /api/line-web/settings` | Bearer long | 無 | `origin`、`destination`、`date_start`、`date_end`、`airlines`（排序後有效清單）、`notify`（`{"enabled":bool,"time":null\|"HH:MM"}`）、`today`、`date_bounds`（含 `start_min` = 今天）、`airports`（`code/zh/en` 清單）、`airlines_catalog`（`code/zh/en` 全表，無中文者 `zh:null`）。數值為套用個人 override／config／動態預設後的有效值。 |
 | `PUT /api/line-web/settings` | Bearer long | 整表 JSON：`{"destination":" kix ","date_start":"YYYY-MM-DD","date_end":"YYYY-MM-DD","airlines":["CI","BR"],"notify":{"enabled":true,"time":"HH:MM"}}`（`notify.enabled:false` 時 `time` 可省略或不驗證） | 200 最新 settings payload。先驗證全部欄位（目的地正規化／不等於 origin；日期嚴格 `YYYY-MM-DD`、出發日 ≥ 今天、回程 ≥ 出發、同日允許、無上限；航空公司 trim／大寫／去重／至少 1 家、每碼 2 碼英數；notify 關閉不驗時間，開啟需嚴格 `HH:MM`），再由 store 以單一 SQLite transaction 寫 `user_search_settings`＋`user_airline_settings`＋`user_notify_settings`（關閉時刪 notify 列、保留 `user_daily_push_state`）。任一欄位非法回 400 `field=destination\|date_start\|date_end\|airlines\|notify\|enabled\|time`，全部欄位不儲存；malformed JSON／非物件回 400 `invalid_request`；驗證失敗不查價、不扣額度。 |
-| `POST /api/line-web/query` | Bearer long | 無（沿用已儲存有效設定） | 200：`{"status":"results","offers":[...],"failed_dates":[...]}` 或非 results 狀態＋`message`（見上述文案）；`offers` 欄位同既有 `/explore-flights-price`，最多 20 筆、依總價升冪；不送 LINE／Telegram 訊息。 |
-
-### Legacy 單欄位與 reset 端點（保留、deprecated）
-
-下列既有端點為相容而保留（同一認證與 payload 格式，現在接受 LINE／Telegram token），**網頁不再呼叫**、文件不再保證新功能使用；新設定流程一律使用整表 `PUT /api/line-web/settings`：
-
-- `PUT /api/line-web/settings/destination`（`{"destination":" kix "}`）
-- `PUT /api/line-web/settings/dates`（`{"date_start":"YYYY-MM-DD","date_end":"YYYY-MM-DD"}`）
-- `PUT /api/line-web/settings/airlines`（`{"airlines":["CI","BR"]}`）
-- `POST /api/line-web/settings/airlines/reset`（清除 airlines override）
-- `PUT /api/line-web/notify`（`{"enabled":true,"time":"HH:MM"}` 或 `{"enabled":false}`）
-- `POST /api/line-web/reset`（清除個人搜尋設定、航空公司 override、推播設定與當日已推狀態，回 config／動態預設；不清 token／登記名單）
+| `POST /api/line-web/query` | Bearer long | 無（沿用已儲存有效設定） | 200：`{"status":"results","offers":[...],"failed_dates":[...]}` 或非 results 狀態＋`message`（見上述文案）；`offers` 欄位同 `/explore-flights-price`，最多 20 筆、依總價升冪；不送 LINE／Telegram 訊息。 |
 
 ## 部署與設定
 
-- **必填 `PUBLIC_BASE_URL`**：需為合法 `https://` 根網址（例如既有 ngrok reserved domain，不可含 path／query／fragment，尾端斜線正規化移除）；缺少或非法時服務啟動失敗並給明確錯誤。LINE 與 Telegram 的設定入口按鈕皆以它組出。部署新版前先更新 `.env` 的 `PUBLIC_BASE_URL`，再重啟服務。
-- 新網頁由既有單一 FastAPI 服務直接提供，經既有公開 HTTPS 入口（例如 ngrok）在聊天 in-app browser 開啟；不需新增服務或依賴。若公開入口有 ngrok 免費方案 interstitial，請在實際裝置確認導覽可正常開啟。
-- 前端所有 `fetch`（GET／POST）皆附 `ngrok-skip-browser-warning: 1` 請求 header，避免 ngrok 免費方案把 API GET 回應換成瀏覽器警告 HTML（進而造成頁面資料解析失敗／空白）。頁面資源已內嵌於 HTML，不會另外被警告頁攔截。
-- 首次以瀏覽器開啟 ngrok 免費網域的文件導覽仍會看到一次 ngrok 瀏覽器警告頁（`ERR_NGROK_6024`，每個瀏覽器／網域約 7 天一次；付費方案可移除）；按 **Visit Site** 後設定 cookie 並重新載入即可。這是 ngrok 免費方案限制，無法由 repo 設定移除。
-- 短效 token 位於聊天訊息按鈕網址 fragment 與聊天記錄中，10 分鐘後失效；請勿轉分享設定連結。長效 token 存於該瀏覽器 `localStorage`，新簽發與既有未過期 token 皆最長至簽發後 24 小時失效；目前沒有登出／遠端撤銷 UI，清除瀏覽器儲存或等過期即可，從聊天室重新開頁會換發新 token。
+- **必填 `PUBLIC_BASE_URL`**：需為合法 `https://` 根網址（例如 ngrok reserved domain，不可含 path／query／fragment，尾端斜線正規化移除）；缺少或非法時服務啟動失敗並給明確錯誤。LINE 與 Telegram 的設定入口按鈕皆以它組出。修改 `.env` 後重新啟動服務。
+- 設定網頁由單一 FastAPI 服務直接提供，經公開 HTTPS 入口（例如 ngrok）在聊天 in-app browser 開啟；不需新增服務或依賴。若公開入口有 ngrok 免費方案 interstitial，請在實際裝置確認導覽可正常開啟。
+- 前端所有 `fetch`（GET／POST）皆附 `ngrok-skip-browser-warning: 1` 請求 header，避免 ngrok 免費方案把 API GET 回應換成瀏覽器警告 HTML（進而造成頁面資料解析失敗／空白）。頁面資源已內嵌於 HTML，不會被警告頁攔截。
+- 首次以瀏覽器開啟 ngrok 免費網域的文件導覽會看到一次 ngrok 瀏覽器警告頁（`ERR_NGROK_6024`，每個瀏覽器／網域約 7 天一次；付費方案可移除）；按 **Visit Site** 後設定 cookie 並重新載入即可。這是 ngrok 免費方案限制，無法由 repo 設定移除。
+- 短效 token 位於聊天訊息按鈕網址 fragment 與聊天記錄中，10 分鐘後失效；請勿轉分享設定連結。長效 token 存於該瀏覽器 `localStorage`，最長至簽發後 24 小時失效；目前沒有登出／遠端撤銷 UI，清除瀏覽器儲存或等過期即可，從聊天室重新開頁會換發新 token。
 - 原生 `<input type="date">` 的行動裝置外觀與推播時間完整鍵盤為平台／瀏覽器行為，需在真手機人工確認（見 `known-limitations.md`）。

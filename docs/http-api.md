@@ -1,6 +1,6 @@
 # HTTP 查詢 API
 
-`GET /explore-flights-price` 回傳與 LINE／Telegram `/result` 同一管線的 JSON 結果（舊 `GET /query` 已移除）。此既有端點契約不變，使用 `HTTP_QUERY_TOKEN` 靜態 Bearer token；LINE／Telegram 共用設定網頁使用另外的新 `/api/line-web/*` 路徑與短效換 1 天長效 token 體系（見 `web-settings.md`），不會呼叫本端點，網頁長效 token 也不能用於本端點。參數皆選填，fallback：`destination` → config `destination`、`airlines` → config `airlines`、`date_start` → 當日動態預設出發日（明天）、`date_end` → 當日動態預設回程日（出發 +7 天）。API 不讀寫個人設定；相同有效條件與聊天查詢共用快取、短時限流與每日額度。
+`GET /explore-flights-price` 回傳與 LINE／Telegram `/result` 同一管線的 JSON 結果，使用 `HTTP_QUERY_TOKEN` 靜態 Bearer token。LINE／Telegram 共用設定網頁使用 `/api/line-web/*` 路徑與短效換 1 天長效 token 體系（見 `web-settings.md`），認證與本端點分離；網頁長效 token 不能用於本端點。參數皆選填，fallback：`destination` → config `destination`、`airlines` → config `airlines`、`date_start` → 當日動態預設出發日（明天）、`date_end` → 當日動態預設回程日（出發 +7 天）。API 不讀寫個人設定；相同有效條件與聊天查詢共用快取、短時限流與每日額度。
 
 ## 參數
 
@@ -9,9 +9,9 @@
 | `destination` | IATA 3 碼（trim 後轉大寫），不得等於 config `origin`。 |
 | `airlines` | 選填，逗號分隔的 2 碼航空代碼（trim／轉大寫／去重）；覆寫 config 預設清單。空值或含非法代碼回 400 `field=airlines`。 |
 | `date_start` | 出發日，嚴格 `YYYY-MM-DD`；今天起可查，早於今天回 400。 |
-| `date_end` | 回程日，嚴格 `YYYY-MM-DD`；不得早於 `date_start`（同日允許）；無 14 天區間上限。 |
+| `date_end` | 回程日，嚴格 `YYYY-MM-DD`；不得早於 `date_start`（同日允許）；無區間上限。 |
 
-- 舊參數 `trip_days` 忽略（不報錯、不影響日期語意）；未知參數忽略；重複參數取最後一個。
+- 未知參數忽略；重複參數取最後一個。
 - 參數先合併生效（含 fallback 預設日期）再驗證；只帶單邊 `date_start`／`date_end` 時另一邊用當日動態預設，合併結果不合法同樣回 400，因此自訂區間通常需同時帶 `date_start` 與 `date_end`。
 
 ## 驗證順序與狀態
