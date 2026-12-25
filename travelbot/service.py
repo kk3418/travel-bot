@@ -261,18 +261,40 @@ class TravelBotService:
                 max_stops=0,
             )
             if outcome.status == "no_results":
-                logger.info(
-                    "No direct flights for %s->%s; retrying with one stop.",
-                    effective.origin,
-                    effective.destination,
-                )
-                outcome = await self._search_attempt(
-                    local_date,
-                    current,
-                    effective,
-                    enforce_rate_limit=enforce_rate_limit,
-                    max_stops=1,
-                )
+                # A slow direct provider call can cross midnight. Recompute
+                # the current local day and criteria before charging the
+                # fallback call or caching its result under the wrong day.
+                previous_effective = effective
+                current = self.now()
+                local_date = current.date()
+                effective = resolve_for(local_date)
+                prechecked = self._precheck_outcome(local_date, effective)
+                if prechecked is not None:
+                    return prechecked
+                if effective != previous_effective:
+                    # A new day can change dynamic default dates; restart
+                    # the new criteria with direct-only before any fallback.
+                    outcome = await self._search_attempt(
+                        local_date,
+                        current,
+                        effective,
+                        enforce_rate_limit=enforce_rate_limit,
+                        max_stops=0,
+                    )
+                if outcome.status == "no_results":
+                    logger.info(
+                        "No direct flights for %s->%s; retrying with "
+                        "one stop.",
+                        effective.origin,
+                        effective.destination,
+                    )
+                    outcome = await self._search_attempt(
+                        local_date,
+                        current,
+                        effective,
+                        enforce_rate_limit=enforce_rate_limit,
+                        max_stops=1,
+                    )
             if outcome.status == "results":
                 self._cache[self._cache_key(local_date, effective)] = outcome
             return outcome

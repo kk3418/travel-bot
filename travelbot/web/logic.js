@@ -117,13 +117,22 @@
     return normalized;
   }
 
-  function resolveDestinationCode(value) {
+  function resolveDestinationCode(value, airports) {
     if (typeof value !== "string") return "";
     const trimmed = value.trim();
     if (!trimmed) return "";
     if (/^[A-Za-z]{3}$/.test(trimmed)) return trimmed.toUpperCase();
-    const match = trimmed.match(/[（(]\s*([A-Za-z]{3})\s*[)）]\s*$/);
-    if (match) return match[1].toUpperCase();
+    if (Array.isArray(airports)) {
+      const matched = airports.find(
+        (airport) =>
+          airport &&
+          typeof airport === "object" &&
+          formatAirportLabel(airport) === trimmed
+      );
+      if (matched && typeof matched.code === "string") {
+        return matched.code.trim().toUpperCase();
+      }
+    }
     return trimmed.toUpperCase();
   }
 
@@ -196,7 +205,7 @@
     return `${name}（${code}）`;
   }
 
-  function normalizeDraft(draft) {
+  function normalizeDraft(draft, airports) {
     const source = draft && typeof draft === "object" ? draft : {};
     const airlines = Array.isArray(source.airlines)
       ? Array.from(
@@ -213,7 +222,7 @@
     const notifyTime =
       typeof source.notifyTime === "string" ? source.notifyTime.trim() : "";
     return {
-      destination: resolveDestinationCode(source.destination),
+      destination: resolveDestinationCode(source.destination, airports),
       dateStart:
         typeof source.dateStart === "string" ? source.dateStart.trim() : "",
       dateEnd:
@@ -224,9 +233,9 @@
     };
   }
 
-  function draftsEqual(left, right) {
-    const a = normalizeDraft(left);
-    const b = normalizeDraft(right);
+  function draftsEqual(left, right, airports) {
+    const a = normalizeDraft(left, airports);
+    const b = normalizeDraft(right, airports);
     if (
       a.destination !== b.destination ||
       a.dateStart !== b.dateStart ||

@@ -36,6 +36,7 @@ function makeElement(tag) {
     max: "",
     children: [],
     parent: null,
+    ownerDocument: null,
     listeners: {},
     attrs: {},
     _classes: new Set(),
@@ -68,11 +69,22 @@ function makeElement(tag) {
     },
     focus() { focusCalls += 1; },
     click() {
-      (this.listeners.click || []).forEach((fn) => fn({
+      const event = {
         preventDefault() {},
+        stopPropagation() { this._stopped = true; },
         target: this,
         currentTarget: this,
-      }));
+      };
+      let node = this;
+      while (node) {
+        event.currentTarget = node;
+        (node.listeners.click || []).forEach((fn) => fn(event));
+        if (event._stopped) return;
+        node = node.parent;
+      }
+      if (this.ownerDocument && this.ownerDocument._dispatchClick) {
+        this.ownerDocument._dispatchClick(event);
+      }
     },
   };
   return el;
@@ -144,9 +156,23 @@ function makeEnv(fetchImpl, options) {
     "queryStatus", "resultsList",
   ];
   const elements = {};
+  const docListeners = {};
+  const document = {
+    getElementById(id) { return elements[id] || null; },
+    addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
+    createElement(tag) {
+      const el = makeElement(tag);
+      el.ownerDocument = document;
+      return el;
+    },
+    _dispatchClick(event) {
+      (docListeners.click || []).forEach((fn) => fn(event));
+    },
+  };
   ids.forEach((id) => {
     elements[id] = makeElement(id);
     elements[id].id = id;
+    elements[id].ownerDocument = document;
   });
   elements.destinationCombo.appendChild(elements.destinationInput);
   elements.destinationCombo.appendChild(elements.destinationList);
@@ -157,12 +183,6 @@ function makeEnv(fetchImpl, options) {
   elements.airlineDropdownButton.setAttribute("aria-expanded", "false");
   elements.airlinePanel.hidden = true;
   elements.airlineList.hidden = true;
-  const docListeners = {};
-  const document = {
-    getElementById(id) { return elements[id] || null; },
-    addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
-    createElement(tag) { return makeElement(tag); },
-  };
   const storageMap = new Map();
   if (opts.stored) storageMap.set("travelbot.lineWeb.longToken", opts.stored);
   const storage = {
@@ -468,6 +488,7 @@ class WebSettingsJsTests(unittest.TestCase):
   env.elements.addAirlineInput.value = " zz ";
   env.elements.addAirlineButton.click();
   assert.strictEqual(env.elements.addAirlineInput.value, "");
+  assert.strictEqual(env.elements.airlinePanel.hidden, false);
   chips = env.elements.airlineSelection.children.map((c) => c.textContent);
   assert.ok(chips.includes("ZZ"));
 
@@ -931,6 +952,21 @@ class WebSettingsJsTests(unittest.TestCase):
     "日本・福岡機場（FUK）"
   );
 
+  // Arbitrary text that merely ends with a 3-letter code in parentheses is
+  // not a valid display label; validation must still reject it.
+  env.elements.destinationInput.value = "foo(KIX)";
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 2);
+  assert.match(env.elements.toastError.textContent, /目的地需為 3 碼/);
+  assert.strictEqual(env.elements.destinationInput.value, "foo(KIX)");
+  env.elements.destinationInput.value = "日本・福岡機場（TPE）";
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 2);
+  assert.match(env.elements.toastError.textContent, /目的地需為 3 碼/);
+  env.elements.destinationInput.value = "日本・福岡機場（FUK）";
+
   // Selecting the already-saved destination does not count as a draft change.
   fireEvent(env.elements.destinationInput, "focus");
   findButton(env.elements.destinationList, "日本・福岡機場（FUK）").click();
@@ -981,6 +1017,21 @@ class WebSettingsJsTests(unittest.TestCase):
       (chip) => chip.textContent === "中華航空（CI）"
     ),
     false
+  );
+
+  // Real browser clicks bubble to document; adding a custom airline from its
+  // controls outside the panel must not collapse the panel.
+  env.elements.addAirlineInput.click();
+  assert.strictEqual(panel.hidden, false);
+  env.elements.addAirlineInput.value = "9c";
+  env.elements.addAirlineButton.click();
+  assert.strictEqual(panel.hidden, false);
+  assert.strictEqual(trigger.attrs["aria-expanded"], "true");
+  assert.strictEqual(
+    env.elements.airlineSelection.children.some(
+      (chip) => chip.textContent === "9C"
+    ),
+    true
   );
 
   // Trigger toggles closed; Escape on the focused trigger also closes.

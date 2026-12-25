@@ -457,11 +457,11 @@
 
   function isDirty() {
     if (!state) return false;
-    return !Logic.draftsEqual(readDraft(), baselineDraft());
+    return !Logic.draftsEqual(readDraft(), baselineDraft(), state.airports);
   }
 
   function validateDraft(draft) {
-    const normalized = Logic.normalizeDraft(draft);
+    const normalized = Logic.normalizeDraft(draft, state.airports);
     if (!/^[A-Z]{3}$/.test(normalized.destination)) {
       return "目的地需為 3 碼 IATA 機場代碼。";
     }
@@ -511,7 +511,7 @@
       showToast("error", validation);
       return;
     }
-    const normalized = Logic.normalizeDraft(draft);
+    const normalized = Logic.normalizeDraft(draft, state.airports);
     const body = {
       destination: normalized.destination,
       date_start: normalized.dateStart,
@@ -695,9 +695,10 @@
     if (trimmed === currentLabel || trimmed.toUpperCase() === currentCode) {
       return "";
     }
-    const resolvedCode = Logic.resolveDestinationCode(raw);
+    const resolvedCode = Logic.resolveDestinationCode(raw, state.airports);
     if (
       resolvedCode &&
+      resolvedCode.length === 3 &&
       Array.isArray(state.airports) &&
       state.airports.some(function (airport) {
         return airport && airport.code === resolvedCode;
@@ -761,6 +762,17 @@
       }
     });
 
+    function isInsideAirlineControls(target) {
+      return Boolean(
+        (elements.airlineCombo &&
+          elements.airlineCombo.contains(target)) ||
+          (elements.addAirlineInput &&
+            elements.addAirlineInput.contains(target)) ||
+          (elements.addAirlineButton &&
+            elements.addAirlineButton.contains(target))
+      );
+    }
+
     document.addEventListener("click", function (event) {
       if (
         elements.destinationCombo &&
@@ -768,10 +780,7 @@
       ) {
         hideDestinationOptions();
       }
-      if (
-        elements.airlineCombo &&
-        !elements.airlineCombo.contains(event.target)
-      ) {
+      if (!isInsideAirlineControls(event.target)) {
         hideAirlineOptions();
       }
     });

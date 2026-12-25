@@ -72,19 +72,35 @@ assert.strictEqual(
 );
 assert.strictEqual(L.airportLabelForCode(airports, "XYZ"), "XYZ");
 assert.strictEqual(L.resolveDestinationCode(" kix "), "KIX");
-assert.strictEqual(L.resolveDestinationCode("日本・關西國際機場（KIX）"), "KIX");
-assert.strictEqual(L.resolveDestinationCode("測試(KIX)"), "KIX");
+assert.strictEqual(
+  L.resolveDestinationCode("日本・關西國際機場（KIX）", airports),
+  "KIX"
+);
+assert.strictEqual(
+  L.resolveDestinationCode("日本・關西國際機場（KIX）"),
+  "日本・關西國際機場（KIX）"
+);
+assert.strictEqual(L.resolveDestinationCode("測試(KIX)"), "測試(KIX)");
+assert.strictEqual(L.resolveDestinationCode("foo(KIX)", airports), "FOO(KIX)");
+assert.strictEqual(
+  L.resolveDestinationCode("日本・福岡機場（TPE）", airports),
+  "日本・福岡機場（TPE）"
+);
 assert.strictEqual(L.resolveDestinationCode(""), "");
 assert.strictEqual(L.resolveDestinationCode(null), "");
 assert.strictEqual(
   L.draftsEqual(
     { destination: "日本・關西國際機場（KIX）", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], notifyEnabled: false, notifyTime: "" },
-    { destination: "KIX", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], notifyEnabled: false, notifyTime: "" }
+    { destination: "KIX", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], notifyEnabled: false, notifyTime: "" },
+    airports
   ),
   true
 );
 assert.strictEqual(
-  L.normalizeDraft({ destination: " 日本・關西國際機場（KIX） " }).destination,
+  L.normalizeDraft(
+    { destination: " 日本・關西國際機場（KIX） " },
+    airports
+  ).destination,
   "KIX"
 );
 

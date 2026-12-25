@@ -1159,13 +1159,16 @@ class ExploreFlightsPriceCrossMidnightTests(unittest.IsolatedAsyncioTestCase):
                     )
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json()["status"], "no_results")
-                # Each no_results search tries direct then one-stop.
-                self.assertEqual(len(provider.plans), 4)
+                # Each no_results search tries direct then one-stop. The
+                # first request's direct call crosses midnight, so its new
+                # day criteria restart direct-first before any fallback.
+                self.assertEqual(len(provider.plans), 5)
                 self.assertEqual(
                     [plan.date_start for plan in provider.plans],
                     [
                         date(2026, 12, 15),
-                        date(2026, 12, 15),
+                        date(2026, 12, 16),
+                        date(2026, 12, 16),
                         date(2026, 12, 16),
                         date(2026, 12, 16),
                     ],
@@ -1174,10 +1177,11 @@ class ExploreFlightsPriceCrossMidnightTests(unittest.IsolatedAsyncioTestCase):
                     provider.plans[0].date_end, date(2026, 12, 22)
                 )
                 self.assertEqual(
-                    provider.plans[2].date_end, date(2026, 12, 23)
+                    [plan.date_end for plan in provider.plans[1:]],
+                    [date(2026, 12, 23)] * 4,
                 )
-                self.assertEqual(store.search_count(date(2026, 12, 14)), 2)
-                self.assertEqual(store.search_count(date(2026, 12, 15)), 2)
+                self.assertEqual(store.search_count(date(2026, 12, 14)), 1)
+                self.assertEqual(store.search_count(date(2026, 12, 15)), 4)
             finally:
                 store.close()
 

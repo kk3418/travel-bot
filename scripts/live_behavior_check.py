@@ -262,6 +262,7 @@ async def run_immediate_live() -> bool:
             await service.handle_immediate_query(
                 ReplyTarget("reply-1"), Recipient(LINE_CHANNEL, "U-test")
             )
+            first_calls = len(provider.plans)
             second = await service.search(manual=True)
             third = await service.search(manual=True)
             fourth = await service.search(manual=True)
@@ -286,7 +287,13 @@ async def run_immediate_live() -> bool:
     assert second.status == "results"
     assert third.status == "results"
     assert fourth.status == "results"
-    assert len(provider.plans) == 1
+    # The first search uses direct-only, plus one fallback when no direct
+    # flights exist; cached repeats must not add provider calls.
+    assert first_calls in (1, 2)
+    assert len(provider.plans) == first_calls
+    assert provider.max_stops_calls[0] == 0
+    if first_calls == 2:
+        assert provider.max_stops_calls[1] == 1
     return True
 
 
@@ -471,6 +478,7 @@ async def run_query_live() -> bool:
                     headers=auth_headers,
                 )
                 cold_seconds = time.perf_counter() - started
+                first_calls = len(provider.plans)
                 second = await client.get(query_path, headers=auth_headers)
         finally:
             server.should_exit = True
@@ -493,8 +501,15 @@ async def run_query_live() -> bool:
         "unconfigured",
         "error",
     }, status
-    assert first.json() == second.json(), "same-day cache should be identical"
-    assert len(provider.plans) == 1, "second query should hit the cache"
+    assert first_calls in (1, 2)
+    assert provider.max_stops_calls[0] == 0
+    if status == "results":
+        assert first.json() == second.json(), "same-day cache should be identical"
+        assert len(provider.plans) == first_calls, "second query should hit the cache"
+        if first_calls == 2:
+            assert provider.max_stops_calls[1] == 1
+    else:
+        assert len(provider.plans) >= first_calls
     assert line.replies == [] and line.pushes == []
     offers = payload["offers"]
     assert len(offers) <= 20

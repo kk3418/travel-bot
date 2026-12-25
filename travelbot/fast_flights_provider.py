@@ -211,6 +211,9 @@ class FastFlightsProvider:
             price = getattr(item, "price", None)
             if isinstance(price, bool) or not isinstance(price, int) or price <= 0:
                 continue
+            # fast-flights only exposes outbound segments in item.flights.
+            # The direct query rejects multi-segment outbound itineraries;
+            # the return leg still relies on Google honoring max_stops=0.
             segments = getattr(item, "flights", None)
             max_segments = 1 if max_stops == 0 else 2
             if not isinstance(segments, list) or not (

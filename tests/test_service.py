@@ -4635,6 +4635,68 @@ class TransferFallbackTests(ServiceTestsBase):
             1,
         )
 
+    async def test_AC5_fallback_after_midnight_claims_new_day_and_caches_there(
+        self,
+    ) -> None:
+        clock = [datetime(2026, 12, 14, 23, 59, 50, tzinfo=TAIPEI)]
+
+        class MidnightFallbackProvider:
+            configured = True
+
+            def __init__(self) -> None:
+                self.calls: list[tuple[int, date]] = []
+
+            async def search(self, criteria, *, now, max_stops: int = 0):
+                self.calls.append((max_stops, now.date()))
+                if max_stops == 0:
+                    clock[0] = datetime(
+                        2026, 12, 15, 0, 0, 10, tzinfo=TAIPEI
+                    )
+                    return (
+                        make_date_result(
+                            criteria.date_start,
+                            return_date=criteria.date_end,
+                            status="no_results",
+                        ),
+                    )
+                return (
+                    make_date_result(
+                        criteria.date_start,
+                        return_date=criteria.date_end,
+                        offers=(make_offer(stops=1),),
+                    ),
+                )
+
+        provider = MidnightFallbackProvider()
+        service, provider, _ = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            daily_search_limit=1,
+        )
+        service._clock = lambda: clock[0]
+        outcome = await service.search(
+            manual=True, criteria=self.search_criteria
+        )
+        self.assertEqual(outcome.status, "results")
+        self.assertEqual(outcome.offers[0].stops, 1)
+        self.assertEqual(
+            provider.calls,
+            [
+                (0, date(2026, 12, 14)),
+                (1, date(2026, 12, 15)),
+            ],
+        )
+        self.assertEqual(self.store.search_count(date(2026, 12, 14)), 1)
+        self.assertEqual(self.store.search_count(date(2026, 12, 15)), 1)
+
+        # The fallback result is cached under the new local day's key.
+        again = await service.search(
+            manual=True, criteria=self.search_criteria
+        )
+        self.assertIs(again, outcome)
+        self.assertEqual(len(provider.calls), 2)
+
     async def test_AC6_push_messages_for_both_channels_include_transfer_tag(
         self,
     ) -> None:
