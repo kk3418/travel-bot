@@ -545,8 +545,8 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         for text in ("/help", "/help extra", "/help@mybot", "/query"):
             await service.handle_inbound(
                 InboundEvent(
-                    recipient=Recipient(TELEGRAM_CHANNEL, "777"),
-                    target=ReplyTarget("777", channel=TELEGRAM_CHANNEL),
+                    recipient=Recipient(TELEGRAM_CHANNEL, "888"),
+                    target=ReplyTarget("888", channel=TELEGRAM_CHANNEL),
                     kind="message",
                     text=text,
                 )
@@ -554,7 +554,8 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(telegram.replies), replies_before)
         self.assertEqual(len(telegram.push_requests), pushes_before)
         self.assertEqual(len(self.provider.plans), plans_before)
-        self.assertNotIn(("line", "888"), store.list_recipients())
+        self.assertNotIn(("telegram", "888"), store.list_recipients())
+        self.assertIn(("telegram", "777"), store.list_recipients())
 
 
 if __name__ == "__main__":

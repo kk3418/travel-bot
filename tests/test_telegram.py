@@ -875,7 +875,7 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
             self.store.list_recipients(), (("telegram", "123"),)
         )
 
-    async def test_AC1_telegram_query_command_acknowledges_and_pushes_result(
+    async def test_AC1_telegram_result_command_acknowledges_and_pushes_result(
         self,
     ) -> None:
         self.store.save_user_search_settings(
