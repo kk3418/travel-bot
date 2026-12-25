@@ -160,6 +160,24 @@ button:focus-visible {
   position: relative;
 }
 
+.combo-trigger {
+  width: 100%;
+}
+
+.combo-panel {
+  margin-top: 8px;
+  padding: 8px;
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.combo-panel .option-list {
+  position: static;
+  margin-top: 4px;
+  box-shadow: none;
+}
+
 .option-list {
   position: absolute;
   z-index: 10;
@@ -257,6 +275,17 @@ button:focus-visible {
 .query-status {
   margin: 12px 0;
   color: var(--muted);
+}
+
+.offer-tag {
+  display: inline-block;
+  margin: 4px 0 2px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #fff3cd;
+  color: #8a5a00;
+  font-size: 0.78rem;
+  font-weight: 600;
 }
 
 .toast-region {

@@ -45,6 +45,8 @@
       "endDate",
       "airlineSelection",
       "airlineCombo",
+      "airlineDropdownButton",
+      "airlinePanel",
       "airlineSearchInput",
       "airlineList",
       "addAirlineInput",
@@ -234,9 +236,13 @@
   }
 
   function renderAll() {
+    const destinationLabel = Logic.airportLabelForCode(
+      state.airports,
+      state.destination
+    );
     elements.routeSummary.textContent =
-      "目前航線：" + state.origin + " ⇄ " + state.destination;
-    elements.destinationInput.value = state.destination;
+      "目前航線：" + state.origin + " ⇄ " + destinationLabel;
+    elements.destinationInput.value = destinationLabel;
     renderDates();
     renderAirlineSelection();
     renderNotify();
@@ -293,15 +299,9 @@
         button.className = "option-button";
         button.setAttribute("role", "option");
         button.setAttribute("aria-selected", "false");
-        button.textContent =
-          airport.code +
-          " — " +
-          (airport.zh || airport.en || "") +
-          (airport.en && airport.en !== airport.zh
-            ? "（" + airport.en + "）"
-            : "");
+        button.textContent = Logic.formatAirportLabel(airport);
         button.addEventListener("click", function () {
-          elements.destinationInput.value = airport.code;
+          elements.destinationInput.value = Logic.formatAirportLabel(airport);
           hideDestinationOptions();
         });
         item.appendChild(button);
@@ -344,9 +344,11 @@
   }
 
   function hideAirlineOptions() {
+    elements.airlinePanel.hidden = true;
     elements.airlineList.hidden = true;
     elements.airlineList.replaceChildren();
     elements.airlineSearchInput.setAttribute("aria-expanded", "false");
+    elements.airlineDropdownButton.setAttribute("aria-expanded", "false");
   }
 
   function renderAirlineList() {
@@ -382,8 +384,18 @@
         elements.airlineList.appendChild(item);
       });
     }
+    elements.airlinePanel.hidden = false;
     elements.airlineList.hidden = false;
     elements.airlineSearchInput.setAttribute("aria-expanded", "true");
+    elements.airlineDropdownButton.setAttribute("aria-expanded", "true");
+  }
+
+  function toggleAirlineDropdown() {
+    if (elements.airlinePanel.hidden) {
+      renderAirlineList();
+    } else {
+      hideAirlineOptions();
+    }
   }
 
   function toggleAirline(code) {
@@ -576,6 +588,12 @@
           offer.airline_code ||
           "航空公司"
       );
+      if (offer && offer.stops === 1) {
+        const tag = document.createElement("span");
+        tag.className = "offer-tag";
+        tag.textContent = "轉機 1 次";
+        item.appendChild(tag);
+      }
       appendTextLine(
         item,
         "offer-line",
@@ -666,17 +684,36 @@
     }
   }
 
+  function destinationFocusQuery() {
+    const raw = elements.destinationInput.value;
+    const trimmed = raw.trim();
+    const currentCode = String(state.destination || "").toUpperCase();
+    const currentLabel = Logic.airportLabelForCode(
+      state.airports,
+      state.destination
+    );
+    if (trimmed === currentLabel || trimmed.toUpperCase() === currentCode) {
+      return "";
+    }
+    const resolvedCode = Logic.resolveDestinationCode(raw);
+    if (
+      resolvedCode &&
+      Array.isArray(state.airports) &&
+      state.airports.some(function (airport) {
+        return airport && airport.code === resolvedCode;
+      })
+    ) {
+      return resolvedCode;
+    }
+    return raw;
+  }
+
   function bindEvents() {
     elements.destinationInput.addEventListener("input", function () {
       renderDestinationOptions(elements.destinationInput.value);
     });
     elements.destinationInput.addEventListener("focus", function () {
-      const current = elements.destinationInput.value.trim().toUpperCase();
-      renderDestinationOptions(
-        current === (state.destination || "")
-          ? ""
-          : elements.destinationInput.value
-      );
+      renderDestinationOptions(destinationFocusQuery());
     });
     elements.destinationInput.addEventListener("keydown", function (event) {
       if (event.key === "Enter" || event.key === "Escape") {
@@ -688,12 +725,27 @@
     elements.startDate.addEventListener("change", onStartDateChange);
     elements.endDate.addEventListener("change", syncDateConstraints);
 
+    elements.airlineDropdownButton.addEventListener(
+      "click",
+      toggleAirlineDropdown
+    );
+    elements.airlineDropdownButton.addEventListener(
+      "keydown",
+      function (event) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          hideAirlineOptions();
+        }
+      }
+    );
     elements.airlineSearchInput.addEventListener("input", function () {
       airlineSearchQuery = elements.airlineSearchInput.value;
       renderAirlineList();
     });
     elements.airlineSearchInput.addEventListener("focus", function () {
-      renderAirlineList();
+      if (!elements.airlinePanel.hidden) {
+        renderAirlineList();
+      }
     });
     elements.airlineSearchInput.addEventListener("keydown", function (event) {
       if (event.key === "Enter" || event.key === "Escape") {

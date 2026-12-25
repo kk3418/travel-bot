@@ -82,8 +82,52 @@
     });
   }
 
-  function filterAirlines(catalog, query) {
-    if (!Array.isArray(catalog)) return [];
+  function formatAirportLabel(airport) {
+    if (!airport || typeof airport !== "object") return "";
+    const code =
+      typeof airport.code === "string" ? airport.code.trim().toUpperCase() : "";
+    if (!code) return "";
+    const country =
+      typeof airport.country === "string" ? airport.country.trim() : "";
+    const name =
+      typeof airport.zh === "string" && airport.zh.trim()
+        ? airport.zh.trim()
+        : typeof airport.en === "string" && airport.en.trim()
+          ? airport.en.trim()
+          : "";
+    if (!name) return code;
+    const displayName = country ? `${country}・${name}` : name;
+    return `${displayName}（${code}）`;
+  }
+
+  function airportLabelForCode(airports, code) {
+    const normalized =
+      typeof code === "string" ? code.trim().toUpperCase() : "";
+    if (!normalized) return "";
+    if (Array.isArray(airports)) {
+      const hit = airports.find(
+        (airport) =>
+          airport &&
+          typeof airport === "object" &&
+          typeof airport.code === "string" &&
+          airport.code.trim().toUpperCase() === normalized
+      );
+      if (hit) return formatAirportLabel(hit);
+    }
+    return normalized;
+  }
+
+  function resolveDestinationCode(value) {
+    if (typeof value !== "string") return "";
+    const trimmed = value.trim();
+    if (!trimmed) return "";
+    if (/^[A-Za-z]{3}$/.test(trimmed)) return trimmed.toUpperCase();
+    const match = trimmed.match(/[（(]\s*([A-Za-z]{3})\s*[)）]\s*$/);
+    if (match) return match[1].toUpperCase();
+    return trimmed.toUpperCase();
+  }
+
+  function filterAirlines(catalog, query) {    if (!Array.isArray(catalog)) return [];
     const raw = typeof query === "string" ? query.trim().toLowerCase() : "";
     if (!raw) return catalog.slice();
     const terms = raw.split(/\s+/).filter(Boolean);
@@ -169,10 +213,7 @@
     const notifyTime =
       typeof source.notifyTime === "string" ? source.notifyTime.trim() : "";
     return {
-      destination:
-        typeof source.destination === "string"
-          ? source.destination.trim().toUpperCase()
-          : "",
+      destination: resolveDestinationCode(source.destination),
       dateStart:
         typeof source.dateStart === "string" ? source.dateStart.trim() : "",
       dateEnd:
@@ -262,6 +303,9 @@
     buildDateOptions,
     adjustReturnDate,
     filterAirports,
+    formatAirportLabel,
+    airportLabelForCode,
+    resolveDestinationCode,
     filterAirlines,
     airlineEntries,
     normalizeAirlineCodeInput,
