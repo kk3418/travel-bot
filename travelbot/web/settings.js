@@ -40,6 +40,7 @@
       "settingsForm",
       "destinationCombo",
       "destinationInput",
+      "destinationClearButton",
       "destinationList",
       "startDate",
       "endDate",
@@ -243,6 +244,7 @@
     elements.routeSummary.textContent =
       "目前航線：" + state.origin + " ⇄ " + destinationLabel;
     elements.destinationInput.value = destinationLabel;
+    syncDestinationClearButton();
     renderDates();
     renderAirlineSelection();
     renderNotify();
@@ -283,6 +285,17 @@
     elements.destinationInput.setAttribute("aria-expanded", "false");
   }
 
+  function syncDestinationClearButton() {
+    elements.destinationClearButton.hidden =
+      elements.destinationInput.value.length === 0;
+  }
+
+  function clearDestinationInput() {
+    elements.destinationInput.value = "";
+    syncDestinationClearButton();
+    renderDestinationOptions("");
+  }
+
   function renderDestinationOptions(query) {
     const matches = Logic.filterAirports(state.airports, query);
     elements.destinationList.replaceChildren();
@@ -302,6 +315,7 @@
         button.textContent = Logic.formatAirportLabel(airport);
         button.addEventListener("click", function () {
           elements.destinationInput.value = Logic.formatAirportLabel(airport);
+          syncDestinationClearButton();
           hideDestinationOptions();
         });
         item.appendChild(button);
@@ -711,7 +725,14 @@
 
   function bindEvents() {
     elements.destinationInput.addEventListener("input", function () {
+      syncDestinationClearButton();
       renderDestinationOptions(elements.destinationInput.value);
+    });
+    elements.destinationClearButton.addEventListener("click", function (event) {
+      if (event && typeof event.preventDefault === "function") {
+        event.preventDefault();
+      }
+      clearDestinationInput();
     });
     elements.destinationInput.addEventListener("focus", function () {
       renderDestinationOptions(destinationFocusQuery());

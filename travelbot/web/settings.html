@@ -25,16 +25,26 @@
 
         <div class="field combo-field" id="destinationCombo">
           <label for="destinationInput">目的地</label>
-          <input
-            id="destinationInput"
-            type="text"
-            autocomplete="off"
-            role="combobox"
-            aria-expanded="false"
-            aria-controls="destinationList"
-            aria-autocomplete="list"
-            placeholder="輸入代碼、中文或英文搜尋"
-          >
+          <div class="combo-input">
+            <input
+              id="destinationInput"
+              type="text"
+              autocomplete="off"
+              role="combobox"
+              aria-expanded="false"
+              aria-controls="destinationList"
+              aria-autocomplete="list"
+              placeholder="輸入代碼、中文或英文搜尋"
+            >
+            <button
+              id="destinationClearButton"
+              type="button"
+              class="combo-clear"
+              aria-label="清除目的地"
+              title="清除目的地"
+              hidden
+            >×</button>
+          </div>
           <ul id="destinationList" class="option-list" role="listbox" hidden></ul>
           <p class="hint">可從清單選取，或直接輸入 3 碼 IATA 後按表單最下方「套用」。</p>
         </div>

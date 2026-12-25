@@ -4,10 +4,52 @@ import json
 import shutil
 import subprocess
 import unittest
+from html.parser import HTMLParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LOGIC_JS = ROOT / "travelbot" / "web" / "logic.js"
+
+_VOID_TAGS = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+}
+
+
+class _ElementAncestors(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self._stack: list[tuple[str, dict[str, str]]] = []
+        self.ancestors: dict[str, list[str]] = {}
+
+    def _record(self, attrs: list[tuple[str, str | None]]) -> dict[str, str]:
+        attr_map = {name: value or "" for name, value in attrs}
+        element_id = attr_map.get("id", "")
+        if element_id:
+            self.ancestors[element_id] = [
+                ancestor_attrs.get("id", "")
+                for _, ancestor_attrs in self._stack
+                if ancestor_attrs.get("id")
+            ]
+        return attr_map
+
+    def handle_starttag(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> None:
+        attr_map = self._record(attrs)
+        if tag not in _VOID_TAGS:
+            self._stack.append((tag, attr_map))
+
+    def handle_startendtag(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> None:
+        self._record(attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        for index in range(len(self._stack) - 1, -1, -1):
+            if self._stack[index][0] == tag:
+                del self._stack[index:]
+                break
 
 
 class WebLogicNodeTests(unittest.TestCase):
@@ -71,6 +113,8 @@ assert.strictEqual(
   "日本・關西國際機場（KIX）"
 );
 assert.strictEqual(L.airportLabelForCode(airports, "XYZ"), "XYZ");
+assert.strictEqual(L.airportLabelForCode(airports, "KUL"), "KUL");
+assert.strictEqual(L.resolveDestinationCode("KUL", airports), "KUL");
 assert.strictEqual(L.resolveDestinationCode(" kix "), "KIX");
 assert.strictEqual(
   L.resolveDestinationCode("日本・關西國際機場（KIX）", airports),
@@ -231,7 +275,15 @@ console.log("OK");
         self.assertIn('id="revertSettingsButton"', html)
         self.assertIn('id="airlineDropdownButton"', html)
         self.assertIn('id="airlinePanel"', html)
+        self.assertIn('id="destinationClearButton"', html)
+        self.assertIn('aria-label="清除目的地"', html)
         self.assertNotIn("autofocus", html)
+        parser = _ElementAncestors()
+        parser.feed(html)
+        self.assertIn(
+            "destinationCombo",
+            parser.ancestors.get("destinationClearButton", []),
+        )
         self.assertIn(">還原變更<", html)
         self.assertIn("表單最下方「套用」", html)
         self.assertIn('type="date"', html)

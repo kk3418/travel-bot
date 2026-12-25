@@ -397,12 +397,19 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
             {"start_min": TODAY.isoformat()},
         )
         airports = {entry["code"]: entry for entry in data["airports"]}
+        self.assertEqual(len(airports), 177)
         self.assertEqual(airports["FUK"]["zh"], "福岡機場")
         self.assertEqual(airports["FUK"]["country"], "日本")
         self.assertEqual(airports["HKG"]["country"], "香港")
         self.assertEqual(airports["MFM"]["country"], "澳門")
-        self.assertEqual(airports["BWN"]["country"], "汶萊")
-        self.assertEqual(airports["DIL"]["country"], "東帝汶")
+        self.assertEqual(airports["FRA"]["country"], "德國")
+        self.assertEqual(airports["MUC"]["country"], "德國")
+        self.assertEqual(airports["CDG"]["country"], "法國")
+        self.assertEqual(airports["LHR"]["country"], "英國")
+        self.assertEqual(airports["JFK"]["country"], "美國")
+        self.assertNotIn("KUL", airports)
+        self.assertNotIn("TPE", airports)
+        self.assertNotIn("ITM", airports)
         self.assertTrue(
             all(entry["country"].strip() for entry in data["airports"])
         )
@@ -419,7 +426,7 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
         self.store.save_user_search_settings(
             "line:U-user",
             UserSearchSettings(
-                destination="KIX",
+                destination="KUL",
                 date_start=date(2028, 1, 1),
                 date_end=date(2028, 1, 10),
                 airlines=("ZZ", "CI"),
@@ -434,12 +441,33 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
         )
         self.assertEqual(response.status_code, 200)
         data = response.json()
-        self.assertEqual(data["destination"], "KIX")
+        self.assertEqual(data["destination"], "KUL")
+        self.assertNotIn(
+            "KUL", {entry["code"] for entry in data["airports"]}
+        )
         self.assertEqual(data["date_start"], "2028-01-01")
         self.assertEqual(data["date_end"], "2028-01-10")
         self.assertEqual(data["airlines"], ["CI", "ZZ"])
         self.assertEqual(
             data["notify"], {"enabled": True, "time": "10:30"}
+        )
+
+        applied = await self.client.put(
+            "/api/line-web/settings",
+            headers=self.bearer(token),
+            json={
+                "destination": "KUL",
+                "date_start": "2028-01-01",
+                "date_end": "2028-01-10",
+                "airlines": ["CI", "ZZ"],
+                "notify": {"enabled": True, "time": "10:30"},
+            },
+        )
+        self.assertEqual(applied.status_code, 200, applied.text)
+        self.assertEqual(applied.json()["destination"], "KUL")
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-user").destination,
+            "KUL",
         )
 
     async def test_AC1_AC8_put_whole_settings_saves_every_field_atomically(
