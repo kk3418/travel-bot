@@ -332,7 +332,7 @@ def _quick_reply(settings_uri: str) -> dict[str, object]:
                 "action": {
                     "type": "message",
                     "label": LINE_QUERY_BUTTON_LABEL,
-                    "text": "/query",
+                    "text": "/result",
                 },
             },
             {

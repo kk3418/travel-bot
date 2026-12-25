@@ -10,23 +10,18 @@ WELCOME_MESSAGE_TEMPLATE = (
     "歡迎使用機票提醒 bot！\n"
     "目前航線：{origin} ⇄ {destination}\n"
     "可用方式：\n"
-    "/query — 立即查詢目前設定\n"
-    "/help — 查看設定頁連結與使用說明\n"
+    "/result — 立即查詢\n"
     "也可使用訊息下方的「開啟設定」按鈕調整個人設定。"
 )
 LINE_WELCOME_MESSAGE_TEMPLATE = (
     "歡迎使用機票提醒 bot！\n"
     "目前航線：{origin} ⇄ {destination}\n"
     "可用方式：\n"
-    "/query — 立即查詢目前設定\n"
+    "/result — 立即查詢\n"
     "/help — 取得設定頁連結（桌面版也可用）\n"
     "也可使用訊息下方的「立即查詢」與「設定」按鈕。"
 )
 LINE_HELP_MESSAGE = (
     "需要調整目的地、出發與回程日期、航空公司或每日推播時間嗎？\n"
     "請點擊下方「開啟設定」開啟設定頁；行動版也可使用訊息下方的「設定」按鈕。"
-)
-TELEGRAM_HELP_MESSAGE = (
-    "需要調整目的地、出發與回程日期、航空公司或每日推播時間嗎？\n"
-    "請點擊下方「開啟設定」開啟設定頁；也可輸入 /query 立即查詢目前設定。"
 )

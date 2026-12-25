@@ -243,7 +243,7 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 await self._post_line_events(
                     client,
                     settings,
-                    [self._message_event("query-second", "U-second", "/query")],
+                    [self._message_event("query-second", "U-second", "/result")],
                 )
                 await asyncio.wait_for(line.reply_event.wait(), timeout=2)
                 self.assertEqual(
@@ -271,7 +271,7 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                         self._message_event(
                             "group-ignored",
                             "U-group",
-                            "/query",
+                            "/result",
                             source_type="group",
                         ),
                         self._message_event("follow-check", "U-check", "/help"),
@@ -399,13 +399,13 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
             async with httpx.AsyncClient(
                 base_url=f"http://127.0.0.1:{port}"
             ) as client:
-                # Search 1: chat /query from the legacy user (FUK).
+                # Search 1: chat /result from the legacy user (FUK).
                 line.reply_event.clear()
                 line.push_event.clear()
                 await self._post_line_events(
                     client,
                     settings,
-                    [self._message_event("q-a", "U-a", "/query")],
+                    [self._message_event("q-a", "U-a", "/result")],
                 )
                 await asyncio.wait_for(line.reply_event.wait(), timeout=2)
                 await asyncio.wait_for(line.push_event.wait(), timeout=2)
@@ -458,7 +458,7 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(provider.plans), 2)
 
                 # A new user can call /help (accepted and registered), then
-                # their uncached /query gets a direct rate reply (no ACK/push).
+                # their uncached /result gets a direct rate reply (no ACK/push).
                 line.reply_event.clear()
                 line.push_event.clear()
                 await self._post_line_events(
@@ -477,7 +477,7 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 await self._post_line_events(
                     client,
                     settings,
-                    [self._message_event("q-c", "U-c", "/query")],
+                    [self._message_event("q-c", "U-c", "/result")],
                 )
                 await asyncio.wait_for(line.reply_event.wait(), timeout=2)
                 self.assertEqual(
@@ -495,7 +495,7 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 await self._post_line_events(
                     client,
                     settings,
-                    [self._message_event("q-a-cache", "U-a", "/query")],
+                    [self._message_event("q-a-cache", "U-a", "/result")],
                 )
                 await asyncio.wait_for(line.reply_event.wait(), timeout=2)
                 self.assertIsInstance(

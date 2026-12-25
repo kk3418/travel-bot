@@ -33,7 +33,7 @@ from travelbot.bot.base import (
     TransportRouter,
     channel_key,
 )
-from travelbot.bot.commands import HELP_USAGE_MESSAGE, QUERY_USAGE_MESSAGE
+from travelbot.bot.commands import RESULT_USAGE_MESSAGE
 from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.bot.telegram import (
     TELEGRAM_MAX_TEXT_CHARS,
@@ -615,46 +615,30 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
             "/airlines",
             "/notify",
             "/reset",
+            "/query",
+            "/help",
         ):
             self.assertNotIn(removed, message.text)
         return button["url"], self._exchange(button["url"])
 
-    async def test_AC10_telegram_help_and_start_have_inline_settings_buttons(
-        self,
-    ) -> None:
-        await self.service.handle_inbound(self._telegram_event("/help"))
-        self.assertEqual(len(self.telegram.replies), 1)
-        help_message = self.telegram.replies[-1][1]
-        help_url, help_short = self._telegram_settings_button(help_message)
-        assert isinstance(help_message, StatusMessage)
-        self.assertIn("/query", help_message.text)
-        exchanged = self.service.web_auth.exchange_short_token(
-            help_short, now=NOW
-        )
-        self.assertIsNotNone(exchanged)
-        long_token, expires_at = exchanged  # type: ignore[misc]
-        self.assertEqual(expires_at, NOW + timedelta(days=1))
-        self.assertEqual(
-            self.service.web_auth.authenticate_long_token(long_token, now=NOW),
-            "telegram:123",
-        )
-
+    async def test_AC4_telegram_start_has_inline_settings_button(self) -> None:
         await self.service.handle_inbound(self._telegram_event(kind="welcome"))
+        self.assertEqual(len(self.telegram.replies), 1)
         welcome_message = self.telegram.replies[-1][1]
         welcome_url, welcome_short = self._telegram_settings_button(
             welcome_message
         )
         assert isinstance(welcome_message, StatusMessage)
-        self.assertIn("/query", welcome_message.text)
-        self.assertIn("/help", welcome_message.text)
+        self.assertIn("/result", welcome_message.text)
+        self.assertNotIn("/help", welcome_message.text)
+        self.assertIn("目前航線：TPE ⇄ FUK", welcome_message.text)
         self.assertIn("歡迎", welcome_message.text)
-        self.assertNotEqual(help_url, welcome_url)
-        self.assertNotEqual(help_short, welcome_short)
         welcome_exchanged = self.service.web_auth.exchange_short_token(
             welcome_short, now=NOW
         )
         self.assertIsNotNone(welcome_exchanged)
-        welcome_long, _ = welcome_exchanged  # type: ignore[misc]
+        welcome_long, expires_at = welcome_exchanged  # type: ignore[misc]
+        self.assertEqual(expires_at, NOW + timedelta(days=1))
         self.assertEqual(
             self.service.web_auth.authenticate_long_token(
                 welcome_long, now=NOW
@@ -666,6 +650,49 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
             UserSearchSettings(),
         )
         self.assertEqual(self.store.list_recipients(), (("telegram", "123"),))
+        self.assertEqual(self.provider.plans, [])
+
+    async def test_AC4_telegram_start_shows_current_saved_destination(
+        self,
+    ) -> None:
+        self.store.save_user_search_settings(
+            "telegram:123",
+            UserSearchSettings(destination="KIX"),
+            NOW,
+        )
+        await self.service.handle_inbound(self._telegram_event(kind="welcome"))
+        welcome_message = self.telegram.replies[-1][1]
+        assert isinstance(welcome_message, StatusMessage)
+        self.assertIn("目前航線：TPE ⇄ KIX", welcome_message.text)
+        self.assertNotIn("TPE ⇄ FUK", welcome_message.text)
+        self.assertNotIn("/help", welcome_message.text)
+        self.assertIn("/result", welcome_message.text)
+        self._telegram_settings_button(welcome_message)
+        self.assertEqual(self.provider.plans, [])
+
+    async def test_AC4_telegram_start_updates_after_settings_change(
+        self,
+    ) -> None:
+        self.store.save_user_search_settings(
+            "telegram:123",
+            UserSearchSettings(destination="KIX"),
+            NOW,
+        )
+        await self.service.handle_inbound(self._telegram_event(kind="welcome"))
+        first = self.telegram.replies[-1][1]
+        assert isinstance(first, StatusMessage)
+        self.assertIn("目前航線：TPE ⇄ KIX", first.text)
+
+        self.store.save_user_search_settings(
+            "telegram:123",
+            UserSearchSettings(destination="NRT"),
+            NOW,
+        )
+        await self.service.handle_inbound(self._telegram_event(kind="welcome"))
+        second = self.telegram.replies[-1][1]
+        assert isinstance(second, StatusMessage)
+        self.assertIn("目前航線：TPE ⇄ NRT", second.text)
+        self.assertNotIn("TPE ⇄ KIX", second.text)
 
     async def test_AC11_telegram_settings_url_and_short_token_binding(self) -> None:
         url = self.service.telegram_settings_url("777")
@@ -684,26 +711,31 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-    async def test_AC11_telegram_help_extra_returns_usage_error_no_button(
-        self,
-    ) -> None:
+    async def test_AC1_telegram_result_extra_returns_usage_error(self) -> None:
         await self.service.handle_inbound(
-            self._telegram_event("/help extra")
+            self._telegram_event("/result extra")
         )
         self.assertEqual(len(self.telegram.replies), 1)
         reply = self.telegram.replies[-1][1]
         self.assertIsInstance(reply, StatusMessage)
         assert isinstance(reply, StatusMessage)
-        self.assertEqual(reply.text, HELP_USAGE_MESSAGE)
+        self.assertEqual(reply.text, RESULT_USAGE_MESSAGE)
         self.assertIsNone(reply.reply_markup)
         self.assertIsNone(reply.line_help_uri)
         self.assertEqual(self.provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
+        self.assertEqual(self.store.list_recipients(), (("telegram", "123"),))
 
     async def test_AC12_removed_telegram_commands_are_silent_and_do_not_register(
         self,
     ) -> None:
         removed_texts = (
+            "/query",
+            "/query 8",
+            "/query@mybot",
+            "/help",
+            "/help extra",
+            "/help@mybot",
             "/destination",
             "/destination kix",
             "/destination@mybot kix",
@@ -797,6 +829,15 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.store.list_recipients(), ())
 
+        await self.service.handle_inbound(self._line_event("/query"))
+        await self.service.handle_inbound(self._line_event("/query 8"))
+        self.assertEqual(self.line.replies, [])
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-old"),
+            UserSearchSettings(),
+        )
+        self.assertEqual(self.store.list_recipients(), ())
+
         await self.service.handle_inbound(self._line_event("/help"))
         self.assertEqual(len(self.line.replies), 1)
         reply = self.line.replies[-1][1]
@@ -844,7 +885,7 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
             ),
             NOW,
         )
-        await self.service.handle_inbound(self._telegram_event("/query"))
+        await self.service.handle_inbound(self._telegram_event("/result"))
         self.assertEqual(
             self.telegram.replies[-1][1].text, QUERY_IN_PROGRESS_MESSAGE
         )
@@ -886,7 +927,7 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
             ),
             NOW,
         )
-        await self.service.handle_inbound(self._telegram_event("/query"))
+        await self.service.handle_inbound(self._telegram_event("/result"))
         self.assertEqual(
             self.telegram.replies[-1][1].text, QUERY_IN_PROGRESS_MESSAGE
         )
@@ -955,7 +996,7 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
             ),
             NOW,
         )
-        await self.service.handle_inbound(self._telegram_event("/query"))
+        await self.service.handle_inbound(self._telegram_event("/result"))
         self.assertEqual(
             self.telegram.replies[-1][1].text, QUERY_IN_PROGRESS_MESSAGE
         )
@@ -989,7 +1030,7 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
             ),
             NOW,
         )
-        await self.service.handle_inbound(self._telegram_event("/query"))
+        await self.service.handle_inbound(self._telegram_event("/result"))
         self.assertEqual(
             self.telegram.replies[-1][1].text, QUERY_IN_PROGRESS_MESSAGE
         )
@@ -1060,11 +1101,11 @@ class TelegramNormalizeTests(unittest.TestCase):
         self.assertEqual(event.target.key, "123")
 
     def test_AC1_slash_command_normalizes_to_message(self) -> None:
-        event = normalize_update(self._update(text="/query"), self.settings)
+        event = normalize_update(self._update(text="/result"), self.settings)
         self.assertIsNotNone(event)
         assert event is not None
         self.assertEqual(event.kind, "message")
-        self.assertEqual(event.text, "/query")
+        self.assertEqual(event.text, "/result")
 
     def test_AC4_start_with_bot_suffix_normalizes_to_welcome(self) -> None:
         event = normalize_update(self._update(text="/start@mybot"), self.settings)
@@ -1081,7 +1122,7 @@ class TelegramNormalizeTests(unittest.TestCase):
 
     def test_AC1_any_private_chat_is_accepted(self) -> None:
         event = normalize_update(
-            self._update(text="/query", chat_id=999), self.settings
+            self._update(text="/result", chat_id=999), self.settings
         )
         self.assertIsNotNone(event)
         assert event is not None
@@ -1095,7 +1136,7 @@ class TelegramNormalizeTests(unittest.TestCase):
                     chat["type"] = chat_type
                 update = {
                     "update_id": 1,
-                    "message": {"chat": chat, "text": "/query"},
+                    "message": {"chat": chat, "text": "/result"},
                 }
                 self.assertIsNone(normalize_update(update, self.settings))
 
@@ -1104,7 +1145,7 @@ class TelegramNormalizeTests(unittest.TestCase):
             with self.subTest(chat=chat):
                 update = {
                     "update_id": 1,
-                    "message": {"chat": chat, "text": "/query"},
+                    "message": {"chat": chat, "text": "/result"},
                 }
                 self.assertIsNone(normalize_update(update, self.settings))
 
@@ -1121,7 +1162,7 @@ class TelegramNormalizeTests(unittest.TestCase):
                 )
 
     def test_chat_id_is_normalized_to_string(self) -> None:
-        event = normalize_update(self._update(text="/query", chat_id=123), self.settings)
+        event = normalize_update(self._update(text="/result", chat_id=123), self.settings)
         assert event is not None
         self.assertEqual(event.recipient.user_id, "123")
 
@@ -1208,7 +1249,7 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(client.configured)
         await client.close()
 
-    async def test_AC11_set_my_commands_registers_start_help_query_only(
+    async def test_AC3_set_my_commands_registers_start_and_result_only(
         self,
     ) -> None:
         requests: list[tuple[str, str, dict]] = []
@@ -1227,8 +1268,7 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
             await client.close()
         expected_commands = [
             {"command": "start", "description": "開始使用與查看指令說明"},
-            {"command": "help", "description": "取得設定頁連結"},
-            {"command": "query", "description": "立即查詢目前設定"},
+            {"command": "result", "description": "立即查詢"},
         ]
         self.assertEqual(
             requests,
@@ -1241,8 +1281,16 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         command_names = [item["command"] for item in expected_commands]
-        self.assertEqual(command_names, ["start", "help", "query"])
-        for removed in ("dates", "destination", "airlines", "notify", "reset"):
+        self.assertEqual(command_names, ["start", "result"])
+        for removed in (
+            "help",
+            "query",
+            "dates",
+            "destination",
+            "airlines",
+            "notify",
+            "reset",
+        ):
             self.assertNotIn(removed, command_names)
 
     async def test_AC6_get_updates_allows_callbacks_and_long_poll_timeout(
@@ -1519,7 +1567,7 @@ class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
                 [
                     {
                         "update_id": 10,
-                        "message": {"chat": {"id": 123, "type": "private"}, "text": "/query"},
+                        "message": {"chat": {"id": 123, "type": "private"}, "text": "/result"},
                     }
                 ]
             ]
@@ -1530,7 +1578,7 @@ class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(service.dispatched.wait(), timeout=1)
             await asyncio.wait_for(client.commands_done.wait(), timeout=1)
             self.assertEqual(store.get_telegram_offset(), 11)
-            self.assertEqual([event.text for event in service.events], ["/query"])
+            self.assertEqual([event.text for event in service.events], ["/result"])
             self.assertEqual(client.calls[0], 0)
             self.assertEqual(client.set_my_commands_calls, 1)
             self.assertEqual(client.delete_my_commands_calls, 0)
@@ -1553,7 +1601,7 @@ class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
                         "update_id": 10,
                         "message": {
                             "chat": {"id": 123, "type": "private"},
-                            "text": "/query",
+                            "text": "/result",
                         },
                     },
                     {
@@ -3004,7 +3052,7 @@ class TelegramEndToEndTests(unittest.IsolatedAsyncioTestCase):
         router = TransportRouter({TELEGRAM_CHANNEL: telegram})
         service = TravelBotService(settings, provider, router, store, clock=lambda: NOW)
         client = FakeUpdatesClient(
-            [[{"update_id": 5, "message": {"chat": {"id": 123, "type": "private"}, "text": "/query"}}]]
+            [[{"update_id": 5, "message": {"chat": {"id": 123, "type": "private"}, "text": "/result"}}]]
         )
         poller = TelegramPoller(settings, client, service, store)  # type: ignore[arg-type]
         try:

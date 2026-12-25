@@ -26,7 +26,7 @@ from tests.helpers import (
 from travelbot.api import _handle_event, create_app
 from travelbot.config import load_settings
 from travelbot.fast_flights_provider import FastFlightsProvider
-from travelbot.bot.commands import QUERY_USAGE_MESSAGE
+from travelbot.bot.commands import RESULT_USAGE_MESSAGE
 from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.models import UserSearchSettings
 from travelbot.provider import UnconfiguredFlightProvider
@@ -136,7 +136,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                         "message": {
                             "id": "message-1",
                             "type": "text",
-                            "text": "/query",
+                            "text": "/result",
                         },
                     }
                 ]
@@ -203,7 +203,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                                 "message": {
                                     "id": "message-carousel",
                                     "type": "text",
-                                    "text": "/query",
+                                    "text": "/result",
                                 },
                             }
                         ]
@@ -249,7 +249,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                         "webhookEventId": "event-open",
                         "replyToken": "reply-1",
                         "source": {"type": "user", "userId": "U-other"},
-                        "message": {"type": "text", "text": "/query"},
+                        "message": {"type": "text", "text": "/result"},
                     }
                 ]
             }
@@ -280,28 +280,28 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                 "webhookEventId": "group-source",
                 "replyToken": "reply-group",
                 "source": {"type": "group", "groupId": "G-1", "userId": "U-g"},
-                "message": {"type": "text", "text": "/query"},
+                "message": {"type": "text", "text": "/result"},
             },
             {
                 "type": "message",
                 "webhookEventId": "room-source",
                 "replyToken": "reply-room",
                 "source": {"type": "room", "roomId": "R-1", "userId": "U-r"},
-                "message": {"type": "text", "text": "/query"},
+                "message": {"type": "text", "text": "/result"},
             },
             {
                 "type": "message",
                 "webhookEventId": "missing-user",
                 "replyToken": "reply-missing",
                 "source": {"type": "user"},
-                "message": {"type": "text", "text": "/query"},
+                "message": {"type": "text", "text": "/result"},
             },
             {
                 "type": "message",
                 "webhookEventId": "blank-user",
                 "replyToken": "reply-blank",
                 "source": {"type": "user", "userId": "   "},
-                "message": {"type": "text", "text": "/query"},
+                "message": {"type": "text", "text": "/result"},
             },
         )
         for event in events:
@@ -364,7 +364,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         message = self.line.reply_requests[0][1][0]
         self.assertIn("歡迎", message.text)
         self.assertIn("TPE ⇄ FUK", message.text)
-        self.assertIn("/query", message.text)
+        self.assertIn("/result", message.text)
         self.assertIn("/help", message.text)
         self.assertIn("立即查詢", message.text)
         self.assertIn("設定", message.text)
@@ -414,7 +414,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             "webhookEventId": "message-b",
             "replyToken": "reply-b",
             "source": {"type": "user", "userId": "U-b"},
-            "message": {"id": "message-b", "type": "text", "text": "/query"},
+            "message": {"id": "message-b", "type": "text", "text": "/result"},
         }
         await _handle_event(
             event, self.settings, self.app.state.service, self.store
@@ -668,6 +668,8 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.app.state.service.provider = provider
         for index, text in enumerate(
             (
+                "/query",
+                "/query 8",
                 "/destination kix",
                 "/dates 2027-02-08 2027-03-21",
                 "/airlines toggle ci",
@@ -708,9 +710,9 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             "line:U-allowed", "21:30", date(2026, 12, 22), NOW
         )
         notify_baseline = self.store.get_notify_setting("line:U-allowed")
-        await self._send_command("invalid-query", "U-allowed", "/query abc")
+        await self._send_command("invalid-query", "U-allowed", "/result abc")
         self.assertEqual(
-            self.line.reply_requests[-1][1][0].text, QUERY_USAGE_MESSAGE
+            self.line.reply_requests[-1][1][0].text, RESULT_USAGE_MESSAGE
         )
         for index, text in enumerate(
             (
@@ -858,7 +860,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                         "webhookEventId": "event-malformed",
                         "replyToken": "reply-malformed",
                         "source": {"type": "user", "userId": "U-allowed"},
-                        "message": {"type": "text", "text": "/query abc"},
+                        "message": {"type": "text", "text": "/result abc"},
                     }
                 ]
             },
@@ -875,7 +877,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         await self.line.reply_event.wait()
         self.assertEqual(self.line.replies[0][0], "reply-malformed")
-        self.assertIn("/query", self.line.replies[0][1].text)
+        self.assertIn("/result", self.line.replies[0][1].text)
         self.assertEqual(provider.plans, [])
 
 
@@ -898,7 +900,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.store.save_notify_setting(
             "line:U-allowed", "09:00", NOW.date(), NOW
         )
-        await self._send_command("query-notify-on", "U-allowed", "/query")
+        await self._send_command("query-notify-on", "U-allowed", "/result")
         self.assertEqual(
             self.line.reply_requests[-1][1][0].text,
             "查詢中，完成後會再傳送結果。",
@@ -911,7 +913,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.search_count(NOW.date()), 1)
 
         self.store.disable_notify("line:U-allowed", NOW)
-        await self._send_command("query-notify-off", "U-allowed", "/query")
+        await self._send_command("query-notify-off", "U-allowed", "/result")
         self.assertEqual(len(self.line.reply_requests), 2)
         self.assertIsInstance(
             self.line.reply_requests[-1][1][0], CarouselMessage

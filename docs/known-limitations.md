@@ -7,9 +7,9 @@
 - 短時限流為全域合計且只存事件時間在 SQLite；無法按使用者區分，超限時所有人都會被暫時擋下至視窗滑出；每日排程推播不受阻擋但仍會消耗視窗額度（可能延長手動查詢被限流的時間）。
 - 個人設定（目的地、日期、航空公司 override）、每日推播設定與每人每日推播狀態、登記名單、共用設定網頁 token（`line_web_short_tokens`／`line_web_long_tokens`）皆存 SQLite 並採 additive tables；新增 tables 不 bump schema version（維持 v3，保留既有資料與設定），未來若版本提升會 drop 可重建資料（不寫 migration）。
 - 整表「套用」會把當下所有欄位（即使等於 config 預設）寫成個人 override；日後修改 config 預設不會影響已按過套用的使用者。若要回到 config 預設，除手動調整外只能呼叫已 deprecated 的 legacy `POST /api/line-web/reset`（網頁不提供）。
-- 舊 HTTP `GET /query`、舊中文文字指令、舊中文 slash 與 `/days` 已移除；LINE 與 Telegram 的舊設定類指令（`/destination`、`/dates`、`/airlines`、`/notify`、`/reset`）、舊待填流程、Reply keyboard、inline 月曆與 LINE 日期選擇器均已移除並靜默忽略（Telegram 舊 callback 僅回答 `answerCallbackQuery`）。iPhone 捷徑／client 需改用 `/explore-flights-price` 與新日期欄位語意（`trip_days` 會被忽略）。
-- 中斷後的 reply／push fallback（例如 `/query` ACK 後結果配送）為 at-least-once，可能重複一次；每日排程推播不補送、不重送，跨午夜完成的推播會以實際送達的本地日期計入當日一次上限，排程 task 在送出前被取消時會清除該筆 claim、之後同日重新開啟未來時間仍可推播。
-- LINE quick reply 主要支援 iOS／Android；桌面版不顯示整組 quick reply（兩顆「立即查詢」／「設定」按鈕）。桌面版輸入 `/help` 會收到含「開啟設定」URI 按鈕的 Flex 訊息（桌機可按）作為設定入口；`/help` 回覆本身在行動版仍附兩顆 quick reply。Telegram `/help`／`/start` 的 inline URL 按鈕（「開啟設定」）在實體裝置上的開啟行為需人工確認。LINE in-app browser 的實際開啟／重新整理／token fragment 行為需在真裝置驗證。
+- 舊 HTTP `GET /query`、舊中文文字指令、舊中文 slash 與 `/days` 已移除；LINE 與 Telegram 的舊查詢指令 `/query`、Telegram `/help` 與舊設定類指令（`/destination`、`/dates`、`/airlines`、`/notify`、`/reset`）、舊待填流程、Reply keyboard、inline 月曆與 LINE 日期選擇器均已移除並靜默忽略（舊指令不登記收件者；Telegram 舊 callback 僅回答 `answerCallbackQuery`）。LINE `/help` 仍保留作為桌面版設定入口。iPhone 捷徑／client 需改用 `/explore-flights-price` 與新日期欄位語意（`trip_days` 會被忽略）。
+- 中斷後的 reply／push fallback（例如 `/result` ACK 後結果配送）為 at-least-once，可能重複一次；每日排程推播不補送、不重送，跨午夜完成的推播會以實際送達的本地日期計入當日一次上限，排程 task 在送出前被取消時會清除該筆 claim、之後同日重新開啟未來時間仍可推播。
+- LINE quick reply 主要支援 iOS／Android；桌面版不顯示整組 quick reply（兩顆「立即查詢」／「設定」按鈕）。桌面版輸入 `/help` 會收到含「開啟設定」URI 按鈕的 Flex 訊息（桌機可按）作為設定入口；`/help` 回覆本身在行動版仍附兩顆 quick reply。Telegram `/start` 的 inline URL 按鈕（「開啟設定」）在實體裝置上的開啟行為需人工確認。LINE in-app browser 的實際開啟／重新整理／token fragment 行為需在真裝置驗證。
 - 設定網頁的短效 token 放在聊天訊息按鈕網址的 URL fragment，效期 10 分鐘且一次性（每則訊息 token 不同）；舊訊息／分享出去的連結過期後需從最新聊天訊息重新點「設定」／「開啟設定」或桌面 LINE 輸入 `/help`。長效 token 新簽發 1 天（24 小時），既有未過期 token 也以原簽發 +24 小時為上限縮短；存於該瀏覽器 `localStorage`（不可用時 fallback 記憶體），到期前同一瀏覽器重新整理不需再換發。目前沒有登出／遠端撤銷 UI，清除瀏覽器網站資料或等過期即可。長效 token 以 Bearer header 傳送，不可放查詢參數；短效 token 一律經 fragment 讀取後以 POST body 換發。
 - 設定網頁已取消 180／30 天區間上限：出發日只限今天或之後、回程日只限出發日或之後（同日允許）；原生 `<input type="date">` 的實際手機外觀由瀏覽器／OS 決定，需在真手機確認。
 - 推播時間輸入已移除數字鍵盤限縮（不再使用 `inputmode="numeric"`），行動裝置應出現可輸入冒號的完整鍵盤並保留嚴格 `HH:MM` 驗證；實際手機鍵盤外觀需人工確認。
@@ -17,5 +17,5 @@
 - 網頁表單操作（套用成功／失敗、還原、未套用提醒、航空公司新增／移除最後一家等）以自動消失的 toast 顯示；套用／查詢失敗時草稿保留供修正或按「還原變更」。若網路錯誤發生在 server 完成 commit 之後（回應遺失），client 會顯示失敗並保留草稿，server 實際已套用；重新整理或按「還原變更」可重新取得 server 現值。
 - `PUBLIC_BASE_URL` 為必填的新環境變數（合法 `https://` 根網址）；缺少或非法會使新版服務啟動失敗，既有 `.env` 需先更新再重啟。經既有 ngrok 免費方案對外時，首次瀏覽器導覽 HTML 仍會遇到每次瀏覽器約 7 天一輪的 `ERR_NGROK_6024` 警告頁，按 **Visit Site** 後即可；頁面 CSS／JS 已內嵌於 HTML，且所有網頁 API `fetch` 皆附 `ngrok-skip-browser-warning: 1` header，不會再被 ngrok 警告頁替換成 HTML 而造成空白；頁面在 token 換發與設定載入期間顯示載入提示。`/explore-flights-price` 與設定網頁 API 的認證完全分離。
 - `GET /explore-flights-price` 經 ngrok 對外公開，僅單一靜態 token 保護（無 per-client 金鑰或嘗試次數鎖定）；token 外洩時更換 `.env` 的 `HTTP_QUERY_TOKEN` 並重啟。
-- Telegram 舊訊息中的設定指令與 inline 月曆按鈕仍可能被點擊，但已被靜默忽略（callback 僅回應 `answerCallbackQuery`）；`setMyCommands` 只註冊 start／help／query，若啟動時註冊失敗會記 warning，舊選單可能暫留至下次成功更新（點選舊指令無副作用）。時間一律以 config `timezone` 計算本地時間，無個人時區。
+- Telegram 舊訊息中的設定指令、舊 `/query`、`/help` 與 inline 月曆按鈕仍可能被點擊，但已被靜默忽略（callback 僅回應 `answerCallbackQuery`）；`setMyCommands` 只註冊 start／result（result 文案「立即查詢」），若啟動時註冊失敗會記 warning，舊選單可能暫留至下次成功更新（點選舊指令無副作用）。時間一律以 config `timezone` 計算本地時間，無個人時區。
 - 前端 JS 測試（`tests/test_web_logic.py`、`tests/test_web_settings_js.py`）需要本機 `node`；未安裝時該些測試會 skip，其餘 Python 測試不受影響。網頁與 `settings.js` 的瀏覽器端互動行為在後續行為測試以真服務＋HTTP／Node DOM-stub 補強；原生 datepicker 外觀、真手機完整鍵盤與 Telegram 真裝置按鈕仍需人工確認。

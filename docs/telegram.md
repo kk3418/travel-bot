@@ -13,23 +13,22 @@ TELEGRAM_BOT_TOKEN=123456:ABC-DEF...
 
 ## 指令與設定入口
 
-Telegram 只保留三個指令，使用英文 slash 指令與繁體中文回覆：
+Telegram 只保留以下兩個 slash 指令，使用英文指令與繁體中文回覆；設定入口在 `/start` 的 inline URL 按鈕（`/help` 已移除）：
 
 | 指令 | 行為 |
 | --- | --- |
-| `/query` | 立即查詢目前設定；參數多於 0 個回「請直接傳送「/query」執行立即查詢。」。查詢結果、ACK、push、快取、額度與限流流程與既有一致。 |
-| `/help` | 回覆繁體中文說明（引導 `/query`），並附 inline URL 按鈕「**開啟設定**」開啟 `{PUBLIC_BASE_URL}/line/settings#token=<短效 token>`。每次訊息按鈕都簽發新的短效 token（綁定 `telegram:<chat id>`、10 分鐘、一次性）。`/help` 帶多餘參數回「請直接傳送「/help」取得設定頁連結。」，不附按鈕。 |
-| `/start` | 私人聊天首次或重複開啟 bot 的歡迎訊息：顯示目前航線、引導 `/query` 與 `/help`，同樣附 inline URL 按鈕「**開啟設定**」與新短效 token。`/start@botname` 後綴維持既有處理。 |
+| `/result` | 立即查詢目前設定；參數多於 0 個回「請直接傳送「/result」執行立即查詢。」。查詢結果、ACK、push、快取、額度與限流流程與既有一致。`/result@botname` 後綴在私人聊天亦會剝除辨識。 |
+| `/start` | 私人聊天首次或重複開啟 bot 的歡迎訊息：顯示該 chat 當下有效航線（個人設定覆寫優先、未設定 fallback config，純讀不寫回）、引導 `/result`，並附 inline URL 按鈕「**開啟設定**」與新短效 token（`{PUBLIC_BASE_URL}/line/settings#token=<短效 token>`，綁定 `telegram:<chat id>`、10 分鐘、一次性）。`/start@botname` 後綴維持既有處理。 |
 
-- 啟動 polling 時自動呼叫 `setMyCommands` 只註冊 `start`、`help`、`query` 三個指令（繁中描述；`start`「開始使用與查看指令說明」、`help`「取得設定頁連結」、`query`「立即查詢目前設定」）；失敗只記 warning、不影響 polling，下次成功更新前舊選單可能暫留（舊設定指令已被忽略）。指令 `@botname` 後綴在私人聊天亦會剝除辨識。
+- 啟動 polling 時自動呼叫 `setMyCommands` 只註冊 `start`、`result` 兩個指令（繁中描述；`start`「開始使用與查看指令說明」、`result`「立即查詢」）；失敗只記 warning、不影響 polling，下次成功更新前舊選單可能暫留（舊指令已被靜默忽略）。`help`、`query` 不再註冊。
 - 按「開啟設定」按鈕會開啟與 LINE 相同的單頁設定網頁；短效 token 換發為 **24 小時（1 天）**有效、可重複使用的長效 token（既有未過期 token 也以原簽發時間 +24 小時為上限），網頁 API 以 token 綁定的 `telegram:<chat id>` 讀寫該聊天室的個人設定，不影響其他 Telegram/LINE 使用者。詳見 `web-settings.md`。
-- Telegram 用戶端不支援由 bot 把指令自動填入原本訊息輸入框；點選選單指令或訊息內的 `/query` 等指令文字仍會立即送出（平台行為）。
+- Telegram 用戶端不支援由 bot 把指令自動填入原本訊息輸入框；點選選單指令或訊息內的 `/result` 等指令文字仍會立即送出（平台行為）。
 
 ## 已移除的設定指令與舊流程
 
-- `/destination`、`/dates`、`/airlines`、`/notify`、`/reset`（不論有無參數或 `@botname` 後綴）與舊 Reply keyboard 送出的相同指令文字、舊日期 Reply keyboard 按鈕送出的 `YYYY-MM-DD` 日期文字全部移除：收到時**靜默忽略**，不回覆、不改任何個人設定或推播、不查價、不扣額度、不建立待填狀態，且**不會把寄件者寫入推播登記名單**（在登記前即早退）。
+- `/query`（已更名為 `/result`）、`/help`、`/destination`、`/dates`、`/airlines`、`/notify`、`/reset`（不論有無參數或 `@botname` 後綴）與舊 Reply keyboard 送出的相同指令文字、舊日期 Reply keyboard 按鈕送出的 `YYYY-MM-DD` 日期文字全部移除：收到時**靜默忽略**，不回覆、不改任何個人設定或推播、不查價、不扣額度、不建立待填狀態，且**不會把寄件者寫入推播登記名單**（在登記前即早退）。
 - 舊 inline 月曆／設定按鈕 callback（導覽、日期、noop 等任何 `callback_query`）只以 `answerCallbackQuery` 回應（避免用戶端一直轉圈），不編輯訊息、不改鍵盤、不改設定、不建立待填、不登記收件者；`answerCallbackQuery` 失敗只記 warning、不影響其他更新。`getUpdates` 的 `allowed_updates` 維持同時接收 `message` 與 `callback_query`，讓舊訊息上的按鈕仍能被安全忽略。
-- 舊待填流程、ForceReply、Reply keyboard、inline 月曆與航空公司選單程式碼均已移除；Telegram 不再產生任何設定鍵盤／月曆。一般文字訊息（非指令）不會修改設定、不建立待填；未知指令維持靜默忽略。`/query`、`/help`、`/start` 與其他被接受的一對一訊息仍依既有規則登記收件者。
+- 舊待填流程、ForceReply、Reply keyboard、inline 月曆與航空公司選單程式碼均已移除；Telegram 不再產生任何設定鍵盤／月曆。一般文字訊息（非指令）不會修改設定、不建立待填；未知指令維持靜默忽略。`/result`、`/start` 與其他被接受的一對一訊息仍依既有規則登記收件者；已移除的 `/query`、`/help` 不登記。
 
 ## 呈現與共用管線
 

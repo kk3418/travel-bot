@@ -1474,7 +1474,7 @@ class LineWebWebhookTests(LineWebApiTestBase):
                     "webhookEventId": "evt-query",
                     "replyToken": "rt-query",
                     "source": {"type": "user", "userId": "U-query"},
-                    "message": {"id": "m-query", "type": "text", "text": "/query"},
+                    "message": {"id": "m-query", "type": "text", "text": "/result"},
                 },
             ]
         )
@@ -1572,7 +1572,7 @@ class LineWebWebhookTests(LineWebApiTestBase):
                     "action": {
                         "type": "message",
                         "label": "立即查詢",
-                        "text": "/query",
+                        "text": "/result",
                     },
                 },
                 {
