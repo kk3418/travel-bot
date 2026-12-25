@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import uvicorn
 
+from scripts.live_behavior_check import validate_query_live_attempts
 from tests.helpers import (
     FakeLineClient,
     FakeTelegramClient,
@@ -377,6 +378,52 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             app2.state.store.recent_search_count(NOW, 60), 1
         )
+
+
+class LiveSmokeAssertionTests(unittest.TestCase):
+    def test_accepts_direct_and_fallback_attempt_sequences(self) -> None:
+        validate_query_live_attempts(
+            status="results", first_calls=1, max_stops_calls=[0]
+        )
+        validate_query_live_attempts(
+            status="results", first_calls=2, max_stops_calls=[0, 1]
+        )
+        validate_query_live_attempts(
+            status="no_results",
+            first_calls=2,
+            max_stops_calls=[0, 1, 0, 1],
+        )
+        validate_query_live_attempts(
+            status="error", first_calls=1, max_stops_calls=[0, 0]
+        )
+        validate_query_live_attempts(
+            status="error",
+            first_calls=2,
+            max_stops_calls=[0, 1, 0, 1],
+        )
+        validate_query_live_attempts(
+            status="quota_exhausted", first_calls=0, max_stops_calls=[]
+        )
+
+    def test_rejects_missing_or_extra_fallback_attempts(self) -> None:
+        with self.assertRaises(AssertionError):
+            validate_query_live_attempts(
+                status="no_results",
+                first_calls=2,
+                max_stops_calls=[0, 1, 0],
+            )
+        with self.assertRaises(AssertionError):
+            validate_query_live_attempts(
+                status="results",
+                first_calls=2,
+                max_stops_calls=[0, 0],
+            )
+        with self.assertRaises(AssertionError):
+            validate_query_live_attempts(
+                status="error",
+                first_calls=2,
+                max_stops_calls=[0, 1, 0],
+            )
 
 
 if __name__ == "__main__":

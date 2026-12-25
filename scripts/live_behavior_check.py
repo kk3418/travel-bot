@@ -413,6 +413,40 @@ def run_invalid_config() -> bool:
     return True
 
 
+def validate_query_live_attempts(
+    *,
+    status: str,
+    first_calls: int,
+    max_stops_calls: list[int],
+) -> None:
+    """Check expected provider attempts for the live query smoke run."""
+    assert status in {
+        "results",
+        "no_results",
+        "quota_exhausted",
+        "unconfigured",
+        "error",
+    }, status
+    if status == "results":
+        assert first_calls in (1, 2)
+        assert max_stops_calls[0] == 0
+        if first_calls == 2:
+            assert max_stops_calls[1] == 1
+        assert len(max_stops_calls) == first_calls
+    elif status == "no_results":
+        assert first_calls == 2
+        assert max_stops_calls == [0, 1, 0, 1]
+    elif status == "error":
+        assert first_calls in (1, 2)
+        if first_calls == 1:
+            assert max_stops_calls == [0, 0]
+        else:
+            assert max_stops_calls == [0, 1, 0, 1]
+    else:
+        assert first_calls == 0
+        assert max_stops_calls == []
+
+
 async def run_query_live() -> bool:
     """Serve GET /explore-flights-price on a real socket with the real provider.
 
@@ -494,22 +528,13 @@ async def run_query_live() -> bool:
     assert second.status_code == 200, second.status_code
     payload = first.json()
     status = payload["status"]
-    assert status in {
-        "results",
-        "no_results",
-        "quota_exhausted",
-        "unconfigured",
-        "error",
-    }, status
-    assert first_calls in (1, 2)
-    assert provider.max_stops_calls[0] == 0
+    validate_query_live_attempts(
+        status=status,
+        first_calls=first_calls,
+        max_stops_calls=provider.max_stops_calls,
+    )
     if status == "results":
         assert first.json() == second.json(), "same-day cache should be identical"
-        assert len(provider.plans) == first_calls, "second query should hit the cache"
-        if first_calls == 2:
-            assert provider.max_stops_calls[1] == 1
-    else:
-        assert len(provider.plans) >= first_calls
     assert line.replies == [] and line.pushes == []
     offers = payload["offers"]
     assert len(offers) <= 20
