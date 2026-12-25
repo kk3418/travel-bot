@@ -40,7 +40,7 @@ from travelbot.bot.base import (
     TransportRouter,
 )
 from travelbot.bot.line import verify_signature
-from travelbot.bot.message import StatusMessage
+from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.store import NotificationStore
 from travelbot.web_auth import hash_token
 
@@ -508,6 +508,36 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.provider.plans[-1].airlines, ("BR", "JL"))
         self.assertEqual(self.line.push_requests, [])
         self.assertEqual(telegram.push_requests, [])
+
+        # After applying KIX, Telegram /start shows the saved personal route.
+        await service.handle_inbound(
+            InboundEvent(
+                recipient=Recipient(TELEGRAM_CHANNEL, "777"),
+                target=ReplyTarget("777", channel=TELEGRAM_CHANNEL),
+                kind="welcome",
+            )
+        )
+        welcome_after_apply = telegram.replies[-1][1]
+        self.assertIsInstance(welcome_after_apply, StatusMessage)
+        self.assertIn("目前航線：TPE ⇄ KIX", welcome_after_apply.text)
+        self.assertNotIn("TPE ⇄ FUK", welcome_after_apply.text)
+        self.assertNotIn("/help", welcome_after_apply.text)
+        self.assertIn("/result", welcome_after_apply.text)
+
+        # /result uses the same saved settings and the day's cache.
+        await service.handle_inbound(
+            InboundEvent(
+                recipient=Recipient(TELEGRAM_CHANNEL, "777"),
+                target=ReplyTarget("777", channel=TELEGRAM_CHANNEL),
+                kind="message",
+                text="/result",
+            )
+        )
+        result_reply = telegram.replies[-1][1]
+        self.assertIsInstance(result_reply, CarouselMessage)
+        self.assertEqual(self.provider.plans[-1].destination, "KIX")
+        self.assertEqual(len(self.line.push_requests), 0)
+        self.assertEqual(len(telegram.push_requests), 0)
 
         replies_before = len(telegram.replies)
         pushes_before = len(telegram.push_requests)
