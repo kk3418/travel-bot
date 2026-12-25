@@ -36,6 +36,7 @@ function makeElement(tag) {
     max: "",
     children: [],
     parent: null,
+    ownerDocument: null,
     listeners: {},
     attrs: {},
     _classes: new Set(),
@@ -68,11 +69,22 @@ function makeElement(tag) {
     },
     focus() { focusCalls += 1; },
     click() {
-      (this.listeners.click || []).forEach((fn) => fn({
+      const event = {
         preventDefault() {},
+        stopPropagation() { this._stopped = true; },
         target: this,
         currentTarget: this,
-      }));
+      };
+      let node = this;
+      while (node) {
+        event.currentTarget = node;
+        (node.listeners.click || []).forEach((fn) => fn(event));
+        if (event._stopped) return;
+        node = node.parent;
+      }
+      if (this.ownerDocument && this.ownerDocument._dispatchClick) {
+        this.ownerDocument._dispatchClick(event);
+      }
     },
   };
   return el;
@@ -89,9 +101,9 @@ function settingsData(overrides) {
     today: "2026-12-23",
     date_bounds: { start_min: "2026-12-23" },
     airports: [
-      { code: "FUK", zh: "福岡機場", en: "Fukuoka Airport" },
-      { code: "TPE", zh: "桃園國際機場", en: "Taoyuan International Airport" },
-      { code: "KIX", zh: "關西國際機場", en: "Kansai International Airport" },
+      { code: "FUK", zh: "福岡機場", en: "Fukuoka Airport", country: "日本" },
+      { code: "TPE", zh: "桃園國際機場", en: "Taoyuan International Airport", country: "台灣" },
+      { code: "KIX", zh: "關西國際機場", en: "Kansai International Airport", country: "日本" },
     ],
     airlines_catalog: [
       { code: "CI", zh: "中華航空", en: "China Airlines" },
@@ -137,26 +149,40 @@ function makeEnv(fetchImpl, options) {
     "bootStatus", "app", "authError", "authErrorMessage", "toastSuccess",
     "toastError", "routeSummary", "settingsForm", "destinationCombo",
     "destinationInput", "destinationList", "startDate", "endDate",
-    "airlineSelection", "airlineCombo", "airlineSearchInput", "airlineList",
+    "airlineSelection", "airlineCombo", "airlineDropdownButton",
+    "airlinePanel", "airlineSearchInput", "airlineList",
     "addAirlineInput", "addAirlineButton", "notifyEnabled", "notifyTime",
     "applySettingsButton", "revertSettingsButton", "queryButton",
     "queryStatus", "resultsList",
   ];
   const elements = {};
-  ids.forEach((id) => {
-    elements[id] = makeElement(id);
-    elements[id].id = id;
-  });
-  elements.destinationList.parent = elements.destinationCombo;
-  elements.destinationInput.parent = elements.destinationCombo;
-  elements.airlineList.parent = elements.airlineCombo;
-  elements.airlineSearchInput.parent = elements.airlineCombo;
   const docListeners = {};
   const document = {
     getElementById(id) { return elements[id] || null; },
     addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
-    createElement(tag) { return makeElement(tag); },
+    createElement(tag) {
+      const el = makeElement(tag);
+      el.ownerDocument = document;
+      return el;
+    },
+    _dispatchClick(event) {
+      (docListeners.click || []).forEach((fn) => fn(event));
+    },
   };
+  ids.forEach((id) => {
+    elements[id] = makeElement(id);
+    elements[id].id = id;
+    elements[id].ownerDocument = document;
+  });
+  elements.destinationCombo.appendChild(elements.destinationInput);
+  elements.destinationCombo.appendChild(elements.destinationList);
+  elements.airlineCombo.appendChild(elements.airlineDropdownButton);
+  elements.airlineCombo.appendChild(elements.airlinePanel);
+  elements.airlinePanel.appendChild(elements.airlineSearchInput);
+  elements.airlinePanel.appendChild(elements.airlineList);
+  elements.airlineDropdownButton.setAttribute("aria-expanded", "false");
+  elements.airlinePanel.hidden = true;
+  elements.airlineList.hidden = true;
   const storageMap = new Map();
   if (opts.stored) storageMap.set("travelbot.lineWeb.longToken", opts.stored);
   const storage = {
@@ -225,9 +251,16 @@ function makeEnv(fetchImpl, options) {
   function pendingTimerCount() {
     return timers.filter((timer) => !timer.cleared).length;
   }
+  function fireDocument(type, event) {
+    (docListeners[type] || []).forEach((fn) => fn(event || {
+      preventDefault() {},
+      target: null,
+      currentTarget: null,
+    }));
+  }
   return {
     elements, window, historyCalls, storage, fire, runTimers,
-    pendingTimerCount, document,
+    pendingTimerCount, document, fireDocument,
   };
 }
 
@@ -281,6 +314,7 @@ function bootstrapFetch(calls, savedBodies, options) {
             arrival_time: "12:00:00",
             duration_minutes: 210,
             total_price_twd: 16780,
+            stops: 0,
             booking_url: "https://www.google.com/travel/flights/search?x=1",
             source: "Google Flights（fast-flights）",
             queried_at: "2026-12-23T09:00:00+08:00",
@@ -368,7 +402,7 @@ class WebSettingsJsTests(unittest.TestCase):
     );
     assert.strictEqual(env.elements.app.hidden, false);
     assert.strictEqual(env.elements.bootStatus.hidden, true);
-    assert.strictEqual(env.elements.destinationInput.value, "FUK");
+    assert.strictEqual(env.elements.destinationInput.value, "日本・福岡機場（FUK）");
     assert.strictEqual(env.elements.startDate.value, "2026-12-24");
     assert.strictEqual(env.elements.endDate.value, "2026-12-31");
     assert.strictEqual(env.elements.startDate.min, "2026-12-23");
@@ -377,7 +411,10 @@ class WebSettingsJsTests(unittest.TestCase):
     assert.strictEqual(env.elements.endDate.max, "");
     assert.strictEqual(env.elements.notifyEnabled.checked, false);
     assert.strictEqual(env.elements.notifyTime.value, "");
-    assert.match(env.elements.routeSummary.textContent, /TPE ⇄ FUK/);
+    assert.strictEqual(
+      env.elements.routeSummary.textContent,
+      "目前航線：TPE ⇄ 日本・福岡機場（FUK）"
+    );
     const chipTexts = env.elements.airlineSelection.children.map((c) => c.textContent);
     assert.ok(chipTexts.includes("中華航空（CI）"));
     assert.ok(chipTexts.includes("長榮航空（BR）"));
@@ -423,27 +460,35 @@ class WebSettingsJsTests(unittest.TestCase):
   env.elements.endDate.value = "2030-01-01";
   fireEvent(env.elements.endDate, "change");
 
-  // Airline multi-select dropdown: search, toggle, add custom code.
-  fireEvent(env.elements.airlineSearchInput, "focus");
+  // Airline multi-select dropdown: trigger opens without focusing input.
+  assert.strictEqual(env.elements.airlinePanel.hidden, true);
+  env.elements.airlineDropdownButton.click();
+  assert.strictEqual(env.elements.airlinePanel.hidden, false);
   assert.strictEqual(env.elements.airlineList.hidden, false);
+  assert.strictEqual(env.elements.airlineDropdownButton.attrs["aria-expanded"], "true");
   assert.strictEqual(env.elements.airlineSearchInput.attrs["aria-expanded"], "true");
+  assert.strictEqual(focusCalls, 0);
   env.elements.airlineSearchInput.value = "長榮";
   fireEvent(env.elements.airlineSearchInput, "input");
   assert.strictEqual(buttons(env.elements.airlineList).length, 1);
   assert.match(buttons(env.elements.airlineList)[0].textContent, /長榮航空（BR）/);
   buttons(env.elements.airlineList)[0].click();
+  assert.strictEqual(env.elements.airlinePanel.hidden, false);
+  assert.strictEqual(env.elements.airlineDropdownButton.attrs["aria-expanded"], "true");
   let chips = env.elements.airlineSelection.children.map((c) => c.textContent);
   assert.ok(!chips.some((text) => text.includes("BR")));
   env.elements.airlineSearchInput.value = "";
   fireEvent(env.elements.airlineSearchInput, "input");
   const brButton = findButton(env.elements.airlineList, "長榮航空（BR）");
   brButton.click();
+  assert.strictEqual(env.elements.airlinePanel.hidden, false);
   chips = env.elements.airlineSelection.children.map((c) => c.textContent);
   assert.ok(chips.some((text) => text.includes("BR")));
 
   env.elements.addAirlineInput.value = " zz ";
   env.elements.addAirlineButton.click();
   assert.strictEqual(env.elements.addAirlineInput.value, "");
+  assert.strictEqual(env.elements.airlinePanel.hidden, false);
   chips = env.elements.airlineSelection.children.map((c) => c.textContent);
   assert.ok(chips.includes("ZZ"));
 
@@ -465,7 +510,10 @@ class WebSettingsJsTests(unittest.TestCase):
   assert.ok(putCall);
   assert.strictEqual(putCall.url, "/api/line-web/settings");
   assert.strictEqual(putCall.headers.Authorization, "Bearer long-token");
-  assert.strictEqual(env.elements.destinationInput.value, "KIX");
+  assert.strictEqual(
+    env.elements.destinationInput.value,
+    "日本・關西國際機場（KIX）"
+  );
   assert.strictEqual(env.elements.startDate.value, "2028-01-01");
   assert.strictEqual(env.elements.endDate.value, "2030-01-01");
   assert.strictEqual(env.elements.notifyEnabled.checked, true);
@@ -714,13 +762,18 @@ class WebSettingsJsTests(unittest.TestCase):
   assert.strictEqual(destinationButtons.length, 1);
   assert.match(destinationButtons[0].textContent, /KIX/);
   destinationButtons[0].click();
-  assert.strictEqual(env.elements.destinationInput.value, "KIX");
+  assert.strictEqual(
+    env.elements.destinationInput.value,
+    "日本・關西國際機場（KIX）"
+  );
   assert.strictEqual(env.elements.destinationList.hidden, true);
   assert.strictEqual(calls.length, initialCalls);
   env.elements.destinationInput.value = "FUK";
 
   // Search filters and toggles do not save until Apply.
-  fireEvent(env.elements.airlineSearchInput, "focus");
+  env.elements.airlineDropdownButton.click();
+  assert.strictEqual(env.elements.airlinePanel.hidden, false);
+  assert.strictEqual(focusCalls, 0);
   env.elements.airlineSearchInput.value = "中華";
   fireEvent(env.elements.airlineSearchInput, "input");
   assert.strictEqual(buttons(env.elements.airlineList).length, 1);
@@ -728,6 +781,7 @@ class WebSettingsJsTests(unittest.TestCase):
   assert.ok(!env.elements.airlineSelection.children.some(
     (c) => c.textContent.includes("CI")
   ));
+  assert.strictEqual(env.elements.airlinePanel.hidden, false);
   env.elements.airlineSearchInput.value = "";
   fireEvent(env.elements.airlineSearchInput, "input");
   assert.strictEqual(calls.length, initialCalls);
@@ -741,6 +795,7 @@ class WebSettingsJsTests(unittest.TestCase):
   findButton(env.elements.airlineList, "✓").click();
   assert.strictEqual(env.elements.airlineSelection.children.length, 1);
   assert.match(env.elements.toastError.textContent, /至少需保留 1 家航空公司/);
+  assert.strictEqual(env.elements.airlinePanel.hidden, false);
 
   // Invalid (including over-2-character) and duplicate custom codes.
   env.elements.addAirlineInput.value = "c";
@@ -802,6 +857,280 @@ class WebSettingsJsTests(unittest.TestCase):
   assert.strictEqual(savedBodies.length, 1);
   assert.match(env.elements.toastError.textContent, /日期格式需為 YYYY-MM-DD/);
   assert.strictEqual(env.elements.endDate.value, "");
+  console.log("OK");
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
+    def test_AC1_AC2_destination_labels_search_and_code_apply(self) -> None:
+        self._run(r"""
+(async () => {
+  const calls = [];
+  const savedBodies = [];
+  const env = makeEnv(bootstrapFetch(calls, savedBodies), {
+    stored: "long-token",
+  });
+  await env.fire();
+  assert.strictEqual(
+    env.elements.destinationInput.value,
+    "日本・福岡機場（FUK）"
+  );
+  assert.strictEqual(
+    env.elements.routeSummary.textContent,
+    "目前航線：TPE ⇄ 日本・福岡機場（FUK）"
+  );
+
+  // Focusing the field with the current full-name label lists all airports.
+  fireEvent(env.elements.destinationInput, "focus");
+  assert.strictEqual(env.elements.destinationList.hidden, false);
+  assert.deepStrictEqual(
+    buttons(env.elements.destinationList).map((b) => b.textContent),
+    [
+      "日本・福岡機場（FUK）",
+      "台灣・桃園國際機場（TPE）",
+      "日本・關西國際機場（KIX）",
+    ]
+  );
+
+  // Search behavior stays code/zh/en based; country is not a search field.
+  env.elements.destinationInput.value = "kix";
+  fireEvent(env.elements.destinationInput, "input");
+  assert.deepStrictEqual(
+    buttons(env.elements.destinationList).map((b) => b.textContent),
+    ["日本・關西國際機場（KIX）"]
+  );
+  env.elements.destinationInput.value = "KANSAI";
+  fireEvent(env.elements.destinationInput, "input");
+  assert.strictEqual(buttons(env.elements.destinationList).length, 1);
+  env.elements.destinationInput.value = "fuk 福岡";
+  fireEvent(env.elements.destinationInput, "input");
+  assert.deepStrictEqual(
+    buttons(env.elements.destinationList).map((b) => b.textContent),
+    ["日本・福岡機場（FUK）"]
+  );
+  env.elements.destinationInput.value = "日本";
+  fireEvent(env.elements.destinationInput, "input");
+  assert.match(
+    env.elements.destinationList.children[0].textContent,
+    /找不到符合的機場/
+  );
+
+  // Selecting an option displays the full label and PUT sends only the code.
+  env.elements.destinationInput.value = "關西";
+  fireEvent(env.elements.destinationInput, "input");
+  buttons(env.elements.destinationList)[0].click();
+  assert.strictEqual(
+    env.elements.destinationInput.value,
+    "日本・關西國際機場（KIX）"
+  );
+  assert.strictEqual(env.elements.destinationList.hidden, true);
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 1);
+  assert.strictEqual(savedBodies[0].destination, "KIX");
+  assert.strictEqual(
+    env.elements.routeSummary.textContent,
+    "目前航線：TPE ⇄ 日本・關西國際機場（KIX）"
+  );
+
+  // Unknown IATA code is accepted as a code and displayed as the code.
+  env.elements.destinationInput.value = " xyz ";
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 2);
+  assert.strictEqual(savedBodies[1].destination, "XYZ");
+  assert.strictEqual(env.elements.destinationInput.value, "XYZ");
+  assert.strictEqual(
+    env.elements.routeSummary.textContent,
+    "目前航線：TPE ⇄ XYZ"
+  );
+
+  // Revert reloads the server value as its full label.
+  env.elements.revertSettingsButton.click();
+  await flush(10);
+  assert.strictEqual(
+    env.elements.destinationInput.value,
+    "日本・福岡機場（FUK）"
+  );
+
+  // Arbitrary text that merely ends with a 3-letter code in parentheses is
+  // not a valid display label; validation must still reject it.
+  env.elements.destinationInput.value = "foo(KIX)";
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 2);
+  assert.match(env.elements.toastError.textContent, /目的地需為 3 碼/);
+  assert.strictEqual(env.elements.destinationInput.value, "foo(KIX)");
+  env.elements.destinationInput.value = "日本・福岡機場（TPE）";
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 2);
+  assert.match(env.elements.toastError.textContent, /目的地需為 3 碼/);
+  env.elements.destinationInput.value = "日本・福岡機場（FUK）";
+
+  // Selecting the already-saved destination does not count as a draft change.
+  fireEvent(env.elements.destinationInput, "focus");
+  findButton(env.elements.destinationList, "日本・福岡機場（FUK）").click();
+  env.elements.queryButton.click();
+  await flush(10);
+  assert.ok(calls.some((call) => call.url === "/api/line-web/query"));
+  assert.strictEqual(focusCalls, 0);
+  console.log("OK");
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
+    def test_AC3_airline_trigger_opens_without_focus_and_closes(self) -> None:
+        self._run(r"""
+(async () => {
+  const calls = [];
+  const savedBodies = [];
+  const env = makeEnv(bootstrapFetch(calls, savedBodies), {
+    stored: "long-token",
+  });
+  await env.fire();
+  const trigger = env.elements.airlineDropdownButton;
+  const panel = env.elements.airlinePanel;
+  const list = env.elements.airlineList;
+  const search = env.elements.airlineSearchInput;
+  assert.strictEqual(panel.hidden, true);
+  assert.strictEqual(list.hidden, true);
+  assert.strictEqual(trigger.attrs["aria-expanded"], "false");
+  assert.strictEqual(focusCalls, 0);
+
+  trigger.click();
+  assert.strictEqual(panel.hidden, false);
+  assert.strictEqual(list.hidden, false);
+  assert.strictEqual(trigger.attrs["aria-expanded"], "true");
+  assert.strictEqual(search.attrs["aria-expanded"], "true");
+  assert.strictEqual(focusCalls, 0);
+  env.fireDocument("click", { target: trigger, preventDefault() {} });
+  assert.strictEqual(panel.hidden, false);
+
+  // Tapping the search field inside the panel is user-initiated; selecting
+  // multiple airlines keeps the panel open and aria-expanded in sync.
+  fireEvent(search, "focus");
+  assert.strictEqual(focusCalls, 0);
+  findButton(list, "中華航空（CI）").click();
+  assert.strictEqual(panel.hidden, false);
+  assert.strictEqual(trigger.attrs["aria-expanded"], "true");
+  assert.strictEqual(
+    env.elements.airlineSelection.children.some(
+      (chip) => chip.textContent === "中華航空（CI）"
+    ),
+    false
+  );
+
+  // Real browser clicks bubble to document; adding a custom airline from its
+  // controls outside the panel must not collapse the panel.
+  env.elements.addAirlineInput.click();
+  assert.strictEqual(panel.hidden, false);
+  env.elements.addAirlineInput.value = "9c";
+  env.elements.addAirlineButton.click();
+  assert.strictEqual(panel.hidden, false);
+  assert.strictEqual(trigger.attrs["aria-expanded"], "true");
+  assert.strictEqual(
+    env.elements.airlineSelection.children.some(
+      (chip) => chip.textContent === "9C"
+    ),
+    true
+  );
+
+  // Trigger toggles closed; Escape on the focused trigger also closes.
+  trigger.click();
+  assert.strictEqual(panel.hidden, true);
+  assert.strictEqual(trigger.attrs["aria-expanded"], "false");
+  trigger.click();
+  fireEvent(trigger, "keydown", { key: "Escape" });
+  assert.strictEqual(panel.hidden, true);
+  assert.strictEqual(trigger.attrs["aria-expanded"], "false");
+  assert.strictEqual(focusCalls, 0);
+
+  // Escape/Enter on the search input close the panel as before.
+  trigger.click();
+  fireEvent(search, "keydown", { key: "Escape" });
+  assert.strictEqual(panel.hidden, true);
+  trigger.click();
+  fireEvent(search, "keydown", { key: "Enter" });
+  assert.strictEqual(panel.hidden, true);
+
+  // Outside click closes; click inside (search field) keeps it open.
+  trigger.click();
+  env.fireDocument("click", { target: search, preventDefault() {} });
+  assert.strictEqual(panel.hidden, false);
+  env.fireDocument("click", {
+    target: makeElement("div"),
+    preventDefault() {},
+  });
+  assert.strictEqual(panel.hidden, true);
+  assert.strictEqual(trigger.attrs["aria-expanded"], "false");
+  assert.strictEqual(search.attrs["aria-expanded"], "false");
+
+  // Search inside the panel still filters the multi-select list.
+  trigger.click();
+  search.value = "easy";
+  fireEvent(search, "input");
+  assert.deepStrictEqual(
+    buttons(list).map((b) => b.textContent),
+    ["easyJet（U2）"]
+  );
+  assert.strictEqual(focusCalls, 0);
+  console.log("OK");
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
+    def test_AC6_web_results_show_transfer_tag_only_for_stops(self) -> None:
+        self._run(r"""
+(async () => {
+  const calls = [];
+  const savedBodies = [];
+  const baseOffer = {
+    origin: "TPE",
+    destination: "FUK",
+    departure_date: "2026-12-24",
+    return_date: "2026-12-31",
+    departure_time: "08:30:00",
+    arrival_time: "12:00:00",
+    duration_minutes: 210,
+    total_price_twd: 16780,
+    booking_url: "https://www.google.com/travel/flights/search?x=1",
+    source: "Google Flights（fast-flights）",
+    queried_at: "2026-12-23T09:00:00+08:00",
+    airline: "台灣虎航",
+    airline_code: "IT",
+  };
+  const env = makeEnv(
+    bootstrapFetch(calls, savedBodies, {
+      queryImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: "results",
+          offers: [
+            Object.assign({}, baseOffer, { stops: 0 }),
+            Object.assign({}, baseOffer, {
+              stops: 1,
+              airline: "中華航空",
+              airline_code: "CI",
+              total_price_twd: 15980,
+            }),
+          ],
+          failed_dates: [],
+        }),
+      }),
+    }),
+    { stored: "long-token" }
+  );
+  await env.fire();
+  env.elements.queryButton.click();
+  await flush(10);
+  const cards = env.elements.resultsList.children;
+  assert.strictEqual(cards.length, 2);
+  function tags(card) {
+    return card.children.filter((child) => child.className === "offer-tag");
+  }
+  assert.strictEqual(tags(cards[0]).length, 0);
+  assert.strictEqual(tags(cards[1]).length, 1);
+  assert.strictEqual(tags(cards[1])[0].textContent, "轉機 1 次");
+  assert.match(cards[1].children[0].textContent, /中華航空/);
   console.log("OK");
 })().catch((error) => { console.error(error); process.exit(1); });
 """)

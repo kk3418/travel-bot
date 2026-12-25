@@ -68,12 +68,14 @@ class FastFlightsProvider:
         criteria: SearchCriteria,
         *,
         now: datetime,
+        max_stops: int = 0,
     ) -> tuple[DateSearchResult, ...]:
-        result = await self._search_date(criteria, now)
+        result = await self._search_date(criteria, now, max_stops=max_stops)
         logger.info(
-            "fast-flights search %s->%s: 1 date, %s",
+            "fast-flights search %s->%s: 1 date, max_stops=%s, %s",
             criteria.origin,
             criteria.destination,
+            max_stops,
             result.status,
         )
         return (result,)
@@ -85,10 +87,14 @@ class FastFlightsProvider:
         self,
         criteria: SearchCriteria,
         queried_at: datetime,
+        *,
+        max_stops: int,
     ) -> DateSearchResult:
         departure_date = criteria.date_start
         return_date = criteria.date_end
-        query = build_query(criteria, departure_date, return_date)
+        query = build_query(
+            criteria, departure_date, return_date, max_stops=max_stops
+        )
         last_error: Exception | None = None
         for attempt in range(self._max_attempts):
             try:
@@ -127,6 +133,7 @@ class FastFlightsProvider:
                     return_date=return_date,
                     query=query,
                     queried_at=queried_at,
+                    max_stops=max_stops,
                 )
                 if offers:
                     return DateSearchResult(
@@ -182,6 +189,7 @@ class FastFlightsProvider:
         return_date: date,
         query: Query,
         queried_at: datetime,
+        max_stops: int,
     ) -> tuple[FlightOffer, ...]:
         metadata = getattr(parsed, "metadata", None)
         if metadata is None:
@@ -203,8 +211,14 @@ class FastFlightsProvider:
             price = getattr(item, "price", None)
             if isinstance(price, bool) or not isinstance(price, int) or price <= 0:
                 continue
+            # fast-flights only exposes outbound segments in item.flights.
+            # The direct query rejects multi-segment outbound itineraries;
+            # the return leg still relies on Google honoring max_stops=0.
             segments = getattr(item, "flights", None)
-            if not isinstance(segments, list) or not (1 <= len(segments) <= 2):
+            max_segments = 1 if max_stops == 0 else 2
+            if not isinstance(segments, list) or not (
+                1 <= len(segments) <= max_segments
+            ):
                 continue
             segment_details: list[dict[str, object]] = []
             valid = True
@@ -311,7 +325,7 @@ class FastFlightsProvider:
                     sorted(visible_codes),
                 )
                 continue
-            airline_code = _primary_code(item, visible_codes)
+            airline_code = _primary_code(item, visible_codes, name_to_code)
             airline = code_to_name.get(airline_code)
             if not airline:
                 names = getattr(item, "airlines", None)
@@ -335,6 +349,7 @@ class FastFlightsProvider:
                     booking_url=booking_url,
                     source=SOURCE,
                     queried_at=queried_at,
+                    stops=1 if max_stops else 0,
                 )
             )
         offers.sort(
@@ -354,16 +369,24 @@ class FastFlightsProvider:
         if not isinstance(item_type, str):
             return None
         normalized_type = item_type.strip().upper()
-        if normalized_type == "MULTI":
-            # A multi-airline itinerary cannot be attributed to one visible
-            # carrier; the strict allowlist rule drops it.
-            return None
-        if not _AIRLINE_CODE.fullmatch(normalized_type):
-            return None
-        codes = {normalized_type}
         names = getattr(item, "airlines", None)
         if not isinstance(names, list):
             return None
+        if normalized_type == "MULTI":
+            # Every named airline must be resolved to a metadata code; the
+            # caller then checks that all codes are in the user allowlist.
+            if not names:
+                return None
+            codes: set[str] = set()
+            for name in names:
+                code = name_to_code.get(str(name))
+                if code is None:
+                    return None
+                codes.add(code)
+            return frozenset(codes) if codes else None
+        if not _AIRLINE_CODE.fullmatch(normalized_type):
+            return None
+        codes = {normalized_type}
         for name in names:
             code = name_to_code.get(str(name))
             if code is None:
@@ -373,22 +396,28 @@ class FastFlightsProvider:
 
 
 def build_query(
-    criteria: SearchCriteria, departure_date: date, return_date: date
+    criteria: SearchCriteria,
+    departure_date: date,
+    return_date: date,
+    *,
+    max_stops: int = 0,
 ) -> Query:
+    if max_stops not in (0, 1):
+        raise ValueError("max_stops must be 0 (direct) or 1 (one stop).")
     return create_query(
         flights=[
             FlightQuery(
                 date=departure_date.isoformat(),
                 from_airport=criteria.origin,
                 to_airport=criteria.destination,
-                max_stops=1,
+                max_stops=max_stops,
                 airlines=list(criteria.airlines),
             ),
             FlightQuery(
                 date=return_date.isoformat(),
                 from_airport=criteria.destination,
                 to_airport=criteria.origin,
-                max_stops=1,
+                max_stops=max_stops,
                 airlines=list(criteria.airlines),
             ),
         ],
@@ -397,14 +426,25 @@ def build_query(
         passengers=Passengers(adults=1),
         language="zh-TW",
         currency="TWD",
-        max_stops=1,
+        max_stops=max_stops,
     )
 
 
-def _primary_code(item: Any, visible_codes: Iterable[str]) -> str:
+def _primary_code(
+    item: Any,
+    visible_codes: Iterable[str],
+    name_to_code: dict[str, str] | None = None,
+) -> str:
     item_type = str(getattr(item, "type", "")).strip().upper()
     if item_type in visible_codes:
         return item_type
+    if name_to_code:
+        names = getattr(item, "airlines", None)
+        if isinstance(names, list):
+            for name in names:
+                code = name_to_code.get(str(name))
+                if code in visible_codes:
+                    return code
     return sorted(visible_codes)[0]
 
 

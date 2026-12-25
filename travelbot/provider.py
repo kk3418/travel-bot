@@ -23,6 +23,7 @@ class FlightProvider(Protocol):
         criteria: SearchCriteria,
         *,
         now: datetime,
+        max_stops: int = 0,
     ) -> tuple[DateSearchResult, ...]: ...
 
 
@@ -38,5 +39,6 @@ class UnconfiguredFlightProvider:
         criteria: SearchCriteria,
         *,
         now: datetime,
+        max_stops: int = 0,
     ) -> tuple[DateSearchResult, ...]:
         raise FlightSourceNotConfigured("No flight source is configured.")

@@ -30,6 +30,7 @@ def serialize_offer(offer: FlightOffer) -> dict[str, object]:
         "arrival_time": offer.arrival_time.isoformat(),
         "duration_minutes": offer.duration_minutes,
         "total_price_twd": offer.total_price_twd,
+        "stops": offer.stops,
         "booking_url": offer.booking_url,
         "source": offer.source,
         "queried_at": offer.queried_at.isoformat(),

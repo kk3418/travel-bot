@@ -113,7 +113,7 @@ class PairOfferProvider:
         self.plans = []
         self.calls = 0
 
-    async def search(self, criteria, *, now):
+    async def search(self, criteria, *, now, max_stops: int = 0):
         self.plans.append(criteria)
         self.calls += 1
         return (
@@ -135,7 +135,7 @@ class AirlineFilteringProvider:
         self.plans = []
         self.calls = 0
 
-    async def search(self, criteria, *, now):
+    async def search(self, criteria, *, now, max_stops: int = 0):
         self.plans.append(criteria)
         self.calls += 1
         offers = tuple(
@@ -304,7 +304,7 @@ class CountingProvider:
         self.first_started = asyncio.Event()
         self.release_first = asyncio.Event()
 
-    async def search(self, criteria, *, now):
+    async def search(self, criteria, *, now, max_stops: int = 0):
         self.calls += 1
         self.active += 1
         self.max_active = max(self.max_active, self.active)
@@ -330,7 +330,7 @@ class FailOnceProvider:
         self.first_started = asyncio.Event()
         self.release_first = asyncio.Event()
 
-    async def search(self, criteria, *, now):
+    async def search(self, criteria, *, now, max_stops: int = 0):
         self.calls += 1
         self.active += 1
         self.max_active = max(self.max_active, self.active)
@@ -355,7 +355,7 @@ class BlockingProvider:
         self.started = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def search(self, criteria, *, now):
+    async def search(self, criteria, *, now, max_stops: int = 0):
         self.calls += 1
         self.started.set()
         await self.release.wait()
@@ -575,8 +575,9 @@ class SearchTests(ServiceTestsBase):
         self.assertEqual(second.status, "results")
         third = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(third.status, "results")
-        self.assertEqual(len(provider.plans), 2)
-        self.assertEqual(self.store.search_count(NOW.date()), 2)
+        self.assertEqual(len(provider.plans), 3)
+        self.assertEqual(provider.max_stops_calls, [0, 1, 0])
+        self.assertEqual(self.store.search_count(NOW.date()), 3)
 
     async def test_provider_error_is_not_cached(self) -> None:
         provider = FakeFlightProvider(error=RuntimeError("blocked"))
@@ -1478,7 +1479,7 @@ class SlowFakeFlightProvider:
         self.started = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def search(self, criteria, *, now):
+    async def search(self, criteria, *, now, max_stops: int = 0):
         self.started.set()
         await self.release.wait()
         return self.results
@@ -1999,7 +2000,7 @@ class PlanAwareProvider:
         self.plans = []
         self.calls = 0
 
-    async def search(self, criteria, *, now):
+    async def search(self, criteria, *, now, max_stops: int = 0):
         self.calls += 1
         self.plans.append(criteria)
         return self.behavior(criteria)
@@ -2015,7 +2016,7 @@ class GatedPlanProvider:
         self.first_started = asyncio.Event()
         self.release_first = asyncio.Event()
 
-    async def search(self, criteria, *, now):
+    async def search(self, criteria, *, now, max_stops: int = 0):
         self.calls += 1
         self.plans.append(criteria)
         if self.calls == 1:
@@ -2913,7 +2914,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
                 self.started = asyncio.Event()
                 self.release = asyncio.Event()
 
-            async def search(self, criteria, *, now):
+            async def search(self, criteria, *, now, max_stops: int = 0):
                 self.plans.append(criteria)
                 if len(self.plans) == 1:
                     self.started.set()
@@ -2985,7 +2986,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
                 self.started = asyncio.Event()
                 self.release = asyncio.Event()
 
-            async def search(self, criteria, *, now):
+            async def search(self, criteria, *, now, max_stops: int = 0):
                 self.plans.append(criteria)
                 if len(self.plans) == 1:
                     self.started.set()
@@ -3729,7 +3730,7 @@ class DefaultCriteriaAndValidationTests(ServiceTestsBase):
                 self.started = asyncio.Event()
                 self.release = asyncio.Event()
 
-            async def search(self, criteria, *, now):
+            async def search(self, criteria, *, now, max_stops: int = 0):
                 self.plans.append(criteria)
                 if len(self.plans) == 1:
                     self.started.set()
@@ -4065,7 +4066,7 @@ class ResultCompositionServiceTests(ServiceTestsBase):
                 self.plans = []
                 self.calls = 0
 
-            async def search(self, criteria, *, now):
+            async def search(self, criteria, *, now, max_stops: int = 0):
                 self.plans.append(criteria)
                 self.calls += 1
                 return (
@@ -4411,6 +4412,379 @@ class CompatibilityAndCacheTests(ServiceTestsBase):
                 )
         finally:
             reopened.close()
+
+
+class TransferFallbackTests(ServiceTestsBase):
+    async def test_AC4_direct_results_skip_fallback(self) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    return_date=date(2027, 2, 13),
+                    offers=(make_offer(stops=0),),
+                ),
+            )
+        )
+        service, provider, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+        )
+        outcome = await service.search(
+            manual=True, criteria=self.search_criteria
+        )
+        self.assertEqual(outcome.status, "results")
+        self.assertEqual(outcome.offers[0].stops, 0)
+        self.assertEqual(provider.max_stops_calls, [0])
+        self.assertEqual(len(provider.plans), 1)
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(
+            self.store.recent_search_count(
+                NOW, self.service_window_minutes(service)
+            ),
+            1,
+        )
+
+    @staticmethod
+    def service_window_minutes(service: TravelBotService) -> int:
+        return service.settings.rate_limit.window_minutes
+
+    async def test_AC4_no_direct_results_fall_back_to_one_stop_and_cache(
+        self,
+    ) -> None:
+        provider = FakeFlightProvider(
+            results_by_max_stops={
+                0: (
+                    make_date_result(
+                        date(2027, 2, 8),
+                        return_date=date(2027, 2, 13),
+                        status="no_results",
+                    ),
+                ),
+                1: (
+                    make_date_result(
+                        date(2027, 2, 8),
+                        return_date=date(2027, 2, 13),
+                        offers=(make_offer(stops=1, total_price_twd=15980),),
+                    ),
+                ),
+            }
+        )
+        service, provider, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+        )
+        outcome = await service.search(
+            manual=True, criteria=self.search_criteria
+        )
+        self.assertEqual(outcome.status, "results")
+        self.assertEqual(outcome.offers[0].stops, 1)
+        self.assertEqual(provider.max_stops_calls, [0, 1])
+        self.assertEqual(len(provider.plans), 2)
+        self.assertEqual(self.store.search_count(NOW.date()), 2)
+        self.assertEqual(
+            self.store.recent_search_count(
+                NOW, service.settings.rate_limit.window_minutes
+            ),
+            2,
+        )
+
+        again = await service.search(
+            manual=True, criteria=self.search_criteria
+        )
+        self.assertIs(again, outcome)
+        self.assertEqual(provider.max_stops_calls, [0, 1])
+        self.assertEqual(self.store.search_count(NOW.date()), 2)
+
+    async def test_AC4_first_error_does_not_fall_back(self) -> None:
+        provider = FakeFlightProvider(
+            errors_by_max_stops={0: RuntimeError("blocked")}
+        )
+        service, provider, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+        )
+        outcome = await service.search(
+            manual=True, criteria=self.search_criteria
+        )
+        self.assertEqual(outcome.status, "error")
+        self.assertEqual(provider.max_stops_calls, [0])
+        self.assertEqual(len(provider.plans), 1)
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+
+    async def test_AC4_second_error_returns_error(self) -> None:
+        provider = FakeFlightProvider(
+            results_by_max_stops={
+                0: (
+                    make_date_result(
+                        date(2027, 2, 8),
+                        return_date=date(2027, 2, 13),
+                        status="no_results",
+                    ),
+                ),
+            },
+            errors_by_max_stops={1: RuntimeError("blocked")},
+        )
+        service, provider, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+        )
+        outcome = await service.search(
+            manual=True, criteria=self.search_criteria
+        )
+        self.assertEqual(outcome.status, "error")
+        self.assertEqual(provider.max_stops_calls, [0, 1])
+        self.assertEqual(self.store.search_count(NOW.date()), 2)
+
+    async def test_AC4_both_attempts_no_results_is_no_results(self) -> None:
+        no_results = (
+            make_date_result(
+                date(2027, 2, 8),
+                return_date=date(2027, 2, 13),
+                status="no_results",
+            ),
+        )
+        provider = FakeFlightProvider(
+            results_by_max_stops={0: no_results, 1: no_results}
+        )
+        service, provider, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+        )
+        outcome = await service.search(
+            manual=True, criteria=self.search_criteria
+        )
+        self.assertEqual(outcome.status, "no_results")
+        self.assertEqual(provider.max_stops_calls, [0, 1])
+        self.assertEqual(self.store.search_count(NOW.date()), 2)
+
+    async def test_AC5_fallback_blocked_by_daily_quota_returns_quota_exhausted(
+        self,
+    ) -> None:
+        provider = FakeFlightProvider(
+            results_by_max_stops={
+                0: (
+                    make_date_result(
+                        date(2027, 2, 8),
+                        return_date=date(2027, 2, 13),
+                        status="no_results",
+                    ),
+                ),
+                1: (
+                    make_date_result(
+                        date(2027, 2, 8),
+                        return_date=date(2027, 2, 13),
+                        offers=(make_offer(stops=1),),
+                    ),
+                ),
+            }
+        )
+        service, provider, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            daily_search_limit=1,
+        )
+        outcome = await service.search(
+            manual=True, criteria=self.search_criteria
+        )
+        self.assertEqual(outcome.status, "quota_exhausted")
+        self.assertEqual(provider.max_stops_calls, [0])
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+
+    async def test_AC5_manual_fallback_blocked_by_rate_limit(self) -> None:
+        provider = FakeFlightProvider(
+            results_by_max_stops={
+                0: (
+                    make_date_result(
+                        date(2027, 2, 8),
+                        return_date=date(2027, 2, 13),
+                        status="no_results",
+                    ),
+                ),
+                1: (
+                    make_date_result(
+                        date(2027, 2, 8),
+                        return_date=date(2027, 2, 13),
+                        offers=(make_offer(stops=1),),
+                    ),
+                ),
+            }
+        )
+        service, provider, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            rate_limit_max_queries=1,
+            rate_limit_window_minutes=60,
+        )
+        outcome = await service.search(
+            manual=True, criteria=self.search_criteria
+        )
+        self.assertEqual(outcome.status, "rate_limited")
+        self.assertEqual(provider.max_stops_calls, [0])
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(
+            self.store.recent_search_count(
+                NOW, service.settings.rate_limit.window_minutes
+            ),
+            1,
+        )
+
+    async def test_AC5_fallback_after_midnight_claims_new_day_and_caches_there(
+        self,
+    ) -> None:
+        clock = [datetime(2026, 12, 14, 23, 59, 50, tzinfo=TAIPEI)]
+
+        class MidnightFallbackProvider:
+            configured = True
+
+            def __init__(self) -> None:
+                self.calls: list[tuple[int, date]] = []
+
+            async def search(self, criteria, *, now, max_stops: int = 0):
+                self.calls.append((max_stops, now.date()))
+                if max_stops == 0:
+                    clock[0] = datetime(
+                        2026, 12, 15, 0, 0, 10, tzinfo=TAIPEI
+                    )
+                    return (
+                        make_date_result(
+                            criteria.date_start,
+                            return_date=criteria.date_end,
+                            status="no_results",
+                        ),
+                    )
+                return (
+                    make_date_result(
+                        criteria.date_start,
+                        return_date=criteria.date_end,
+                        offers=(make_offer(stops=1),),
+                    ),
+                )
+
+        provider = MidnightFallbackProvider()
+        service, provider, _ = self.make_service(
+            provider,  # type: ignore[arg-type]
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            daily_search_limit=1,
+        )
+        service._clock = lambda: clock[0]
+        outcome = await service.search(
+            manual=True, criteria=self.search_criteria
+        )
+        self.assertEqual(outcome.status, "results")
+        self.assertEqual(outcome.offers[0].stops, 1)
+        self.assertEqual(
+            provider.calls,
+            [
+                (0, date(2026, 12, 14)),
+                (1, date(2026, 12, 15)),
+            ],
+        )
+        self.assertEqual(self.store.search_count(date(2026, 12, 14)), 1)
+        self.assertEqual(self.store.search_count(date(2026, 12, 15)), 1)
+
+        # The fallback result is cached under the new local day's key.
+        again = await service.search(
+            manual=True, criteria=self.search_criteria
+        )
+        self.assertIs(again, outcome)
+        self.assertEqual(len(provider.calls), 2)
+
+    async def test_AC6_push_messages_for_both_channels_include_transfer_tag(
+        self,
+    ) -> None:
+        provider = FakeFlightProvider(
+            results_by_max_stops={
+                0: (
+                    make_date_result(
+                        date(2027, 2, 8),
+                        return_date=date(2027, 2, 13),
+                        status="no_results",
+                    ),
+                ),
+                1: (
+                    make_date_result(
+                        date(2027, 2, 8),
+                        return_date=date(2027, 2, 13),
+                        offers=(make_offer(stops=1),),
+                    ),
+                ),
+            }
+        )
+        service, _, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            telegram=FakeTelegramClient(),
+        )
+        outcome = await service.search(
+            manual=True, criteria=self.search_criteria
+        )
+        line_messages = service.format_push_messages(LINE_CHANNEL, outcome)
+        self.assertEqual(len(line_messages), 1)
+        self.assertIn(
+            "轉機 1 次",
+            json.dumps(
+                render_line_message(line_messages[0]), ensure_ascii=False
+            ),
+        )
+        telegram_messages = service.format_push_messages(
+            TELEGRAM_CHANNEL, outcome
+        )
+        self.assertEqual(len(telegram_messages), 1)
+        telegram_payload = message_payloads(telegram_messages)[0]
+        self.assertIn("<code>轉機 1 次</code>", telegram_payload["text"])
+
+    async def test_AC5_daily_push_fallback_ignores_rate_limit_but_counts_event(
+        self,
+    ) -> None:
+        provider = FakeFlightProvider(
+            results_by_max_stops={
+                0: (
+                    make_date_result(
+                        date(2027, 2, 8),
+                        return_date=date(2027, 2, 13),
+                        status="no_results",
+                    ),
+                ),
+                1: (
+                    make_date_result(
+                        date(2027, 2, 8),
+                        return_date=date(2027, 2, 13),
+                        offers=(make_offer(stops=1),),
+                    ),
+                ),
+            }
+        )
+        service, provider, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            rate_limit_max_queries=1,
+            rate_limit_window_minutes=60,
+        )
+        outcome = await service.search(
+            manual=False,
+            criteria=self.search_criteria,
+            enforce_rate_limit=False,
+        )
+        self.assertEqual(outcome.status, "results")
+        self.assertEqual(outcome.offers[0].stops, 1)
+        self.assertEqual(provider.max_stops_calls, [0, 1])
+        self.assertEqual(self.store.search_count(NOW.date()), 2)
+        self.assertEqual(
+            self.store.recent_search_count(
+                NOW, service.settings.rate_limit.window_minutes
+            ),
+            2,
+        )
 
 
 if __name__ == "__main__":

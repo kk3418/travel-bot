@@ -65,6 +65,7 @@ class FlightOffer:
     booking_url: str
     source: str
     queried_at: datetime
+    stops: int = 0
 
 
 @dataclass(frozen=True)

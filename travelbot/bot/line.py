@@ -39,6 +39,7 @@ CAROUSEL_OFFERS_PER_MESSAGE = 5
 CAROUSEL_MAX_MESSAGES = 4
 CAROUSEL_MAX_OFFERS = CAROUSEL_OFFERS_PER_MESSAGE * CAROUSEL_MAX_MESSAGES
 
+TRANSFER_TAG_TEXT = "轉機 1 次"
 OVERSIZED_OFFER_WARNING = (
     "{count} 筆機票因訂票連結超過 LINE 長度限制，已略過。"
 )
@@ -178,9 +179,12 @@ def _offer_detail_lines(offer: FlightOffer) -> tuple[str, ...]:
 
 def format_offer_text(offer: FlightOffer) -> str:
     """Legacy text layout, kept as the parity reference for tests."""
+    title = "✈️ 低價機票提醒："
+    if offer.stops == 1:
+        title = f"✈️ 低價機票提醒（{TRANSFER_TAG_TEXT}）："
     return "\n".join(
         (
-            "✈️ 低價機票提醒：",
+            title,
             *_offer_detail_lines(offer),
             f"查看 Google Flights：{offer.booking_url}",
         )
@@ -201,14 +205,46 @@ def build_offer_bubble(offer: FlightOffer) -> dict[str, object]:
         disclaimer,
         source_line,
     ) = _offer_detail_lines(offer)
+    header_contents: list[dict[str, object]] = [
+        _bubble_text("✈️ 低價機票提醒", weight="bold", size="lg"),
+    ]
+    if offer.stops == 1:
+        header_contents = [
+            {
+                "type": "box",
+                "layout": "horizontal",
+                "alignItems": "center",
+                "spacing": "sm",
+                "contents": [
+                    _bubble_text(
+                        "✈️ 低價機票提醒", weight="bold", size="lg"
+                    ),
+                    {
+                        "type": "box",
+                        "layout": "vertical",
+                        "cornerRadius": "4px",
+                        "backgroundColor": "#FFF3CD",
+                        "paddingAll": "2px",
+                        "paddingStart": "6px",
+                        "paddingEnd": "6px",
+                        "contents": [
+                            _bubble_text(
+                                TRANSFER_TAG_TEXT,
+                                size="xs",
+                                color="#8A5A00",
+                                weight="bold",
+                            )
+                        ],
+                    },
+                ],
+            }
+        ]
     return {
         "type": "bubble",
         "header": {
             "type": "box",
             "layout": "vertical",
-            "contents": [
-                _bubble_text("✈️ 低價機票提醒", weight="bold", size="lg"),
-            ],
+            "contents": header_contents,
         },
         "body": {
             "type": "box",

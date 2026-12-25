@@ -2,7 +2,7 @@
 
 - 當日快取與查詢鎖只在單一 service process 記憶體；重啟後當天可能重新查詢；請維持單一 uvicorn process、不要多 worker。只有成功結果進快取（`error`／`no_results` 不快取）。
 - 預設日期為明天出發～+7 天回程（含頭尾 8 天），隨當日變動（跨日重算）；個人設定的固定日期（LINE／Telegram 共用設定網頁）不每日重算，但跨日後若出發日早於今天會自動順延到明天起並維持相同天數。時區以 config `timezone` 為準。設定網頁提供「還原變更」重新載入 server 已存值；不提供清除回預設的 UI。
-- Google Flights 可能以驗證頁限流，屬外部風險，jitter 不保證避免。fast-flights parser 以 1 或 2 段（0 或 1 次轉機）行程為支援範圍；超過 2 段、缺時間／時長、負 layover、無法驗證航空公司（含 `MULTI` 多家聯營）一律靜默略過。
+- Google Flights 可能以驗證頁限流，屬外部風險，jitter 不保證避免。查詢先以去回程 `max_stops=0` 查直飛，parser 只接受 1 段行程；直飛 `no_results` 才再以 `max_stops=1` 查一次，parser 以 1 或 2 段（0 或 1 次轉機）行程為支援範圍，超過 2 段、缺時間／時長、負 layover、無法驗證航空公司（名稱無法對應 metadata 代碼）一律靜默略過。多家航空公司聯營（fast-flights `type='multi'`）行程若 `item.airlines` 全部名稱都能對照 metadata 代碼且全部在該使用者的 airline allowlist 內則接受（主航空公司／`airline_code` 取 `item.airlines` 第一家對應代碼；空清單、非清單、重複名稱去重、單一已驗證代碼接受、任一航空公司不在 allowlist 或無法對應則略過）；allowlist 不含聯營任一航空公司時 Google airline filter 本身也可能回 0 筆（例如 TPE⇄FCO 的 CI+DE 需同時選 CI 與 DE）。fallback 結果無法分辨是去程或回程轉機（parser 只解析去程 segments），一律標記 `stops=1` 與「轉機 1 次」tag；直接查詢的單段防禦也只驗證去程 segments，回程是否轉機仍依賴 Google 遵守 `max_stops=0`（若 Google 忽略 filter，回程轉機行程可能被標為直飛）。無直飛的路線每次查詢會多用 1 次 provider 呼叫（各計 1 次每日額度與限流），可調高 `config.json` 的 `daily_search_limit`／`rate_limit.max_queries`。
 - 多使用者每日推播按收件人數消耗 LINE push 額度；不同使用者可在不同時間到點，各自有效條件不同時各自搜尋、各自計入每日共用額度（無 per-group 保留）。每人每日最多一次；服務在到點分鐘未運行或時間已過不補推。
 - 短時限流為全域合計且只存事件時間在 SQLite；無法按使用者區分，超限時所有人都會被暫時擋下至視窗滑出；每日排程推播不受阻擋但仍會消耗視窗額度（可能延長手動查詢被限流的時間）。
 - 個人設定（目的地、日期、航空公司 override）、每日推播設定與每人每日推播狀態、登記名單、共用設定網頁 token（`line_web_short_tokens`／`line_web_long_tokens`）皆存 SQLite；schema 版本為 v3，版本不合時重建資料庫。
@@ -12,8 +12,8 @@
 - LINE quick reply 主要支援 iOS／Android；桌面版不顯示整組 quick reply（兩顆「立即查詢」／「設定」按鈕）。桌面版輸入 `/help` 會收到含「開啟設定」URI 按鈕的 Flex 訊息（桌機可按）作為設定入口；`/help` 回覆本身在行動版仍附兩顆 quick reply。Telegram `/start` 的 inline URL 按鈕（「開啟設定」）在實體裝置上的開啟行為需人工確認。LINE in-app browser 的實際開啟／重新整理／token fragment 行為需在真裝置驗證。
 - 設定網頁的短效 token 放在聊天訊息按鈕網址的 URL fragment，效期 10 分鐘且一次性（每則訊息 token 不同）；連結過期後需從最新聊天訊息重新點「設定」／「開啟設定」或桌面 LINE 輸入 `/help`。長效 token 每次簽發有效期 24 小時，存於該瀏覽器 `localStorage`（不可用時 fallback 記憶體），到期前同一瀏覽器重新整理不需再換發。目前沒有登出／遠端撤銷 UI，清除瀏覽器網站資料或等過期即可。長效 token 以 Bearer header 傳送，不可放查詢參數；短效 token 一律經 fragment 讀取後以 POST body 換發。
 - 設定網頁日期使用原生 `<input type="date">`：出發日只限今天或之後、回程日只限出發日或之後（同日允許），無區間上限；實際手機外觀由瀏覽器／OS 決定，需在真手機確認。
-- 推播時間輸入使用一般文字鍵盤，行動裝置可輸入冒號並保留嚴格 `HH:MM` 驗證；實際手機鍵盤外觀需人工確認。
-- 目的地機場清單（東亞、東南亞熱門旅遊國際機場＋義大利）與航空公司名稱對照表為 repo 內靜態資料，非即時外部清單；fast-flights 沒有機場／航空公司查詢 API，因此不提供外部即時搜尋。清單外可直接輸入合法 3 碼 IATA；航空公司查無名稱時顯示代碼。航空公司多選下拉可新增任意 2 碼自訂代碼。
+- 推播時間輸入使用一般文字鍵盤，行動裝置可輸入冒號並保留嚴格 `HH:MM` 驗證；航空公司下拉改由獨立按鈕展開、不自動 focus 搜尋框，實際手機鍵盤外觀與是否仍自動彈出需人工確認。
+- 目的地機場清單（東亞、東南亞熱門旅遊國際機場＋義大利）與航空公司名稱對照表為 repo 內靜態資料，非即時外部清單；fast-flights 沒有機場／航空公司查詢 API，因此不提供外部即時搜尋。每個機場有繁中 `country`（國家／地區名），設定頁下拉、欄位與目前航線顯示「`country`・機場名（代碼）」；搜尋仍只比對代碼／中文／英文。清單外可直接輸入合法 3 碼 IATA（顯示代碼本身）；航空公司查無名稱時顯示代碼。航空公司多選下拉由獨立按鈕展開，開啟時不自動 focus 搜尋框／彈出鍵盤，面板內搜尋框由使用者主動點擊才開鍵盤；可新增任意 2 碼自訂代碼。
 - 網頁表單操作（套用成功／失敗、還原、未套用提醒、航空公司新增／移除最後一家等）以自動消失的 toast 顯示；套用／查詢失敗時草稿保留供修正或按「還原變更」。若網路錯誤發生在 server 完成 commit 之後（回應遺失），client 會顯示失敗並保留草稿，server 實際已套用；重新整理或按「還原變更」可重新取得 server 現值。
 - `PUBLIC_BASE_URL` 為必填環境變數（合法 `https://` 根網址）；缺少或非法會使服務啟動失敗。經 ngrok 免費方案對外時，首次瀏覽器導覽 HTML 會遇到每次瀏覽器約 7 天一輪的 `ERR_NGROK_6024` 警告頁，按 **Visit Site** 後即可；頁面 CSS／JS 已內嵌於 HTML，且所有網頁 API `fetch` 皆附 `ngrok-skip-browser-warning: 1` header，不會被 ngrok 警告頁替換成 HTML 而造成空白；頁面在 token 換發與設定載入期間顯示載入提示。`/explore-flights-price` 與設定網頁 API 的認證完全分離。
 - `GET /explore-flights-price` 經 ngrok 對外公開，僅單一靜態 token 保護（無 per-client 金鑰或嘗試次數鎖定）；token 外洩時更換 `.env` 的 `HTTP_QUERY_TOKEN` 並重啟。

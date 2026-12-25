@@ -19,6 +19,57 @@ class AirportCatalogTests(unittest.TestCase):
                 self.assertRegex(entry["code"], AIRPORT_CODE)
                 self.assertTrue(entry["zh"].strip())
                 self.assertTrue(entry["en"].strip())
+                self.assertIsInstance(entry["country"], str)
+                self.assertTrue(entry["country"].strip())
+
+    def test_catalog_country_labels_cover_all_regions(self) -> None:
+        countries = {entry["country"] for entry in AIRPORT_CATALOG}
+        self.assertEqual(
+            countries,
+            {
+                "台灣",
+                "日本",
+                "韓國",
+                "香港",
+                "澳門",
+                "中國",
+                "泰國",
+                "越南",
+                "馬來西亞",
+                "新加坡",
+                "印尼",
+                "菲律賓",
+                "柬埔寨",
+                "緬甸",
+                "寮國",
+                "汶萊",
+                "東帝汶",
+                "義大利",
+            },
+        )
+        by_code = {entry["code"]: entry["country"] for entry in AIRPORT_CATALOG}
+        for code, country in (
+            ("TPE", "台灣"),
+            ("FUK", "日本"),
+            ("ICN", "韓國"),
+            ("HKG", "香港"),
+            ("MFM", "澳門"),
+            ("PEK", "中國"),
+            ("BKK", "泰國"),
+            ("SGN", "越南"),
+            ("KUL", "馬來西亞"),
+            ("SIN", "新加坡"),
+            ("DPS", "印尼"),
+            ("MNL", "菲律賓"),
+            ("PNH", "柬埔寨"),
+            ("RGN", "緬甸"),
+            ("VTE", "寮國"),
+            ("BWN", "汶萊"),
+            ("DIL", "東帝汶"),
+            ("FCO", "義大利"),
+        ):
+            with self.subTest(code=code):
+                self.assertEqual(by_code[code], country)
 
     def test_catalog_covers_requirement_regions_and_examples(self) -> None:
         by_code = {entry["code"]: entry for entry in AIRPORT_CATALOG}

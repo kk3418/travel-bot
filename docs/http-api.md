@@ -19,13 +19,13 @@
 1. `.env` 未設 `HTTP_QUERY_TOKEN` → **503**
 2. 未帶或錯誤 `Authorization: Bearer` → **401**
 3. 參數驗證失敗 → **400**（`{"error":"invalid_query_parameters","message":"...","field":"..."}`，不呼叫 provider、不計額度、不送聊天訊息）
-4. 合法查詢先看當日快取，快取命中直接回 200；需要實際搜尋時若短時限流已達上限回 **HTTP 429** `{"error":"rate_limited","message":"查詢次數過多，請稍後再試。"}`（不呼叫 provider、不扣每日額度、不新增搜尋事件）
+4. 合法查詢先看當日快取，快取命中直接回 200；需要實際搜尋時若短時限流已達上限回 **HTTP 429** `{"error":"rate_limited","message":"查詢次數過多，請稍後再試。"}`（不呼叫 provider、不扣每日額度、不新增搜尋事件）。查詢先以去回程 `max_stops=0` 查直飛；若結果為 `no_results` 才再以 `max_stops=1` 查轉機一次，每次實際 provider 呼叫各計 1 次每日額度與限流事件（fallback 第二次被限流擋下同樣回 429，被每日額度擋下回 200 `quota_exhausted`）。
 5. 每日額度用盡維持 HTTP 200 `status=quota_exhausted`；其餘一律回 200，用 `status` 區分。
 
 ## 回應契約
 
 - 成功／其他狀態的 `status` 為 `results`／`quota_exhausted`／`unconfigured`／`no_results`／`error`；非 `results` 附可讀 `message`（`error` 另附 `error_message`）。
-- `results` 的 `offers` 最多 20 筆（依總價排序取最便宜），欄位含 `origin`／`destination`／`departure_date`／`return_date`／`airline`／`airline_code`／`departure_time`／`arrival_time`／`duration_minutes`／`total_price_twd`／`booking_url`／`source`／`queried_at`。
+- `results` 的 `offers` 最多 20 筆（依總價排序取最便宜），欄位含 `origin`／`destination`／`departure_date`／`return_date`／`airline`／`airline_code`／`departure_time`／`arrival_time`／`duration_minutes`／`total_price_twd`／`stops`／`booking_url`／`source`／`queried_at`。`stops` 為 additive 整數欄位：`0`＝直飛、`1`＝轉機一次（fallback 查詢結果）；既有欄位與狀態碼不變。
 - `failed_dates` 為查價失敗的日期（ISO 字串），不在 `offers` 也不在 `failed_dates` 代表查價完成但無符合航班。
 - 查詢只讀結果，不送聊天訊息；同日同條件（含 airlines）快取直接回傳、不計額度也不受限流影響；HTTP 搜尋與聊天查詢、設定網頁查詢共用同一個全域短時限流與每日額度。
 
@@ -40,4 +40,4 @@ curl -H "Authorization: Bearer <HTTP_QUERY_TOKEN>" \
 
 ## iPhone 捷徑（Shortcuts／Siri）
 
-新增捷徑 →「取得 URL 內容」：URL 填 `https://<你的-ngrok-domain>/explore-flights-price`（可加 query 參數，如 `destination`、`date_start`、`date_end`、`airlines`），方法 `GET`，Headers 加 `Authorization: Bearer <HTTP_QUERY_TOKEN>` 與 `ngrok-skip-browser-warning: 1`；執行後用「取得字典值」取 `status`／`offers`（若回 HTTP 429 表示短時查詢次數過多，稍後再試）。一次查詢只查單一來回日期組合（一次 Google Flights 請求，最多回 20 筆），可能數十秒，捷徑過長可能逾時；同日相同條件的每日推播或個人查詢會暖快取。
+新增捷徑 →「取得 URL 內容」：URL 填 `https://<你的-ngrok-domain>/explore-flights-price`（可加 query 參數，如 `destination`、`date_start`、`date_end`、`airlines`），方法 `GET`，Headers 加 `Authorization: Bearer <HTTP_QUERY_TOKEN>` 與 `ngrok-skip-browser-warning: 1`；執行後用「取得字典值」取 `status`／`offers`（若回 HTTP 429 表示短時查詢次數過多，稍後再試）。一次查詢只查單一來回日期組合，先查直飛；若無直飛結果才再查轉機一次（最多 2 次 Google Flights 請求，各計 1 次每日額度與限流，最多回 20 筆），可能數十秒，捷徑過長可能逾時；同日相同條件的每日推播或個人查詢會暖快取。

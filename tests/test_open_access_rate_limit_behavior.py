@@ -56,7 +56,7 @@ class BehaviorProvider:
     def __init__(self) -> None:
         self.plans = []
 
-    async def search(self, criteria, *, now):
+    async def search(self, criteria, *, now, max_stops: int = 0):
         self.plans.append(criteria)
         code = criteria.airlines[0]
         return (

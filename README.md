@@ -1,6 +1,6 @@
 # 低價機票提醒 Bot（LINE + Telegram）
 
-以 fast-flights 查 Google Flights 來回票價的低價提醒 bot。LINE 與 Telegram 的個人 1:1 聊天皆可使用：傳送 `/result` 立即查詢機票，透過聊天室按鈕開啟同一個單頁設定網頁調整目的地、日期、航空公司與每日推播；每日推播由每位使用者自行開啟並設定時間（預設關閉），於 config `timezone` 到點推播最便宜前 20 筆。
+以 fast-flights 查 Google Flights 來回票價的低價提醒 bot。LINE 與 Telegram 的個人 1:1 聊天皆可使用：傳送 `/result` 立即查詢機票，透過聊天室按鈕開啟同一個單頁設定網頁調整目的地、日期、航空公司與每日推播；每日推播由每位使用者自行開啟並設定時間（預設關閉），於 config `timezone` 到點推播最便宜前 20 筆。查詢先找直飛，直飛查無結果才再查最多轉機 1 次；轉機結果在結果列表與推播訊息標示「轉機 1 次」。設定頁目的地以「國家・機場名（代碼）」顯示完整名稱，航空公司下拉由獨立按鈕展開、開啟時不自動 focus 輸入框或彈出鍵盤。
 
 ## 本機啟動
 
@@ -27,7 +27,7 @@ cp .env.example .env
 .venv/bin/python -m pip check
 ```
 
-`tests/test_web_logic.py` 與 `tests/test_web_settings_js.py` 會以本機 `node` 檢查前端純函式（`travelbot/web/logic.js`）與 `settings.js` 的草稿／套用／還原／toast／查詢防護／航空公司多選／datepicker 行為；未安裝 Node 時該些測試會 skip。fast-flights 真實網路呼叫不在 unit test；需要時另跑 live smoke test（`scripts/live_behavior_check.py`，會自行以暫存設定與 SQLite 執行，需可連網）。
+`tests/test_web_logic.py` 與 `tests/test_web_settings_js.py` 會以本機 `node` 檢查前端純函式（`travelbot/web/logic.js`）與 `settings.js` 的草稿／套用／還原／toast／查詢防護／目的地完整名稱與代碼解析／航空公司觸發列與多選／datepicker 行為；`tests/test_settings_transfer_behavior.py` 以真 HTTP socket＋暫存 SQLite 驗證設定持久化、直飛優先／轉機 fallback 計次與推播 tag；未安裝 Node 時該些測試會 skip。fast-flights 真實網路呼叫不在 unit test；需要時另跑 live smoke test（`scripts/live_behavior_check.py`，會自行以暫存設定與 SQLite 執行，需可連網）。
 
 ## 文件
 
@@ -35,7 +35,7 @@ cp .env.example .env
 | --- | --- |
 | [docs/overview.md](docs/overview.md) | 架構與資料流、查詢管線、快取／額度／限流模型 |
 | [docs/line.md](docs/line.md) | LINE 行為：quick reply 按鈕、`/result`、`/help`、設定頁入口、登記與 unfollow |
-| [docs/web-settings.md](docs/web-settings.md) | LINE＋Telegram 共用設定網頁、`/api/line-web/*` 契約、token 認證、草稿套用／還原／toast／datepicker／航空公司多選／推播行為 |
+| [docs/web-settings.md](docs/web-settings.md) | LINE＋Telegram 共用設定網頁、`/api/line-web/*` 契約、token 認證、草稿套用／還原／toast／datepicker／目的地完整名稱／航空公司觸發列／多選／推播行為 |
 | [docs/telegram.md](docs/telegram.md) | Telegram 行為：long polling、`/result`／`/start`、inline 開啟設定按鈕、呈現格式 |
 | [docs/configuration.md](docs/configuration.md) | `config.json` 全欄位、`.env` 變數（含必填 `PUBLIC_BASE_URL`）、個人設定與 token 儲存 |
 | [docs/http-api.md](docs/http-api.md) | `GET /explore-flights-price` 契約與 iPhone 捷徑設置 |

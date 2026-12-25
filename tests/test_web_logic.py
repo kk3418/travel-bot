@@ -43,17 +43,66 @@ assert.strictEqual(L.adjustReturnDate("2027-02-08", ""), "");
 assert.strictEqual(L.adjustReturnDate("", "2027-02-15"), "2027-02-15");
 
 const airports = [
-  { code: "FUK", zh: "福岡機場", en: "Fukuoka Airport" },
-  { code: "KIX", zh: "關西國際機場", en: "Kansai International Airport" },
-  { code: "FCO", zh: "羅馬菲烏米奇諾機場", en: "Leonardo da Vinci-Fiumicino Airport" },
+  { code: "FUK", zh: "福岡機場", en: "Fukuoka Airport", country: "日本" },
+  { code: "KIX", zh: "關西國際機場", en: "Kansai International Airport", country: "日本" },
+  { code: "FCO", zh: "羅馬菲烏米奇諾機場", en: "Leonardo da Vinci-Fiumicino Airport", country: "義大利" },
 ];
 assert.deepStrictEqual(L.filterAirports(airports, "fuk").map(a => a.code), ["FUK"]);
 assert.deepStrictEqual(L.filterAirports(airports, "福岡").map(a => a.code), ["FUK"]);
 assert.deepStrictEqual(L.filterAirports(airports, "KANSAI").map(a => a.code), ["KIX"]);
 assert.deepStrictEqual(L.filterAirports(airports, "羅馬").map(a => a.code), ["FCO"]);
 assert.deepStrictEqual(L.filterAirports(airports, "fuk 福岡").map(a => a.code), ["FUK"]);
+assert.deepStrictEqual(L.filterAirports(airports, "日本").length, 0);
 assert.strictEqual(L.filterAirports(airports, "").length, 3);
 assert.strictEqual(L.filterAirports(airports, "zzz").length, 0);
+
+assert.strictEqual(
+  L.formatAirportLabel(airports[0]),
+  "日本・福岡機場（FUK）"
+);
+assert.strictEqual(
+  L.formatAirportLabel({ code: "xyz", zh: "測試機場", en: null, country: "" }),
+  "測試機場（XYZ）"
+);
+assert.strictEqual(L.formatAirportLabel({ code: "XYZ" }), "XYZ");
+assert.strictEqual(L.formatAirportLabel(null), "");
+assert.strictEqual(
+  L.airportLabelForCode(airports, "kix"),
+  "日本・關西國際機場（KIX）"
+);
+assert.strictEqual(L.airportLabelForCode(airports, "XYZ"), "XYZ");
+assert.strictEqual(L.resolveDestinationCode(" kix "), "KIX");
+assert.strictEqual(
+  L.resolveDestinationCode("日本・關西國際機場（KIX）", airports),
+  "KIX"
+);
+assert.strictEqual(
+  L.resolveDestinationCode("日本・關西國際機場（KIX）"),
+  "日本・關西國際機場（KIX）"
+);
+assert.strictEqual(L.resolveDestinationCode("測試(KIX)"), "測試(KIX)");
+assert.strictEqual(L.resolveDestinationCode("foo(KIX)", airports), "FOO(KIX)");
+assert.strictEqual(
+  L.resolveDestinationCode("日本・福岡機場（TPE）", airports),
+  "日本・福岡機場（TPE）"
+);
+assert.strictEqual(L.resolveDestinationCode(""), "");
+assert.strictEqual(L.resolveDestinationCode(null), "");
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: "日本・關西國際機場（KIX）", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], notifyEnabled: false, notifyTime: "" },
+    { destination: "KIX", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], notifyEnabled: false, notifyTime: "" },
+    airports
+  ),
+  true
+);
+assert.strictEqual(
+  L.normalizeDraft(
+    { destination: " 日本・關西國際機場（KIX） " },
+    airports
+  ).destination,
+  "KIX"
+);
 
 assert.strictEqual(L.resolveAirlineName({code:"CI", zh:"中華航空", en:"China Airlines"}), "中華航空");
 assert.strictEqual(L.resolveAirlineName({code:"U2", zh:null, en:"easyJet"}), "easyJet");
@@ -180,6 +229,9 @@ console.log("OK");
         self.assertIn('id="bootStatus"', html)
         self.assertIn('id="applySettingsButton"', html)
         self.assertIn('id="revertSettingsButton"', html)
+        self.assertIn('id="airlineDropdownButton"', html)
+        self.assertIn('id="airlinePanel"', html)
+        self.assertNotIn("autofocus", html)
         self.assertIn(">還原變更<", html)
         self.assertIn("表單最下方「套用」", html)
         self.assertIn('type="date"', html)

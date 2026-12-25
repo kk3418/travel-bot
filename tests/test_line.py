@@ -23,6 +23,7 @@ from travelbot.bot.line import (
     _line_alt_text,
     _line_text,
     _message_objects,
+    build_offer_bubble,
     carousel_alt_text,
     compose_carousel,
     flex_payload_fits,
@@ -482,6 +483,49 @@ class LineResultCompositionTests(unittest.TestCase):
         self.assertEqual(
             text, "TPE ⇄ FUK 低價機票提醒：2 筆，最低 NT$15,000"
         )
+
+    def test_AC6_line_bubble_tags_transfer_offers_only(self) -> None:
+        direct = make_offer(total_price_twd=16780)
+        transfer = make_offer(total_price_twd=15980, stops=1)
+        direct_bubble = json.dumps(
+            build_offer_bubble(direct), ensure_ascii=False
+        )
+        transfer_bubble = json.dumps(
+            build_offer_bubble(transfer), ensure_ascii=False
+        )
+        self.assertNotIn("轉機 1 次", direct_bubble)
+        self.assertIn("轉機 1 次", transfer_bubble)
+
+        payload = render_line_message(
+            CarouselMessage(offers=(direct, transfer))
+        )
+        bubbles = payload["contents"]["contents"]
+        self.assertNotIn(
+            "轉機 1 次", json.dumps(bubbles[0], ensure_ascii=False)
+        )
+        self.assertIn(
+            "轉機 1 次", json.dumps(bubbles[1], ensure_ascii=False)
+        )
+
+    def test_AC6_twenty_transfer_offers_still_fit_and_split(self) -> None:
+        offers = tuple(
+            make_offer(total_price_twd=15000 + index, stops=1)
+            for index in range(20)
+        )
+        messages = compose_carousel(
+            SearchOutcome(status="results", offers=offers)
+        )
+        self.assertEqual([len(message.offers) for message in messages], [5, 5, 5, 5])
+        for message in messages:
+            payload = render_line_message(message)
+            self.assertEqual(payload["type"], "flex")
+            self.assertIn(
+                "轉機 1 次", json.dumps(payload, ensure_ascii=False)
+            )
+            self.assertLessEqual(
+                len(json.dumps(payload["contents"], ensure_ascii=False).encode("utf-8")),
+                50 * 1024,
+            )
 
 
 if __name__ == "__main__":

@@ -89,6 +89,7 @@ class RecordingProvider:
     def __init__(self, inner: FastFlightsProvider) -> None:
         self.inner = inner
         self.plans: list[SearchCriteria] = []
+        self.max_stops_calls: list[int] = []
         self.results: tuple[DateSearchResult, ...] = ()
 
     @property
@@ -96,10 +97,17 @@ class RecordingProvider:
         return self.inner.configured
 
     async def search(
-        self, criteria: SearchCriteria, *, now: datetime
+        self,
+        criteria: SearchCriteria,
+        *,
+        now: datetime,
+        max_stops: int = 0,
     ) -> tuple[DateSearchResult, ...]:
         self.plans.append(criteria)
-        self.results = await self.inner.search(criteria, now=now)
+        self.max_stops_calls.append(max_stops)
+        self.results = await self.inner.search(
+            criteria, now=now, max_stops=max_stops
+        )
         return self.results
 
     async def close(self) -> None:
@@ -254,6 +262,7 @@ async def run_immediate_live() -> bool:
             await service.handle_immediate_query(
                 ReplyTarget("reply-1"), Recipient(LINE_CHANNEL, "U-test")
             )
+            first_calls = len(provider.plans)
             second = await service.search(manual=True)
             third = await service.search(manual=True)
             fourth = await service.search(manual=True)
@@ -278,7 +287,13 @@ async def run_immediate_live() -> bool:
     assert second.status == "results"
     assert third.status == "results"
     assert fourth.status == "results"
-    assert len(provider.plans) == 1
+    # The first search uses direct-only, plus one fallback when no direct
+    # flights exist; cached repeats must not add provider calls.
+    assert first_calls in (1, 2)
+    assert len(provider.plans) == first_calls
+    assert provider.max_stops_calls[0] == 0
+    if first_calls == 2:
+        assert provider.max_stops_calls[1] == 1
     return True
 
 
@@ -289,7 +304,11 @@ class PlanOnlyProvider:
         self.plans: list[SearchCriteria] = []
 
     async def search(
-        self, criteria: SearchCriteria, *, now: datetime
+        self,
+        criteria: SearchCriteria,
+        *,
+        now: datetime,
+        max_stops: int = 0,
     ) -> tuple[DateSearchResult, ...]:
         self.plans.append(criteria)
         return (
@@ -345,9 +364,12 @@ async def run_past_dates_live() -> bool:
         f"shifted={stored.date_start}..{stored.date_end}"
     )
     assert result.status == "no_matches"
-    assert len(provider.plans) == 1
+    # Direct query had no results, so the service also tried the one-stop fallback.
+    assert len(provider.plans) == 2
     assert provider.plans[0].date_start == date(2026, 12, 15)
     assert provider.plans[0].date_end == date(2026, 12, 28)
+    assert provider.plans[1].date_start == date(2026, 12, 15)
+    assert provider.plans[1].date_end == date(2026, 12, 28)
     assert stored.date_start == date(2026, 12, 15)
     assert stored.date_end == date(2026, 12, 28)
     assert line.pushes == []
@@ -389,6 +411,40 @@ def run_invalid_config() -> bool:
         else:
             return False
     return True
+
+
+def validate_query_live_attempts(
+    *,
+    status: str,
+    first_calls: int,
+    max_stops_calls: list[int],
+) -> None:
+    """Check expected provider attempts for the live query smoke run."""
+    assert status in {
+        "results",
+        "no_results",
+        "quota_exhausted",
+        "unconfigured",
+        "error",
+    }, status
+    if status == "results":
+        assert first_calls in (1, 2)
+        assert max_stops_calls[0] == 0
+        if first_calls == 2:
+            assert max_stops_calls[1] == 1
+        assert len(max_stops_calls) == first_calls
+    elif status == "no_results":
+        assert first_calls == 2
+        assert max_stops_calls == [0, 1, 0, 1]
+    elif status == "error":
+        assert first_calls in (1, 2)
+        if first_calls == 1:
+            assert max_stops_calls == [0, 0]
+        else:
+            assert max_stops_calls == [0, 1, 0, 1]
+    else:
+        assert first_calls == 0
+        assert max_stops_calls == []
 
 
 async def run_query_live() -> bool:
@@ -456,6 +512,7 @@ async def run_query_live() -> bool:
                     headers=auth_headers,
                 )
                 cold_seconds = time.perf_counter() - started
+                first_calls = len(provider.plans)
                 second = await client.get(query_path, headers=auth_headers)
         finally:
             server.should_exit = True
@@ -471,15 +528,13 @@ async def run_query_live() -> bool:
     assert second.status_code == 200, second.status_code
     payload = first.json()
     status = payload["status"]
-    assert status in {
-        "results",
-        "no_results",
-        "quota_exhausted",
-        "unconfigured",
-        "error",
-    }, status
-    assert first.json() == second.json(), "same-day cache should be identical"
-    assert len(provider.plans) == 1, "second query should hit the cache"
+    validate_query_live_attempts(
+        status=status,
+        first_calls=first_calls,
+        max_stops_calls=provider.max_stops_calls,
+    )
+    if status == "results":
+        assert first.json() == second.json(), "same-day cache should be identical"
     assert line.replies == [] and line.pushes == []
     offers = payload["offers"]
     assert len(offers) <= 20

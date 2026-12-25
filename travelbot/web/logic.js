@@ -82,8 +82,61 @@
     });
   }
 
-  function filterAirlines(catalog, query) {
-    if (!Array.isArray(catalog)) return [];
+  function formatAirportLabel(airport) {
+    if (!airport || typeof airport !== "object") return "";
+    const code =
+      typeof airport.code === "string" ? airport.code.trim().toUpperCase() : "";
+    if (!code) return "";
+    const country =
+      typeof airport.country === "string" ? airport.country.trim() : "";
+    const name =
+      typeof airport.zh === "string" && airport.zh.trim()
+        ? airport.zh.trim()
+        : typeof airport.en === "string" && airport.en.trim()
+          ? airport.en.trim()
+          : "";
+    if (!name) return code;
+    const displayName = country ? `${country}・${name}` : name;
+    return `${displayName}（${code}）`;
+  }
+
+  function airportLabelForCode(airports, code) {
+    const normalized =
+      typeof code === "string" ? code.trim().toUpperCase() : "";
+    if (!normalized) return "";
+    if (Array.isArray(airports)) {
+      const hit = airports.find(
+        (airport) =>
+          airport &&
+          typeof airport === "object" &&
+          typeof airport.code === "string" &&
+          airport.code.trim().toUpperCase() === normalized
+      );
+      if (hit) return formatAirportLabel(hit);
+    }
+    return normalized;
+  }
+
+  function resolveDestinationCode(value, airports) {
+    if (typeof value !== "string") return "";
+    const trimmed = value.trim();
+    if (!trimmed) return "";
+    if (/^[A-Za-z]{3}$/.test(trimmed)) return trimmed.toUpperCase();
+    if (Array.isArray(airports)) {
+      const matched = airports.find(
+        (airport) =>
+          airport &&
+          typeof airport === "object" &&
+          formatAirportLabel(airport) === trimmed
+      );
+      if (matched && typeof matched.code === "string") {
+        return matched.code.trim().toUpperCase();
+      }
+    }
+    return trimmed.toUpperCase();
+  }
+
+  function filterAirlines(catalog, query) {    if (!Array.isArray(catalog)) return [];
     const raw = typeof query === "string" ? query.trim().toLowerCase() : "";
     if (!raw) return catalog.slice();
     const terms = raw.split(/\s+/).filter(Boolean);
@@ -152,7 +205,7 @@
     return `${name}（${code}）`;
   }
 
-  function normalizeDraft(draft) {
+  function normalizeDraft(draft, airports) {
     const source = draft && typeof draft === "object" ? draft : {};
     const airlines = Array.isArray(source.airlines)
       ? Array.from(
@@ -169,10 +222,7 @@
     const notifyTime =
       typeof source.notifyTime === "string" ? source.notifyTime.trim() : "";
     return {
-      destination:
-        typeof source.destination === "string"
-          ? source.destination.trim().toUpperCase()
-          : "",
+      destination: resolveDestinationCode(source.destination, airports),
       dateStart:
         typeof source.dateStart === "string" ? source.dateStart.trim() : "",
       dateEnd:
@@ -183,9 +233,9 @@
     };
   }
 
-  function draftsEqual(left, right) {
-    const a = normalizeDraft(left);
-    const b = normalizeDraft(right);
+  function draftsEqual(left, right, airports) {
+    const a = normalizeDraft(left, airports);
+    const b = normalizeDraft(right, airports);
     if (
       a.destination !== b.destination ||
       a.dateStart !== b.dateStart ||
@@ -262,6 +312,9 @@
     buildDateOptions,
     adjustReturnDate,
     filterAirports,
+    formatAirportLabel,
+    airportLabelForCode,
+    resolveDestinationCode,
     filterAirlines,
     airlineEntries,
     normalizeAirlineCodeInput,
