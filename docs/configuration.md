@@ -22,7 +22,7 @@
 - `airlines`：航空公司 2 碼英數預設 allowlist（非空、去重；loading 時保留 config 順序，查詢 criteria 會正規化排序）。LINE 與 Telegram 使用者都透過共用設定網頁的航空公司多選下拉（內建航空公司名稱對照表全部＋自訂代碼）個人增減／新增任意 2 碼；網頁已無「重設航空公司」按鈕。個人清單是 allowlist，只顯示清單內可見航空公司；allowlist 是上限，不保證每條航線都有直飛或 1 次轉機。航空公司代碼為 2 碼英數（IATA／英數代碼），機場為 3 碼 IATA；fast-flights 不提供名稱→代號查詢，名稱對照表與目的地機場清單皆為 repo 內靜態資料（見 `web-settings.md`）。
 - 日期：不再是 config 欄位；個人未設定時用當日動態預設（明天出發、+7 天回程），設定過固定日期跨日後若出發日早於今天則自動順延至明天起並維持原本天數。設定網頁日期使用原生 datepicker，只限制出發日不早於今天、回程日不早於出發日，**沒有 180／30 天上限**；API 亦沿用既有 criteria 驗證、不設上限。
 - `daily_search_limit`：每日實際呼叫 Google Flights 上限（1～1000，未設定預設 10）；全體使用者和 HTTP API 共用，排程也計次。次數存 SQLite、重啟不重置、跨日歸零；claim 在呼叫 provider 前計次（provider 失敗仍計 1 次）。
-- `rate_limit`：選填物件，含 `max_queries`（整數 1～1000，預設 10）與 `window_minutes`（整數 1～1440，預設 60）；省略或 `{}` 用預設，非物件／非整數／布林／`null`／超出範圍會啟動失敗。這是全體使用者與所有入口共用的全域**滑動視窗**上限：只計實際呼叫 provider 的搜尋（快取命中、未設定來源、無有效出發日、驗證失敗與被擋下的請求都不計）；provider 失敗或逾時在 claim 後仍計。事件時間戳存 SQLite、重啟不重置；恰在 `now - window_minutes` 的事件已過期。LINE／Telegram `/query`、LINE 設定網頁查詢與 HTTP `/explore-flights-price` 在需要實際搜尋前檢查視窗，達上限即擋下並回覆稍後再試訊息（LINE 設定網頁回 200 `status=rate_limited`）；每日排程／手動推播的搜尋仍會計入事件但不被短時限流阻擋（只受 `daily_search_limit` 限制）。`daily_search_limit` 與短時限流同時觸發時，每日額度用盡優先。
+- `rate_limit`：選填物件，含 `max_queries`（整數 1～1000，預設 10）與 `window_minutes`（整數 1～1440，預設 60）；省略或 `{}` 用預設，非物件／非整數／布林／`null`／超出範圍會啟動失敗。這是全體使用者與所有入口共用的全域**滑動視窗**上限：只計實際呼叫 provider 的搜尋（快取命中、未設定來源、無有效出發日、驗證失敗與被擋下的請求都不計）；provider 失敗或逾時在 claim 後仍計。事件時間戳存 SQLite、重啟不重置；恰在 `now - window_minutes` 的事件已過期。LINE／Telegram `/result`、LINE 設定網頁查詢與 HTTP `/explore-flights-price` 在需要實際搜尋前檢查視窗，達上限即擋下並回覆稍後再試訊息（LINE 設定網頁回 200 `status=rate_limited`）；每日排程／手動推播的搜尋仍會計入事件但不被短時限流阻擋（只受 `daily_search_limit` 限制）。`daily_search_limit` 與短時限流同時觸發時，每日額度用盡優先。
 - 每日推播時間不再是 config 欄位：`schedule`／`daily_at` 已移除（留著會啟動失敗），改由每位使用者在 LINE／Telegram 共用設定網頁設定；預設全體關閉。`trip_days`、`date_start`／`date_end` 也不再由 config 設定（視為不支援 key，留著會啟動失敗）；其他已移除 key（`destinations_file`、`origin_airports`、`default_trip_days`、`exchange_rates_to_twd`、`search_window_days`、`monitors` 等）留著也會啟動失敗。
 
 ## `.env`
@@ -39,7 +39,7 @@ LOG_LEVEL=INFO
 TRAVEL_BOT_CONFIG=config.json
 ```
 
-- `PUBLIC_BASE_URL`：**必填**，LINE 與 Telegram 設定頁入口（LINE quick reply「設定」、`/help` Flex 按鈕、Telegram `/help`／`/start` inline URL 按鈕）的公開 HTTPS 根網址；必須是合法 `https://` 絕對 URL、不可含 path／query／fragment／帳密，尾端斜線會正規化移除，例如既有 ngrok reserved domain `https://<domain>`。缺少或非法時 `load_settings` 拋 `ConfigurationError`、服務啟動失敗並回明確訊息（不會靜默降級）。部署新版前先更新 `.env`，再重啟服務；舊版 rollback 會忽略此變數。測試／`scripts/live_behavior_check.py` 需提供合法值。
+- `PUBLIC_BASE_URL`：**必填**，LINE 與 Telegram 設定頁入口（LINE quick reply「設定」、LINE `/help` Flex 按鈕、Telegram `/start` inline URL 按鈕）的公開 HTTPS 根網址；必須是合法 `https://` 絕對 URL、不可含 path／query／fragment／帳密，尾端斜線會正規化移除，例如既有 ngrok reserved domain `https://<domain>`。缺少或非法時 `load_settings` 拋 `ConfigurationError`、服務啟動失敗並回明確訊息（不會靜默降級）。部署新版前先更新 `.env`，再重啟服務；舊版 rollback 會忽略此變數。測試／`scripts/live_behavior_check.py` 需提供合法值。
 - `TELEGRAM_BOT_TOKEN` 空白＝Telegram 停用（見 `telegram.md`）。
 - `HTTP_QUERY_TOKEN` 空白＝`GET /explore-flights-price` 回 503（見 `http-api.md`）；與設定網頁 token 完全分離，不用於網頁認證。
 - `TRAVEL_BOT_CONFIG`：config 檔路徑（預設 `config.json`）。

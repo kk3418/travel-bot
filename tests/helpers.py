@@ -305,7 +305,7 @@ def expected_line_quick_reply_items(
             "action": {
                 "type": "message",
                 "label": "立即查詢",
-                "text": "/query",
+                "text": "/result",
             },
         },
         {

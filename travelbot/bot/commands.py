@@ -11,12 +11,13 @@ class CommandError(ValueError):
     pass
 
 
-# Both LINE and Telegram keep only /query and /help; all personal settings
-# moved to the shared web settings page.
-QUERY_COMMAND = "/query"
+# LINE keeps /result and /help; Telegram keeps /result (and /start, handled
+# by Telegram normalization). All personal settings moved to the shared web
+# settings page.
+RESULT_COMMAND = "/result"
 HELP_COMMAND = "/help"
 
-QUERY_USAGE_MESSAGE = f"請直接傳送「{QUERY_COMMAND}」執行立即查詢。"
+RESULT_USAGE_MESSAGE = f"請直接傳送「{RESULT_COMMAND}」執行立即查詢。"
 HELP_USAGE_MESSAGE = f"請直接傳送「{HELP_COMMAND}」取得設定頁連結。"
 
 REMOVED_SETTING_COMMANDS = frozenset(
@@ -28,6 +29,9 @@ REMOVED_SETTING_COMMANDS = frozenset(
         "/reset",
     }
 )
+REMOVED_QUERY_COMMAND = "/query"
+REMOVED_LINE_COMMANDS = REMOVED_SETTING_COMMANDS | {REMOVED_QUERY_COMMAND}
+REMOVED_TELEGRAM_COMMANDS = REMOVED_LINE_COMMANDS | {HELP_COMMAND}
 
 
 def _strip_bot_suffix(head: str) -> str:
@@ -36,18 +40,18 @@ def _strip_bot_suffix(head: str) -> str:
     return head
 
 
-def is_removed_line_setting_command(text: str) -> bool:
-    """LINE removed setting commands are ignored before registration."""
+def is_removed_line_command(text: str) -> bool:
+    """LINE removed commands are ignored before registration."""
     parts = text.strip().split()
-    return bool(parts) and parts[0] in REMOVED_SETTING_COMMANDS
+    return bool(parts) and parts[0] in REMOVED_LINE_COMMANDS
 
 
-def is_removed_telegram_setting_command(text: str) -> bool:
-    """Telegram removed setting commands (optionally @botname) are no-ops."""
+def is_removed_telegram_command(text: str) -> bool:
+    """Telegram removed commands (optionally @botname) are no-ops."""
     parts = text.strip().split()
     if not parts:
         return False
-    return _strip_bot_suffix(parts[0]) in REMOVED_SETTING_COMMANDS
+    return _strip_bot_suffix(parts[0]) in REMOVED_TELEGRAM_COMMANDS
 
 
 _DATE_BUTTON_TEXT = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -71,8 +75,7 @@ def is_removed_telegram_keyboard_text(text: str) -> bool:
 # Registered with Telegram's setMyCommands (command names must be Latin).
 TELEGRAM_COMMAND_MENU: tuple[tuple[str, str], ...] = (
     ("start", "開始使用與查看指令說明"),
-    ("help", "取得設定頁連結"),
-    ("query", "立即查詢目前設定"),
+    ("result", "立即查詢"),
 )
 
 
@@ -87,10 +90,11 @@ def parse_slash_command(
 ) -> SlashCommand | None:
     """Parse one of the channel's supported slash commands.
 
-    Both channels accept only ``/query`` and ``/help``. Telegram also strips
-    an ``@botname`` suffix in group-style commands. Removed setting commands
-    return None (the service ignores them before side effects); recognized
-    commands with malformed arguments raise CommandError.
+    LINE accepts ``/result`` and ``/help``; Telegram accepts only ``/result``
+    (``/start`` is handled by update normalization and ``/help`` was removed).
+    Telegram also strips an ``@botname`` suffix in group-style commands.
+    Removed commands return None (the service ignores them before side
+    effects); recognized commands with malformed arguments raise CommandError.
     """
     parts = text.strip().split()
     if not parts:
@@ -101,11 +105,11 @@ def parse_slash_command(
     elif channel != LINE_CHANNEL:
         return None
 
-    if head == QUERY_COMMAND:
+    if head == RESULT_COMMAND:
         if len(parts) != 1:
-            raise CommandError(QUERY_USAGE_MESSAGE)
-        return SlashCommand("query")
-    if head == HELP_COMMAND:
+            raise CommandError(RESULT_USAGE_MESSAGE)
+        return SlashCommand("result")
+    if channel == LINE_CHANNEL and head == HELP_COMMAND:
         if len(parts) != 1:
             raise CommandError(HELP_USAGE_MESSAGE)
         return SlashCommand("help")

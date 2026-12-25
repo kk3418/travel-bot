@@ -1442,7 +1442,7 @@ class LineWebWebhookTests(LineWebApiTestBase):
             "content-type": "application/json",
         }
 
-    async def test_AC9_removed_commands_help_and_query_through_webhook(self) -> None:
+    async def test_AC9_removed_commands_help_and_result_through_webhook(self) -> None:
         body, headers = self._signed_payload(
             [
                 {
@@ -1471,17 +1471,17 @@ class LineWebWebhookTests(LineWebApiTestBase):
                 },
                 {
                     "type": "message",
-                    "webhookEventId": "evt-query",
-                    "replyToken": "rt-query",
-                    "source": {"type": "user", "userId": "U-query"},
-                    "message": {"id": "m-query", "type": "text", "text": "/query"},
+                    "webhookEventId": "evt-result",
+                    "replyToken": "rt-result",
+                    "source": {"type": "user", "userId": "U-result"},
+                    "message": {"id": "m-result", "type": "text", "text": "/result"},
                 },
             ]
         )
         response = await self.client.post("/webhook", content=body, headers=headers)
         self.assertEqual(response.status_code, 200)
         await self._wait_for(
-            lambda: {"rt-follow", "rt-query"}
+            lambda: {"rt-follow", "rt-result"}
             <= {key for key, _ in self.line.reply_requests}
             and bool(self.line.push_requests)
         )
@@ -1521,15 +1521,15 @@ class LineWebWebhookTests(LineWebApiTestBase):
             UserSearchSettings(),
         )
 
-        # /query was accepted and went through the existing ACK + push path
-        query_replies = [
+        # /result was accepted and went through the existing ACK + push path
+        result_replies = [
             messages[0]
             for key, messages in self.line.reply_requests
-            if key == "rt-query"
+            if key == "rt-result"
         ]
-        self.assertEqual(len(query_replies), 1)
+        self.assertEqual(len(result_replies), 1)
         self.assertEqual(
-            query_replies[0].text, QUERY_IN_PROGRESS_MESSAGE
+            result_replies[0].text, QUERY_IN_PROGRESS_MESSAGE
         )
         self.assertEqual(len(self.line.push_requests), 1)
         self.assertIsInstance(
@@ -1572,7 +1572,7 @@ class LineWebWebhookTests(LineWebApiTestBase):
                     "action": {
                         "type": "message",
                         "label": "立即查詢",
-                        "text": "/query",
+                        "text": "/result",
                     },
                 },
                 {

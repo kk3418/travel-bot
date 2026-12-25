@@ -40,7 +40,7 @@ from travelbot.bot.base import (
     TransportRouter,
 )
 from travelbot.bot.line import verify_signature
-from travelbot.bot.message import StatusMessage
+from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.store import NotificationStore
 from travelbot.web_auth import hash_token
 
@@ -447,7 +447,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(telegram.replies, [])
         self.assertNotIn(("telegram", "456"), store.list_recipients())
 
-        # Telegram /start and /help open the shared page with fresh tokens.
+        # Telegram /start opens the shared page with a fresh token.
         await service.handle_inbound(
             InboundEvent(
                 recipient=Recipient(TELEGRAM_CHANNEL, "777"),
@@ -458,7 +458,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         welcome = telegram.replies[-1][1]
         self.assertIsInstance(welcome, StatusMessage)
         assert isinstance(welcome, StatusMessage)
-        self.assertIn("/query", welcome.text)
+        self.assertIn("/result", welcome.text)
         button = welcome.reply_markup["inline_keyboard"][0][0]  # type: ignore[index]
         self.assertEqual(button["text"], "開啟設定")
         self.assertTrue(
@@ -509,25 +509,53 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.line.push_requests, [])
         self.assertEqual(telegram.push_requests, [])
 
+        # After applying KIX, Telegram /start shows the saved personal route.
+        await service.handle_inbound(
+            InboundEvent(
+                recipient=Recipient(TELEGRAM_CHANNEL, "777"),
+                target=ReplyTarget("777", channel=TELEGRAM_CHANNEL),
+                kind="welcome",
+            )
+        )
+        welcome_after_apply = telegram.replies[-1][1]
+        self.assertIsInstance(welcome_after_apply, StatusMessage)
+        self.assertIn("目前航線：TPE ⇄ KIX", welcome_after_apply.text)
+        self.assertNotIn("TPE ⇄ FUK", welcome_after_apply.text)
+        self.assertNotIn("/help", welcome_after_apply.text)
+        self.assertIn("/result", welcome_after_apply.text)
+
+        # /result uses the same saved settings and the day's cache.
         await service.handle_inbound(
             InboundEvent(
                 recipient=Recipient(TELEGRAM_CHANNEL, "777"),
                 target=ReplyTarget("777", channel=TELEGRAM_CHANNEL),
                 kind="message",
-                text="/help",
+                text="/result",
             )
         )
-        help_reply = telegram.replies[-1][1]
-        self.assertIsInstance(help_reply, StatusMessage)
-        assert isinstance(help_reply, StatusMessage)
-        self.assertIn("/query", help_reply.text)
-        help_button = help_reply.reply_markup["inline_keyboard"][0][0]  # type: ignore[index]
-        help_short = help_button["url"].split("#token=", 1)[1]
-        self.assertNotEqual(help_short, short)
-        reused = await client.post(
-            "/api/line-web/token/exchange", json={"token": help_short}
-        )
-        self.assertEqual(reused.status_code, 200)
+        result_reply = telegram.replies[-1][1]
+        self.assertIsInstance(result_reply, CarouselMessage)
+        self.assertEqual(self.provider.plans[-1].destination, "KIX")
+        self.assertEqual(len(self.line.push_requests), 0)
+        self.assertEqual(len(telegram.push_requests), 0)
+
+        replies_before = len(telegram.replies)
+        pushes_before = len(telegram.push_requests)
+        plans_before = len(self.provider.plans)
+        for text in ("/help", "/help extra", "/help@mybot", "/query"):
+            await service.handle_inbound(
+                InboundEvent(
+                    recipient=Recipient(TELEGRAM_CHANNEL, "888"),
+                    target=ReplyTarget("888", channel=TELEGRAM_CHANNEL),
+                    kind="message",
+                    text=text,
+                )
+            )
+        self.assertEqual(len(telegram.replies), replies_before)
+        self.assertEqual(len(telegram.push_requests), pushes_before)
+        self.assertEqual(len(self.provider.plans), plans_before)
+        self.assertNotIn(("telegram", "888"), store.list_recipients())
+        self.assertIn(("telegram", "777"), store.list_recipients())
 
 
 if __name__ == "__main__":

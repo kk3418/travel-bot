@@ -1,6 +1,6 @@
 # 設定網頁與 API（LINE＋Telegram 共用）
 
-LINE 與 Telegram 使用者都透過同一個單頁設定網頁 `GET /line/settings` 編輯個人設定。LINE 由每則 bot 訊息 quick reply 的「設定」按鈕（桌面版可輸入 `/help` 取得含「開啟設定」按鈕的 Flex 訊息）開啟；Telegram 由 `/help` 與 `/start` 歡迎訊息的 inline URL 按鈕「開啟設定」開啟（見 `telegram.md`）。網頁與 `/api/line-web/*` 同時服務 `line:<userId>` 與 `telegram:<chat id>` 兩種綁定使用者。
+LINE 與 Telegram 使用者都透過同一個單頁設定網頁 `GET /line/settings` 編輯個人設定。LINE 由每則 bot 訊息 quick reply 的「設定」按鈕（桌面版可輸入 `/help` 取得含「開啟設定」按鈕的 Flex 訊息）開啟；Telegram 由 `/start` 歡迎訊息的 inline URL 按鈕「開啟設定」開啟（見 `telegram.md`）。網頁與 `/api/line-web/*` 同時服務 `line:<userId>` 與 `telegram:<chat id>` 兩種綁定使用者。
 
 ## 頁面與靜態資源
 
@@ -13,7 +13,7 @@ LINE 與 Telegram 使用者都透過同一個單頁設定網頁 `GET /line/setti
 
 ## 認證流程（短效 token → 長效 token）
 
-1. LINE「設定」按鈕／`/help` Flex 按鈕與 Telegram `/help`／`/start` 的 inline URL 按鈕的 URI 為 `{PUBLIC_BASE_URL}/line/settings#token=<short_token>`。短效 token 為隨機不透明字串，綁定 `line:<userId>` 或 `telegram:<chat id>`，效期 **10 分鐘**、**一次性**；每則訊息物件的按鈕各自簽發新 token。
+1. LINE「設定」按鈕／`/help` Flex 按鈕與 Telegram `/start` 的 inline URL 按鈕的 URI 為 `{PUBLIC_BASE_URL}/line/settings#token=<short_token>`。短效 token 為隨機不透明字串，綁定 `line:<userId>` 或 `telegram:<chat id>`，效期 **10 分鐘**、**一次性**；每則訊息物件的按鈕各自簽發新 token。
 2. 頁面開啟時由 JS 讀取 URL fragment（`#token=...`）並 `POST /api/line-web/token/exchange`（JSON body `{"token":"<short>"}`），成功取得 **24 小時（1 天）**有效、可重複使用的長效 token（絕對效期、不因使用延長；每次換發新增一顆，不撤銷其他未過期長效 token）；頁面立即以 `history.replaceState` 清除 fragment，之後以 `Authorization: Bearer <long_token>` 呼叫設定 API。
 3. 長效 token 存於瀏覽器 `localStorage`（不可用時 fallback 記憶體），重新整理頁面時沿用，不需再送已使用的短效 token；若短效 token 已過期／已使用且沒有有效長效 token，頁面顯示頻道中立的錯誤（引導回到聊天室點最新訊息上的「設定」或「開啟設定」按鈕，不再只提 LINE）。
 4. 短效／長效 token 只存 SHA-256 雜湊於 SQLite（`line_web_short_tokens`／`line_web_long_tokens`，additive、不 bump schema version）；長效 token 服務重啟後仍有效。短效 token 重複使用、過期、偽造或跨使用者（owner 只由 token 推導，不接受 client 指定 `userId`）皆被拒絕；使用者 A 的長效 token 只能讀寫 A 自己的設定，LINE 與 Telegram 同 raw id 也不碰撞。
@@ -27,7 +27,7 @@ LINE 與 Telegram 使用者都透過同一個單頁設定網頁 `GET /line/setti
 
 - **套用（整表原子儲存）**：位於設定表單最下方（每日推播區塊之後、查詢結果之前）的唯一「套用」按鈕；目的地旁不再有個別套用按鈕，其他欄位也沒有個別儲存。按下時先驗證整份草稿並送出一次 `PUT /api/line-web/settings`：全部欄位合法才在同一 SQLite transaction 寫入 `user_search_settings`、`user_airline_settings`、`user_notify_settings`；任一欄位非法或 client／server／網路失敗時，server 全部欄位維持原值（不得部分寫入），顯示失敗 toast，所有草稿保留。成功顯示成功 toast 並以 server 回傳值更新頁面。套用進行中按鈕停用、防止重複送出。套用會把當下所有欄位（即使等於 config 預設）寫成個人 override；日後修改 config 預設不會影響已按過套用的使用者（原 reset 回預設功能已不在網頁提供）。
 - **還原變更**：原「重設個人設定」按鈕改名「還原變更」，行為改為重新 `GET /api/line-web/settings` 取得 server 當下已存值、丟棄所有未套用草稿並更新控制項；不修改 server 資料、不清除個人設定或 token。`GET` 設定與還原為純讀取：跨日過期日期等舊資料只在記憶體正規化回傳，不寫回 DB。成功顯示 toast；讀取失敗顯示錯誤 toast、server 不受影響且草稿保留。
-- **未套用防護與立即查詢**：表單值與最近一次載入／套用／還原的 server 值不同（正規化後比較：目的地 trim／大寫、航空公司集合、推播開關與時間欄內容）即視為有未儲存改動。此時按「立即查詢」不呼叫查詢 API、不查價、不扣每日額度或限流，只顯示提示先按「套用」的錯誤 toast，草稿保留。沒有未儲存改動時以 server 已存設定呼叫 `POST /api/line-web/query`；結果列表與「查詢中」／筆數／無結果／錯誤狀態維持在查詢結果區顯示（非 toast）；查詢不自動儲存草稿。查詢與 LINE／Telegram `/query`、每日推播、既有 HTTP API 共用同一 provider 管線、當日快取、每日額度與全域短時限流；快取命中不呼叫 provider、不扣額度；驗證失敗不呼叫 provider、不扣額度；不送任何 LINE／Telegram 訊息。
+- **未套用防護與立即查詢**：表單值與最近一次載入／套用／還原的 server 值不同（正規化後比較：目的地 trim／大寫、航空公司集合、推播開關與時間欄內容）即視為有未儲存改動。此時按「立即查詢」不呼叫查詢 API、不查價、不扣每日額度或限流，只顯示提示先按「套用」的錯誤 toast，草稿保留。沒有未儲存改動時以 server 已存設定呼叫 `POST /api/line-web/query`；結果列表與「查詢中」／筆數／無結果／錯誤狀態維持在查詢結果區顯示（非 toast）；查詢不自動儲存草稿。查詢與 LINE／Telegram `/result`、每日推播、既有 HTTP API 共用同一 provider 管線、當日快取、每日額度與全域短時限流；快取命中不呼叫 provider、不扣額度；驗證失敗不呼叫 provider、不扣額度；不送任何 LINE／Telegram 訊息。
 - **目的地**：可輸入的搜尋下拉（combobox）＋整表「套用」。靜態清單收錄東亞、東南亞熱門旅遊地國際機場與義大利機場（每筆含 IATA 3 碼、中文名、英文名），可依代碼／中文／英文片段不分大小寫過濾並選取；選取或輸入只更新草稿，仍可直接輸入清單外合法 3 碼 IATA（trim 後轉大寫、不得等於 config `origin`）。非法格式或等於出發地於套用時顯示錯誤 toast、整表不儲存。提示文字引導選取／輸入後按表單最下方「套用」。
 - **出發／回程日期**：兩個原生 HTML `<input type="date">`（datepicker，不自行繪製月曆）。**取消 180／30 天上限**：出發日可選今天或之後任一日期（`min` 為 server 當日 `today`、無上限），回程日可選出發日或之後任一日期（`min` 為出發日、無上限），同日允許。變更出發日時若新出發日晚於目前回程日，回程日自動改為新出發日；目前回程日仍不早於新出發日則維持；目前回程日為空白時維持空白（不自動填入）。既有已儲存且超出舊 180／30 範圍的日期初始照原值顯示。按套用時驗證兩個日期皆為合法 `YYYY-MM-DD`、出發日不得早於 server 當下今天、回程日不得早於出發日；空白視為必填驗證失敗，顯示錯誤 toast、整表不儲存、草稿保留。
 - **航空公司**：可搜尋的多選下拉（與目的地類似的 combobox／listbox）：可依代碼／中文名／英文名片段不分大小寫過濾，列出內建航空公司對照表全部選項＋目前清單中的自訂代碼；選項顯示名稱與代碼（中文名優先，無中文用英文名，兩者皆無用代碼本身，例如 `U2` → `easyJet（U2）`、`CI` → `中華航空（CI）`、`ZZ` → `ZZ`），可勾選／取消多家，目前已選清單以標籤持續顯示。保留「新增 2 碼代碼」輸入：任意 2 碼英數（trim、轉大寫、去重），非法或重複顯示錯誤 toast 且不加入草稿。已移除「重設航空公司」按鈕。至少保留 1 家：嘗試取消最後一家時不變更草稿並顯示錯誤 toast；server 亦拒絕空清單。所有清單改動只更新草稿，按套用才儲存。

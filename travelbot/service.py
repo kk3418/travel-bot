@@ -17,9 +17,9 @@ from .bot.base import (
 from .bot.commands import (
     CommandError,
     SlashCommand,
-    is_removed_line_setting_command,
+    is_removed_line_command,
+    is_removed_telegram_command,
     is_removed_telegram_keyboard_text,
-    is_removed_telegram_setting_command,
     parse_slash_command,
 )
 from .bot.message import (
@@ -38,7 +38,6 @@ from .bot.texts import (
     QUOTA_EXHAUSTED_MESSAGE,
     RATE_LIMITED_MESSAGE,
     SOURCE_UNCONFIGURED_MESSAGE,
-    TELEGRAM_HELP_MESSAGE,
     WELCOME_MESSAGE_TEMPLATE,
 )
 from .config import Settings
@@ -446,40 +445,27 @@ class TravelBotService:
         # A composed outcome is sent as a batch of 1-4 messages; one reply
         # carries the whole result and nothing remains to be pushed.
 
-    async def handle_search_command(
+    async def handle_help_command(
         self,
         target: ReplyTarget,
         recipient: Recipient,
         command: SlashCommand,
     ) -> None:
-        """Handle the shared /help command (LINE Flex or Telegram URL button)."""
-        if command.action != "help":
+        """Handle LINE's /help command (Flex settings link + quick reply)."""
+        if command.action != "help" or recipient.channel != LINE_CHANNEL:
             return
         try:
-            if recipient.channel == LINE_CHANNEL:
-                await self.transport.reply(
-                    target,
-                    (
-                        StatusMessage(
-                            LINE_HELP_MESSAGE,
-                            line_help_uri=self.line_settings_url(
-                                recipient.user_id
-                            ),
+            await self.transport.reply(
+                target,
+                (
+                    StatusMessage(
+                        LINE_HELP_MESSAGE,
+                        line_help_uri=self.line_settings_url(
+                            recipient.user_id
                         ),
                     ),
-                )
-            elif recipient.channel == TELEGRAM_CHANNEL:
-                await self.transport.reply(
-                    target,
-                    (
-                        StatusMessage(
-                            TELEGRAM_HELP_MESSAGE,
-                            reply_markup=self._telegram_settings_markup(
-                                self.telegram_settings_url(recipient.user_id)
-                            ),
-                        ),
-                    ),
-                )
+                ),
+            )
         except TransportError:
             logger.warning("Help reply failed.", exc_info=True)
 
@@ -521,9 +507,16 @@ class TravelBotService:
             if channel == LINE_CHANNEL
             else WELCOME_MESSAGE_TEMPLATE
         )
+        today = self.now().date()
+        if recipient is not None:
+            criteria = self.effective_criteria(
+                recipient, today=today, persist_normalized=False
+            )
+        else:
+            criteria = self.default_criteria_for_day(today=today)
         message = message_template.format(
-            origin=self.settings.origin,
-            destination=self.settings.destination,
+            origin=criteria.origin,
+            destination=criteria.destination,
         )
         try:
             if channel == TELEGRAM_CHANNEL:
@@ -561,9 +554,9 @@ class TravelBotService:
             # LINE's old date-picker postbacks are too late to be processed
             # and must not re-register a previously unfollowed user.
             return
-        if is_line and is_removed_line_setting_command(event.text):
-            # Removed setting commands are pure no-ops: ignore before the
-            # recipient registry is touched, before any parsing or reply.
+        if is_line and is_removed_line_command(event.text):
+            # Removed commands (including old /query) are pure no-ops: ignore
+            # before the recipient registry is touched, before parsing/reply.
             return
         if is_telegram:
             if event.kind == "callback":
@@ -574,7 +567,7 @@ class TravelBotService:
                 )
                 return
             if event.kind == "message" and (
-                is_removed_telegram_setting_command(event.text)
+                is_removed_telegram_command(event.text)
                 or is_removed_telegram_keyboard_text(event.text)
             ):
                 return
@@ -603,10 +596,10 @@ class TravelBotService:
             )
             if command is None:
                 return
-            if command.action == "query":
+            if command.action == "result":
                 await self.handle_immediate_query(event.target, event.recipient)
                 return
-            await self.handle_search_command(
+            await self.handle_help_command(
                 event.target, event.recipient, command
             )
         except CommandError as error:

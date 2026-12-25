@@ -1,6 +1,6 @@
 # HTTP 查詢 API
 
-`GET /explore-flights-price` 回傳與 LINE／Telegram `/query` 同一管線的 JSON 結果（舊 `GET /query` 已移除）。此既有端點契約不變，使用 `HTTP_QUERY_TOKEN` 靜態 Bearer token；LINE／Telegram 共用設定網頁使用另外的新 `/api/line-web/*` 路徑與短效換 1 天長效 token 體系（見 `web-settings.md`），不會呼叫本端點，網頁長效 token 也不能用於本端點。參數皆選填，fallback：`destination` → config `destination`、`airlines` → config `airlines`、`date_start` → 當日動態預設出發日（明天）、`date_end` → 當日動態預設回程日（出發 +7 天）。API 不讀寫個人設定；相同有效條件與聊天查詢共用快取、短時限流與每日額度。
+`GET /explore-flights-price` 回傳與 LINE／Telegram `/result` 同一管線的 JSON 結果（舊 `GET /query` 已移除）。此既有端點契約不變，使用 `HTTP_QUERY_TOKEN` 靜態 Bearer token；LINE／Telegram 共用設定網頁使用另外的新 `/api/line-web/*` 路徑與短效換 1 天長效 token 體系（見 `web-settings.md`），不會呼叫本端點，網頁長效 token 也不能用於本端點。參數皆選填，fallback：`destination` → config `destination`、`airlines` → config `airlines`、`date_start` → 當日動態預設出發日（明天）、`date_end` → 當日動態預設回程日（出發 +7 天）。API 不讀寫個人設定；相同有效條件與聊天查詢共用快取、短時限流與每日額度。
 
 ## 參數
 

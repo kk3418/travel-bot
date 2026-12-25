@@ -19,7 +19,7 @@
 2. **plan（`pricing.py`）**：驗證後交給 provider。
 3. **provider（`fast_flights_provider.py`）**：以 fast-flights 查 Google Flights 來回票價；重試延遲加入隨機 jitter（基準 × U(2/3, 4/3)），只降低固定節奏特徵，不保證避免驗證頁或限流。
 4. **outcome（`service.py`）**：依總價排序取最便宜前 20 筆；查價異常或無法解析的航班／日期靜默不顯示。
-5. **compose（`bot/line.py`／`bot/telegram.py`／`web_api.py`）**：LINE 每則 Flex carousel 最多 5 筆、Telegram 每則訊息最多 5 筆，超過拆成多則，最多 4 則共 20 筆；全部查詢失敗時 `/query` 回錯誤訊息、每日推播不送、API 回 `status=error`。設定網頁查詢直接回結構化 JSON（最多 20 筆），不送聊天訊息。
+5. **compose（`bot/line.py`／`bot/telegram.py`／`web_api.py`）**：LINE 每則 Flex carousel 最多 5 筆、Telegram 每則訊息最多 5 筆，超過拆成多則，最多 4 則共 20 筆；全部查詢失敗時 `/result` 回錯誤訊息、每日推播不送、API 回 `status=error`。設定網頁查詢直接回結構化 JSON（最多 20 筆），不送聊天訊息。
 
 轉機限制固定為最多 1 次（去程與回程皆同）；fast-flights parser 以 1 或 2 段行程為支援範圍。
 
@@ -36,7 +36,7 @@
 - LINE 與 Telegram 的個人設定都由共用設定網頁編輯（網頁 API 以換發的 **1 天**長效 token 驗證，短效 token 10 分鐘一次性、存 SHA-256 雜湊；既有未過期 token 也以原簽發 +24 小時為上限縮短）。個人設定（目的地、航空公司清單、出發／回程日期、每日推播）存在 SQLite（key 為 `channel:user_id`，例如 `line:Uxxx`、`telegram:<chat id>`），重啟後保留；未設定欄位 fallback 到 config 或當日動態預設。
 - 設定網頁的機場清單與航空公司名稱對照表為 repo 內靜態資料（`travelbot/web_data.py`）；`PUBLIC_BASE_URL` 必填用於組 LINE／Telegram 設定頁連結（見 `configuration.md`）。
 - 每日推播依每位使用者的完整有效條件分組；相同組合共用一次搜尋、carousel 與當日快取，不同組合各自搜尋、各自計入每日額度。
-- 每日推播計入短時限流事件但不會被短時限流阻擋；`/query` 立即查詢不受推播開關影響。
+- 每日推播計入短時限流事件但不會被短時限流阻擋；`/result` 立即查詢不受推播開關影響。
 
 ## 快取／額度／限流模型
 

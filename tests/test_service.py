@@ -236,10 +236,10 @@ class ServiceTestsBase(unittest.IsolatedAsyncioTestCase):
         assert command is not None
         target = ReplyTarget(reply_token)
         recipient = line_recipient(user_id)
-        if command.action == "query":
+        if command.action == "result":
             await service.handle_immediate_query(target, recipient)
         else:
-            await service.handle_search_command(target, recipient, command)
+            await service.handle_help_command(target, recipient, command)
 
     def seed_notify(
         self,
@@ -1827,7 +1827,38 @@ class DailyRunTests(ServiceTestsBase):
         text = line.reply_requests[0][1][0].text
         self.assertIn("歡迎", text)
         self.assertIn("TPE ⇄ FUK", text)
+        self.assertIn("/result", text)
+        self.assertNotIn("/query", text)
         self.assertEqual(provider.plans, [])
+
+    async def test_follow_welcome_uses_line_recipient_saved_destination(
+        self,
+    ) -> None:
+        service, provider, line = self.make_service(
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+        )
+        self.store.save_user_search_settings(
+            "line:U-follow",
+            UserSearchSettings(destination="KIX"),
+            NOW,
+        )
+        await service.handle_follow(
+            ReplyTarget("follow-reply", user_id="U-follow"),
+            Recipient(LINE_CHANNEL, "U-follow"),
+        )
+        self.assertEqual(len(line.reply_requests), 1)
+        text = line.reply_requests[0][1][0].text
+        self.assertIn("目前航線：TPE ⇄ KIX", text)
+        self.assertNotIn("TPE ⇄ FUK", text)
+        self.assertIn("/result", text)
+        self.assertIn("/help", text)
+        self.assertEqual(provider.plans, [])
+        # Reading the welcome route must not persist normalized settings.
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-follow").destination,
+            "KIX",
+        )
 
     async def test_follow_welcome_failure_is_logged_not_raised(self) -> None:
         line = FakeLineClient()
