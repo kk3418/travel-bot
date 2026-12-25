@@ -1,14 +1,9 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import date
 
-from ..criteria import (
-    SearchValidationError,
-    normalize_airline_code,
-    parse_date_value,
-)
-from ..store import NOTIFY_TIME_PATTERN
 from .base import LINE_CHANNEL, TELEGRAM_CHANNEL
 
 
@@ -16,216 +11,102 @@ class CommandError(ValueError):
     pass
 
 
-# LINE uses only /query and /help now; settings moved to the web page.
-# Telegram shares the English command tokens for its commands; both channels
-# keep Chinese copy.
+# Both LINE and Telegram keep only /query and /help; all personal settings
+# moved to the shared web settings page.
 QUERY_COMMAND = "/query"
-HELP_COMMAND = "/help"
-DESTINATION_COMMAND = "/destination"
-DATE_COMMAND = "/dates"
-AIRLINES_COMMAND = "/airlines"
-NOTIFY_COMMAND = "/notify"
-RESET_COMMAND = "/reset"
 HELP_COMMAND = "/help"
 
 QUERY_USAGE_MESSAGE = f"請直接傳送「{QUERY_COMMAND}」執行立即查詢。"
-DESTINATION_USAGE_MESSAGE = (
-    f"用法：{DESTINATION_COMMAND} <3碼IATA>，例如：{DESTINATION_COMMAND} FUK。"
-)
-DATE_USAGE_MESSAGE = (
-    f"用法：{DATE_COMMAND} <出發日> <回程日>，"
-    f"例如：{DATE_COMMAND} 2027-02-08 2027-02-15。"
-)
-INVALID_DATE_MESSAGE = "日期格式需為 YYYY-MM-DD。"
-AIRLINES_USAGE_MESSAGE = (
-    f"用法：{AIRLINES_COMMAND} 查看清單，或 "
-    f"{AIRLINES_COMMAND} toggle <2碼代碼>、"
-    f"{AIRLINES_COMMAND} add、{AIRLINES_COMMAND} reset。"
-)
-INVALID_AIRLINE_MESSAGE = "航空公司代碼需為 2 碼英數，例如：/airlines toggle CI。"
-NOTIFY_USAGE_MESSAGE = (
-    "用法：/notify 查看目前推播狀態、"
-    "/notify HH:MM（24 小時制，例如 09:00）開啟並設定每日推播時間，"
-    "或 /notify off 關閉。"
-)
-RESET_USAGE_MESSAGE = f"請直接傳送「{RESET_COMMAND}」，即可清除個人設定。"
 HELP_USAGE_MESSAGE = f"請直接傳送「{HELP_COMMAND}」取得設定頁連結。"
 
-# LINE removed setting commands: these are silently ignored (and not written
-# to the recipient registry) before slash parsing.
-REMOVED_LINE_SETTING_COMMANDS = frozenset(
+REMOVED_SETTING_COMMANDS = frozenset(
     {
-        DESTINATION_COMMAND,
-        DATE_COMMAND,
-        AIRLINES_COMMAND,
-        NOTIFY_COMMAND,
-        RESET_COMMAND,
+        "/destination",
+        "/dates",
+        "/airlines",
+        "/notify",
+        "/reset",
     }
 )
 
 
+def _strip_bot_suffix(head: str) -> str:
+    if head.startswith("/") and "@" in head:
+        return head.split("@", 1)[0]
+    return head
+
+
 def is_removed_line_setting_command(text: str) -> bool:
+    """LINE removed setting commands are ignored before registration."""
     parts = text.strip().split()
-    return bool(parts) and parts[0] in REMOVED_LINE_SETTING_COMMANDS
+    return bool(parts) and parts[0] in REMOVED_SETTING_COMMANDS
+
+
+def is_removed_telegram_setting_command(text: str) -> bool:
+    """Telegram removed setting commands (optionally @botname) are no-ops."""
+    parts = text.strip().split()
+    if not parts:
+        return False
+    return _strip_bot_suffix(parts[0]) in REMOVED_SETTING_COMMANDS
+
+
+_DATE_BUTTON_TEXT = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def is_removed_telegram_keyboard_text(text: str) -> bool:
+    """Old Telegram date Reply-keyboard buttons sent ISO date strings.
+
+    Those messages are ignored before registration like the removed commands.
+    """
+    stripped = text.strip()
+    if _DATE_BUTTON_TEXT.fullmatch(stripped) is None:
+        return False
+    try:
+        date.fromisoformat(stripped)
+    except ValueError:
+        return False
+    return True
 
 
 # Registered with Telegram's setMyCommands (command names must be Latin).
 TELEGRAM_COMMAND_MENU: tuple[tuple[str, str], ...] = (
     ("start", "開始使用與查看指令說明"),
+    ("help", "取得設定頁連結"),
     ("query", "立即查詢目前設定"),
-    ("dates", "查看或設定出發與回程日期"),
-    ("destination", "查看或設定目的地（3碼IATA）"),
-    ("airlines", "查看或設定航空公司清單"),
-    ("notify", "查看或設定每日推播（HH:MM／off）"),
-    ("reset", "清除個人設定，回復預設"),
 )
-
-@dataclass(frozen=True)
-class CommandVocabulary:
-    query: str
-    destination: str
-    dates: str
-    airlines: str
-    notify: str
-    reset: str
-    query_usage: str
-    destination_usage: str
-    date_usage: str
-    invalid_date: str
-    airlines_usage: str
-    invalid_airline: str
-    notify_usage: str
-    reset_usage: str
-    help: str = ""
-    help_usage: str = ""
-
-
-# Telegram keeps all existing commands; LINE only recognizes /query and /help.
-TELEGRAM_VOCABULARY = CommandVocabulary(
-    query=QUERY_COMMAND,
-    destination=DESTINATION_COMMAND,
-    dates=DATE_COMMAND,
-    airlines=AIRLINES_COMMAND,
-    notify=NOTIFY_COMMAND,
-    reset=RESET_COMMAND,
-    query_usage=QUERY_USAGE_MESSAGE,
-    destination_usage=DESTINATION_USAGE_MESSAGE,
-    date_usage=DATE_USAGE_MESSAGE,
-    invalid_date=INVALID_DATE_MESSAGE,
-    airlines_usage=AIRLINES_USAGE_MESSAGE,
-    invalid_airline=INVALID_AIRLINE_MESSAGE,
-    notify_usage=NOTIFY_USAGE_MESSAGE,
-    reset_usage=RESET_USAGE_MESSAGE,
-)
-
-VOCABULARIES = {
-    TELEGRAM_CHANNEL: TELEGRAM_VOCABULARY,
-}
 
 
 @dataclass(frozen=True)
 class SlashCommand:
     action: str
-    destination: str | None = None
-    date_start: date | None = None
-    date_end: date | None = None
-    airline_code: str | None = None
-    notify_time: str | None = None
 
 
 def parse_slash_command(
-    text: str, channel: str = LINE_CHANNEL
+    text: str,
+    channel: str = LINE_CHANNEL,
 ) -> SlashCommand | None:
     """Parse one of the channel's supported slash commands.
 
-    Telegram accepts its existing English command tokens (optionally with an
-    ``@botname`` suffix used in group chats). LINE accepts only ``/query``
-    and ``/help``; removed LINE setting commands are unknown tokens and return
-    None to be silently ignored. A recognized command with malformed
-    arguments raises CommandError without changing any setting.
+    Both channels accept only ``/query`` and ``/help``. Telegram also strips
+    an ``@botname`` suffix in group-style commands. Removed setting commands
+    return None (the service ignores them before side effects); recognized
+    commands with malformed arguments raise CommandError.
     """
     parts = text.strip().split()
     if not parts:
         return None
     head = parts[0]
-    if channel == LINE_CHANNEL:
-        if head == QUERY_COMMAND:
-            if len(parts) != 1:
-                raise CommandError(QUERY_USAGE_MESSAGE)
-            return SlashCommand("query")
-        if head == HELP_COMMAND:
-            if len(parts) != 1:
-                raise CommandError(HELP_USAGE_MESSAGE)
-            return SlashCommand("help")
+    if channel == TELEGRAM_CHANNEL:
+        head = _strip_bot_suffix(head)
+    elif channel != LINE_CHANNEL:
         return None
 
-    vocabulary = VOCABULARIES.get(channel)
-    if vocabulary is None:
-        return None
-    if (
-        channel == TELEGRAM_CHANNEL
-        and head.startswith("/")
-        and "@" in head
-    ):
-        head = head.split("@", 1)[0]
-
-    if head == vocabulary.query:
+    if head == QUERY_COMMAND:
         if len(parts) != 1:
-            raise CommandError(vocabulary.query_usage)
+            raise CommandError(QUERY_USAGE_MESSAGE)
         return SlashCommand("query")
-
-    if head == vocabulary.notify:
-        if len(parts) == 1:
-            return SlashCommand("get_notify")
-        if len(parts) == 2:
-            if parts[1] == "off":
-                return SlashCommand("disable_notify")
-            if NOTIFY_TIME_PATTERN.fullmatch(parts[1]):
-                return SlashCommand("set_notify", notify_time=parts[1])
-        raise CommandError(vocabulary.notify_usage)
-
-    if head == vocabulary.reset:
+    if head == HELP_COMMAND:
         if len(parts) != 1:
-            raise CommandError(vocabulary.reset_usage)
-        return SlashCommand("reset")
-
-    if vocabulary.help and head == vocabulary.help:
-        if len(parts) != 1:
-            raise CommandError(vocabulary.help_usage)
+            raise CommandError(HELP_USAGE_MESSAGE)
         return SlashCommand("help")
-
-    if head == vocabulary.destination:
-        if len(parts) == 1:
-            return SlashCommand("get_destination")
-        if len(parts) == 2:
-            return SlashCommand("set_destination", destination=parts[1])
-        raise CommandError(vocabulary.destination_usage)
-
-    if head == vocabulary.dates:
-        if len(parts) == 1:
-            return SlashCommand("get_dates")
-        if len(parts) != 3:
-            raise CommandError(vocabulary.date_usage)
-        try:
-            start = parse_date_value(parts[1], field="date_start")
-            end = parse_date_value(parts[2], field="date_end")
-        except SearchValidationError as error:
-            raise CommandError(vocabulary.invalid_date) from error
-        return SlashCommand("set_dates", date_start=start, date_end=end)
-
-    if head == vocabulary.airlines:
-        if len(parts) == 1:
-            return SlashCommand("get_airlines")
-        if len(parts) == 2 and parts[1] == "add":
-            return SlashCommand("add_airlines")
-        if len(parts) == 2 and parts[1] == "reset":
-            return SlashCommand("reset_airlines")
-        if len(parts) == 3 and parts[1] == "toggle":
-            try:
-                code = normalize_airline_code(parts[2])
-            except SearchValidationError as error:
-                raise CommandError(vocabulary.invalid_airline) from error
-            return SlashCommand("toggle_airlines", airline_code=code)
-        raise CommandError(vocabulary.airlines_usage)
-
     return None

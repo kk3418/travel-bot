@@ -17,6 +17,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0;
   background: var(--bg);
@@ -67,6 +71,7 @@ body {
 }
 
 input[type="text"],
+input[type="date"],
 select {
   width: 100%;
   min-height: 44px;
@@ -121,6 +126,11 @@ button.option-button {
 button.option-button:hover,
 button.option-button:focus {
   background: #eef8f1;
+}
+
+button.option-button.option-selected {
+  background: #eef8f1;
+  font-weight: 600;
 }
 
 input:focus-visible,
@@ -182,28 +192,42 @@ button:focus-visible {
   font-size: 0.88rem;
 }
 
-.checkbox-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
-  gap: 6px 12px;
-  max-height: 260px;
-  padding: 8px;
-  overflow-y: auto;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+.option-list li.hint {
+  padding: 10px;
 }
 
-.checkbox-list label,
+.selected-airlines {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+  min-height: 28px;
+}
+
+.selected-airlines p.hint {
+  margin: 0;
+}
+
+.airline-chip {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--status-bg);
+  color: #14532d;
+  font-size: 0.88rem;
+  white-space: nowrap;
+}
+
 .checkbox-line {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 32px;
+  min-height: 36px;
+  margin-bottom: 10px;
   font-weight: 400;
   cursor: pointer;
 }
 
-.checkbox-list input,
 .checkbox-line input {
   width: 18px;
   height: 18px;
@@ -219,34 +243,59 @@ button:focus-visible {
   min-width: 0;
 }
 
-.banner {
-  margin: 12px 0 0;
-  padding: 10px 12px;
-  border-radius: 8px;
+.form-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin-top: 18px;
 }
 
-.banner-error {
-  background: var(--danger-bg);
-  color: var(--danger);
-  border: 1px solid #fbd5d1;
-}
-
-.banner-status {
-  min-height: 1px;
-  margin: 0;
-  padding: 0;
-  background: var(--status-bg);
-  color: #14532d;
-}
-
-.banner-status:not(:empty) {
-  margin-top: 12px;
-  padding: 8px 12px;
+.form-actions button {
+  min-width: 112px;
 }
 
 .query-status {
   margin: 12px 0;
   color: var(--muted);
+}
+
+.toast-region {
+  position: fixed;
+  z-index: 100;
+  left: 50%;
+  bottom: 18px;
+  width: min(92vw, 560px);
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.toast {
+  padding: 10px 14px;
+  border-radius: 8px;
+  font-size: 0.95rem;
+  line-height: 1.4;
+  box-shadow: 0 8px 18px rgba(31, 41, 51, 0.22);
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.toast.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.toast-success {
+  background: #14532d;
+  color: #ffffff;
+}
+
+.toast-error {
+  background: var(--danger);
+  color: #ffffff;
 }
 
 .results-list {
@@ -328,6 +377,10 @@ button:focus-visible {
 
   .inline-controls input {
     min-width: 100%;
+  }
+
+  .form-actions {
+    flex-wrap: wrap;
   }
 }
 

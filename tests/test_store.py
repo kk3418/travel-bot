@@ -941,5 +941,143 @@ class NotifySettingsStoreTests(unittest.TestCase):
         )
 
 
+class WebSettingsBundleStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp_dir.name) / "state.sqlite3"
+        self.now = datetime(2026, 12, 25, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+        self.store = NotificationStore(self.path)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.temp_dir.cleanup()
+
+    def test_AC1_bundle_saves_all_fields_and_disable_clears_notify_only(
+        self,
+    ) -> None:
+        self.store.record_daily_push_state(
+            "line:U-1", self.now.date(), "claimed", self.now
+        )
+        self.store.save_web_settings_bundle(
+            "line:U-1",
+            destination="KIX",
+            date_start=date(2030, 1, 1),
+            date_end=date(2030, 1, 10),
+            airlines=("CI", "BR", "CI"),
+            notify_enabled=True,
+            notify_time="10:30",
+            notify_start_date=self.now.date(),
+            now=self.now,
+        )
+        saved = self.store.get_user_search_settings("line:U-1")
+        self.assertEqual(saved.destination, "KIX")
+        self.assertEqual(saved.date_start, date(2030, 1, 1))
+        self.assertEqual(saved.date_end, date(2030, 1, 10))
+        self.assertEqual(saved.airlines, ("BR", "CI"))
+        notify = self.store.get_notify_setting("line:U-1")
+        self.assertTrue(notify.enabled)
+        self.assertEqual(notify.daily_time, "10:30")
+        self.assertEqual(notify.start_date, self.now.date())
+
+        self.store.close()
+        self.store = NotificationStore(self.path)
+        self.store.save_web_settings_bundle(
+            "line:U-1",
+            destination="NRT",
+            date_start=date(2030, 2, 1),
+            date_end=date(2030, 2, 5),
+            airlines=("JL",),
+            notify_enabled=False,
+            notify_time=None,
+            notify_start_date=None,
+            now=self.now,
+        )
+        saved = self.store.get_user_search_settings("line:U-1")
+        self.assertEqual(saved.destination, "NRT")
+        self.assertEqual(saved.airlines, ("JL",))
+        self.assertFalse(self.store.get_notify_setting("line:U-1").enabled)
+        self.assertEqual(
+            self.store.get_daily_push_state("line:U-1", self.now.date()),
+            "claimed",
+        )
+
+    def test_AC2_bundle_validation_rejects_before_writing(self) -> None:
+        for kwargs in (
+            {"destination": "xx"},
+            {
+                "date_start": date(2030, 2, 1),
+                "date_end": date(2030, 1, 1),
+            },
+            {"airlines": ()},
+            {"notify_enabled": True, "notify_time": "9:00"},
+        ):
+            with self.subTest(kwargs=kwargs):
+                args = {
+                    "destination": "KIX",
+                    "date_start": date(2030, 1, 1),
+                    "date_end": date(2030, 1, 5),
+                    "airlines": ("BR", "CI"),
+                    "notify_enabled": True,
+                    "notify_time": "10:30",
+                    "notify_start_date": self.now.date(),
+                    "now": self.now,
+                }
+                args.update(kwargs)
+                with self.assertRaises(ValueError):
+                    self.store.save_web_settings_bundle("line:U-1", **args)
+                self.assertEqual(
+                    self.store.get_user_search_settings("line:U-1"),
+                    UserSearchSettings(),
+                )
+                self.assertFalse(
+                    self.store.get_notify_setting("line:U-1").enabled
+                )
+
+    def test_AC1_bundle_rolls_back_every_table_on_mid_transaction_error(
+        self,
+    ) -> None:
+        self.store.save_user_search_settings(
+            "line:U-1",
+            UserSearchSettings(
+                destination="FUK",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 15),
+                airlines=("BR",),
+            ),
+            self.now,
+        )
+        self.store.save_notify_setting(
+            "line:U-1", "09:00", self.now.date(), self.now
+        )
+        self.store._connection.execute(
+            """
+            CREATE TRIGGER fail_notify_update
+            BEFORE UPDATE ON user_notify_settings
+            BEGIN
+                SELECT RAISE(ABORT, 'forced failure');
+            END;
+            """
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.save_web_settings_bundle(
+                "line:U-1",
+                destination="KIX",
+                date_start=date(2030, 1, 1),
+                date_end=date(2030, 1, 10),
+                airlines=("CI", "JL"),
+                notify_enabled=True,
+                notify_time="10:30",
+                notify_start_date=self.now.date(),
+                now=self.now,
+            )
+        saved = self.store.get_user_search_settings("line:U-1")
+        self.assertEqual(saved.destination, "FUK")
+        self.assertEqual(saved.date_start, date(2027, 2, 8))
+        self.assertEqual(saved.date_end, date(2027, 2, 15))
+        self.assertEqual(saved.airlines, ("BR",))
+        notify = self.store.get_notify_setting("line:U-1")
+        self.assertEqual(notify.daily_time, "09:00")
+
+
 if __name__ == "__main__":
     unittest.main()

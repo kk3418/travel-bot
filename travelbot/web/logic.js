@@ -9,7 +9,7 @@
 
   const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
   const NOTIFY_TIME = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
-  const RETURN_MAX_OFFSET_DAYS = 30;
+  const AIRLINE_CODE = /^[A-Z0-9]{2}$/;
 
   function parseIsoDate(value) {
     if (typeof value !== "string" || !ISO_DATE.test(value)) return null;
@@ -58,16 +58,12 @@
 
   function adjustReturnDate(startIso, previousEndIso) {
     const start = parseIsoDate(startIso);
-    if (start === null) return null;
+    const fallback =
+      typeof previousEndIso === "string" ? previousEndIso : "";
+    if (start === null) return fallback;
     const previousEnd = parseIsoDate(previousEndIso);
-    if (previousEnd === null) return startIso;
-    const maxEnd = parseIsoDate(
-      addDays(startIso, RETURN_MAX_OFFSET_DAYS)
-    );
+    if (previousEnd === null) return fallback;
     if (previousEnd < start) return startIso;
-    if (previousEnd > maxEnd) {
-      return addDays(startIso, RETURN_MAX_OFFSET_DAYS);
-    }
     return previousEndIso;
   }
 
@@ -86,6 +82,59 @@
     });
   }
 
+  function filterAirlines(catalog, query) {
+    if (!Array.isArray(catalog)) return [];
+    const raw = typeof query === "string" ? query.trim().toLowerCase() : "";
+    if (!raw) return catalog.slice();
+    const terms = raw.split(/\s+/).filter(Boolean);
+    return catalog.filter((entry) => {
+      if (!entry || typeof entry !== "object") return false;
+      const haystack = [entry.code, entry.zh, entry.en]
+        .filter((part) => typeof part === "string")
+        .join(" ")
+        .toLowerCase();
+      return terms.every((term) => haystack.includes(term));
+    });
+  }
+
+  function airlineEntries(catalog, selected) {
+    const base = Array.isArray(catalog)
+      ? catalog
+          .filter(
+            (entry) =>
+              entry &&
+              typeof entry === "object" &&
+              typeof entry.code === "string"
+          )
+          .map((entry) => ({
+            code: entry.code,
+            zh: typeof entry.zh === "string" ? entry.zh : null,
+            en: typeof entry.en === "string" ? entry.en : null,
+          }))
+      : [];
+    const known = new Set(base.map((entry) => entry.code));
+    const extras = Array.from(
+      new Set(
+        (Array.isArray(selected) ? selected : [])
+          .map((code) =>
+            typeof code === "string" ? code.trim().toUpperCase() : ""
+          )
+          .filter((code) => code && !known.has(code))
+      )
+    )
+      .sort()
+      .map((code) => ({ code, zh: null, en: null }));
+    return base.concat(extras);
+  }
+
+  function normalizeAirlineCodeInput(value) {
+    return typeof value === "string" ? value.trim().toUpperCase() : "";
+  }
+
+  function isValidAirlineCode(value) {
+    return typeof value === "string" && AIRLINE_CODE.test(value);
+  }
+
   function resolveAirlineName(entry) {
     if (!entry || typeof entry !== "object") return "";
     if (typeof entry.zh === "string" && entry.zh.trim()) return entry.zh.trim();
@@ -101,6 +150,53 @@
     if (!code) return name;
     if (!name || name === code) return code;
     return `${name}（${code}）`;
+  }
+
+  function normalizeDraft(draft) {
+    const source = draft && typeof draft === "object" ? draft : {};
+    const airlines = Array.isArray(source.airlines)
+      ? Array.from(
+          new Set(
+            source.airlines
+              .map((code) =>
+                typeof code === "string" ? code.trim().toUpperCase() : ""
+              )
+              .filter(Boolean)
+          )
+        ).sort()
+      : [];
+    const notifyEnabled = Boolean(source.notifyEnabled);
+    const notifyTime =
+      typeof source.notifyTime === "string" ? source.notifyTime.trim() : "";
+    return {
+      destination:
+        typeof source.destination === "string"
+          ? source.destination.trim().toUpperCase()
+          : "",
+      dateStart:
+        typeof source.dateStart === "string" ? source.dateStart.trim() : "",
+      dateEnd:
+        typeof source.dateEnd === "string" ? source.dateEnd.trim() : "",
+      airlines,
+      notifyEnabled,
+      notifyTime,
+    };
+  }
+
+  function draftsEqual(left, right) {
+    const a = normalizeDraft(left);
+    const b = normalizeDraft(right);
+    if (
+      a.destination !== b.destination ||
+      a.dateStart !== b.dateStart ||
+      a.dateEnd !== b.dateEnd ||
+      a.notifyEnabled !== b.notifyEnabled ||
+      a.notifyTime !== b.notifyTime ||
+      a.airlines.length !== b.airlines.length
+    ) {
+      return false;
+    }
+    return a.airlines.every((code, index) => code === b.airlines[index]);
   }
 
   function isValidNotifyTime(value) {
@@ -160,15 +256,20 @@
   }
 
   return {
-    RETURN_MAX_OFFSET_DAYS,
     parseIsoDate,
     formatIsoDate,
     addDays,
     buildDateOptions,
     adjustReturnDate,
     filterAirports,
+    filterAirlines,
+    airlineEntries,
+    normalizeAirlineCodeInput,
+    isValidAirlineCode,
     resolveAirlineName,
     formatAirlineLabel,
+    normalizeDraft,
+    draftsEqual,
     isValidNotifyTime,
     formatDuration,
     formatPriceTwd,

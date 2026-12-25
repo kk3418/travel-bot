@@ -5,14 +5,13 @@ import hashlib
 import json
 import logging
 from dataclasses import replace
-from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-from .bot.base import LINE_CHANNEL, Recipient
+from .bot.base import LINE_CHANNEL, TELEGRAM_CHANNEL, Recipient
 from .config import Settings
 from .criteria import (
     SearchValidationError,
@@ -22,6 +21,7 @@ from .criteria import (
     repair_user_settings,
     resolve_criteria,
 )
+from .models import UserSearchSettings
 from .serialization import serialize_outcome
 from .service import TravelBotService, notify_start_date
 from .store import NOTIFY_TIME_PATTERN, NotificationStore
@@ -115,6 +115,74 @@ def register_line_web_routes(
             return _json(_settings_payload(recipient, service, store))
         except Exception:
             logger.exception("Could not load LINE web settings.")
+            return _internal_error()
+
+    @app.put("/api/line-web/settings")
+    async def update_web_settings(request: Request) -> JSONResponse:
+        recipient = _authenticated_recipient(request, service, web_auth)
+        if recipient is None:
+            return _unauthorized()
+        try:
+            data = await _read_json(request)
+            destination = normalize_destination(
+                data.get("destination"), origin=settings.origin
+            )
+            start = parse_date_value(
+                data.get("date_start"), field="date_start"
+            )
+            end = parse_date_value(data.get("date_end"), field="date_end")
+            raw_airlines = data.get("airlines")
+            if not isinstance(raw_airlines, list):
+                return _invalid_field(
+                    "airlines", "航空公司清單需為至少 1 家的 2 碼英數代碼。"
+                )
+            airlines = normalize_airlines(raw_airlines)
+            raw_notify = data.get("notify")
+            if not isinstance(raw_notify, dict):
+                return _invalid_field("notify", "推播設定格式錯誤。")
+            enabled = raw_notify.get("enabled")
+            if not isinstance(enabled, bool):
+                return _invalid_field("enabled", "推播開關格式錯誤。")
+            current = service.now()
+            today = current.date()
+            time_value: str | None = None
+            start_date = None
+            if enabled:
+                raw_time = raw_notify.get("time")
+                if not isinstance(raw_time, str) or not NOTIFY_TIME_PATTERN.fullmatch(
+                    raw_time
+                ):
+                    return _invalid_field(
+                        "time",
+                        "時間格式需為 HH:MM（24 小時制，00:00～23:59）。",
+                    )
+                time_value = raw_time
+                start_date = notify_start_date(time_value, current)
+            candidate = UserSearchSettings(
+                destination=destination,
+                date_start=start,
+                date_end=end,
+                airlines=airlines,
+            )
+            resolve_criteria(settings, candidate, today=today)
+            store.save_web_settings_bundle(
+                recipient.key,
+                destination=destination,
+                date_start=start,
+                date_end=end,
+                airlines=airlines,
+                notify_enabled=enabled,
+                notify_time=time_value,
+                notify_start_date=start_date,
+                now=current,
+            )
+            return _json(_settings_payload(recipient, service, store))
+        except ValueError as error:
+            if isinstance(error, SearchValidationError):
+                return _validation_error(error, "destination")
+            return _invalid_request()
+        except Exception:
+            logger.exception("Could not update LINE web settings.")
             return _internal_error()
 
     @app.put("/api/line-web/settings/destination")
@@ -372,12 +440,14 @@ def _authenticated_recipient(
     if not token:
         return None
     user_key = web_auth.authenticate_long_token(token, now=service.now())
-    if user_key is None or not user_key.startswith(f"{LINE_CHANNEL}:"):
+    if user_key is None:
         return None
-    user_id = user_key[len(LINE_CHANNEL) + 1 :]
+    channel, separator, user_id = user_key.partition(":")
+    if not separator or channel not in {LINE_CHANNEL, TELEGRAM_CHANNEL}:
+        return None
     if not user_id:
         return None
-    return Recipient(LINE_CHANNEL, user_id)
+    return Recipient(channel, user_id)
 
 
 async def _read_json(
@@ -401,9 +471,12 @@ def _settings_payload(
     store: NotificationStore,
 ) -> dict[str, object]:
     today = service.now().date()
-    criteria = service.effective_criteria(recipient, today=today)
+    # Settings reads (initial load and Revert) must stay side-effect free:
+    # normalize expired ranges in memory without writing them back.
+    criteria = service.effective_criteria(
+        recipient, today=today, persist_normalized=False
+    )
     notify_setting = store.get_notify_setting(recipient.key)
-    start_max = today + timedelta(days=180)
     return {
         "origin": criteria.origin,
         "destination": criteria.destination,
@@ -419,8 +492,6 @@ def _settings_payload(
         "today": today.isoformat(),
         "date_bounds": {
             "start_min": today.isoformat(),
-            "start_max": start_max.isoformat(),
-            "return_max_offset_days": 30,
         },
         "airports": [dict(entry) for entry in AIRPORT_CATALOG],
         "airlines_catalog": [dict(entry) for entry in AIRLINE_CATALOG],

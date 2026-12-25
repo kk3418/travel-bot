@@ -9,21 +9,22 @@
 <body>
   <noscript>此設定頁需要 JavaScript，請啟用後重新整理。</noscript>
   <div id="bootStatus" class="boot-status" role="status">正在載入設定，請稍候…</div>
+  <div id="toastRegion" class="toast-region">
+    <div id="toastSuccess" class="toast toast-success" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="toastError" class="toast toast-error" role="alert" aria-live="assertive" aria-atomic="true"></div>
+  </div>
   <main id="app" class="page" hidden>
     <header class="page-header">
       <h1>機票提醒設定</h1>
       <p id="routeSummary" class="summary"></p>
     </header>
 
-    <div id="errorBanner" class="banner banner-error" role="alert" hidden></div>
-    <p id="statusBanner" class="banner banner-status" role="status" aria-live="polite"></p>
+    <form id="settingsForm" class="settings-form" novalidate>
+      <section class="card" aria-labelledby="search-heading">
+        <h2 id="search-heading">查詢條件</h2>
 
-    <section class="card" aria-labelledby="search-heading">
-      <h2 id="search-heading">查詢條件</h2>
-
-      <div class="field combo-field" id="destinationCombo">
-        <label for="destinationInput">目的地</label>
-        <div class="inline-controls">
+        <div class="field combo-field" id="destinationCombo">
+          <label for="destinationInput">目的地</label>
           <input
             id="destinationInput"
             type="text"
@@ -34,61 +35,76 @@
             aria-autocomplete="list"
             placeholder="輸入代碼、中文或英文搜尋"
           >
-          <button id="destinationApply" type="button">套用</button>
+          <ul id="destinationList" class="option-list" role="listbox" hidden></ul>
+          <p class="hint">可從清單選取，或直接輸入 3 碼 IATA 後按表單最下方「套用」。</p>
         </div>
-        <ul id="destinationList" class="option-list" role="listbox" hidden></ul>
-        <p class="hint">可從清單選取，或直接輸入 3 碼 IATA 後按「套用」。</p>
-      </div>
 
-      <div class="field-grid">
-        <div class="field">
-          <label for="startDate">出發日期</label>
-          <select id="startDate"></select>
+        <div class="field-grid">
+          <div class="field">
+            <label for="startDate">出發日期</label>
+            <input id="startDate" type="date">
+          </div>
+          <div class="field">
+            <label for="endDate">回程日期</label>
+            <input id="endDate" type="date">
+          </div>
         </div>
-        <div class="field">
-          <label for="endDate">回程日期</label>
-          <select id="endDate"></select>
-        </div>
-      </div>
 
-      <fieldset class="field">
-        <legend>航空公司</legend>
-        <div id="airlineList" class="checkbox-list"></div>
-        <div class="inline-controls add-airline">
-          <label class="sr-only" for="addAirlineInput">新增航空公司代碼</label>
+        <fieldset class="field">
+          <legend>航空公司</legend>
+          <div id="airlineSelection" class="selected-airlines" aria-live="polite"></div>
+          <div class="combo-field" id="airlineCombo">
+            <label class="sr-only" for="airlineSearchInput">搜尋航空公司</label>
+            <input
+              id="airlineSearchInput"
+              type="text"
+              autocomplete="off"
+              role="combobox"
+              aria-expanded="false"
+              aria-controls="airlineList"
+              aria-autocomplete="list"
+              aria-multiselectable="true"
+              placeholder="搜尋航空公司代碼、中文或英文名"
+            >
+            <ul id="airlineList" class="option-list" role="listbox" aria-multiselectable="true" hidden></ul>
+          </div>
+          <p class="hint">可搜尋並勾選多家航空公司（至少 1 家）；下方可新增 2 碼代碼，完成後按表單最下方「套用」。</p>
+          <div class="inline-controls add-airline">
+            <label class="sr-only" for="addAirlineInput">新增航空公司代碼</label>
+            <input
+              id="addAirlineInput"
+              type="text"
+              autocomplete="off"
+              placeholder="新增 2 碼代碼"
+            >
+            <button id="addAirlineButton" type="button" class="secondary">新增</button>
+          </div>
+        </fieldset>
+      </section>
+
+      <section class="card" aria-labelledby="notify-heading">
+        <h2 id="notify-heading">每日推播</h2>
+        <label class="checkbox-line" for="notifyEnabled">
+          <input id="notifyEnabled" type="checkbox">
+          <span>開啟每日推播</span>
+        </label>
+        <div class="field">
+          <label for="notifyTime">推播時間（HH:MM，24 小時制）</label>
           <input
-            id="addAirlineInput"
+            id="notifyTime"
             type="text"
-            maxlength="2"
+            maxlength="5"
             autocomplete="off"
-            placeholder="新增 2 碼代碼"
+            placeholder="09:00"
           >
-          <button id="addAirlineButton" type="button">新增</button>
-          <button id="resetAirlinesButton" type="button" class="secondary">重設航空公司</button>
         </div>
-      </fieldset>
+      </section>
 
-      <button id="resetSettingsButton" type="button" class="secondary">重設個人設定</button>
-    </section>
-
-    <section class="card" aria-labelledby="notify-heading">
-      <h2 id="notify-heading">每日推播</h2>
-      <label class="checkbox-line" for="notifyEnabled">
-        <input id="notifyEnabled" type="checkbox">
-        <span>開啟每日推播</span>
-      </label>
-      <div class="field">
-        <label for="notifyTime">推播時間（HH:MM，24 小時制）</label>
-        <input
-          id="notifyTime"
-          type="text"
-          inputmode="numeric"
-          maxlength="5"
-          autocomplete="off"
-          placeholder="09:00"
-        >
+      <div class="form-actions">
+        <button id="applySettingsButton" type="button">套用</button>
+        <button id="revertSettingsButton" type="button" class="secondary">還原變更</button>
       </div>
-    </section>
+    </form>
 
     <section class="card" aria-labelledby="results-heading">
       <h2 id="results-heading">查詢結果</h2>

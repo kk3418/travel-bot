@@ -31,7 +31,7 @@ TRAVEL_BOT_CONFIG=config.json nohup .venv/bin/python -m travelbot >> travelbot.l
 ```
 
 - 測試一律使用 fake transport／mock HTTP，不送真 LINE／Telegram 訊息、不呼叫真 Google Flights。
-- `tests/test_web_logic.py` 與 `tests/test_web_settings_js.py` 會用 `node` 執行 `travelbot/web/logic.js` 的純函式檢查與 `settings.js` 的 DOM-stub 行為測試（Node 僅測試用，未安裝時該些項 skip）；其餘 Python 測試不需 Node。
+- `tests/test_web_logic.py` 與 `tests/test_web_settings_js.py` 會用 `node` 執行 `travelbot/web/logic.js` 的純函式檢查與 `settings.js` 的 DOM-stub 行為測試（草稿／整表套用／還原／toast／查詢防護／航空公司多選／datepicker／推播鍵盤，Node 僅測試用，未安裝時該些項 skip）；其餘 Python 測試不需 Node。
 - fast-flights 真實網路呼叫不在 unit test；需要時另跑 live smoke test（腳本內暫存設定的 `PUBLIC_BASE_URL` 已自帶，不需正式 `.env`）：
 
 ```sh

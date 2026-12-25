@@ -36,8 +36,11 @@ assert.strictEqual(returnOptions.length, 31);
 assert.deepStrictEqual(L.buildDateOptions("2027-02-08", "2027-02-07"), []);
 
 assert.strictEqual(L.adjustReturnDate("2027-02-08", "2027-02-01"), "2027-02-08");
+assert.strictEqual(L.adjustReturnDate("2027-02-08", "2027-02-08"), "2027-02-08");
 assert.strictEqual(L.adjustReturnDate("2027-02-08", "2027-02-15"), "2027-02-15");
-assert.strictEqual(L.adjustReturnDate("2027-02-08", "2027-04-01"), "2027-03-10");
+assert.strictEqual(L.adjustReturnDate("2027-02-08", "2027-04-01"), "2027-04-01");
+assert.strictEqual(L.adjustReturnDate("2027-02-08", ""), "");
+assert.strictEqual(L.adjustReturnDate("", "2027-02-15"), "2027-02-15");
 
 const airports = [
   { code: "FUK", zh: "福岡機場", en: "Fukuoka Airport" },
@@ -58,6 +61,70 @@ assert.strictEqual(L.resolveAirlineName({code:"ZZ", zh:null, en:null}), "ZZ");
 assert.strictEqual(L.formatAirlineLabel({code:"CI", zh:"中華航空", en:"China Airlines"}), "中華航空（CI）");
 assert.strictEqual(L.formatAirlineLabel({code:"U2", zh:null, en:"easyJet"}), "easyJet（U2）");
 assert.strictEqual(L.formatAirlineLabel({code:"ZZ", zh:null, en:null}), "ZZ");
+
+const airlineCatalog = [
+  { code: "CI", zh: "中華航空", en: "China Airlines" },
+  { code: "BR", zh: "長榮航空", en: "EVA Air" },
+  { code: "U2", zh: null, en: "easyJet" },
+];
+assert.deepStrictEqual(L.filterAirlines(airlineCatalog, "br").map(a => a.code), ["BR"]);
+assert.deepStrictEqual(L.filterAirlines(airlineCatalog, "中華").map(a => a.code), ["CI"]);
+assert.deepStrictEqual(L.filterAirlines(airlineCatalog, "easyjet").map(a => a.code), ["U2"]);
+assert.deepStrictEqual(L.filterAirlines(airlineCatalog, "長榮 eva").map(a => a.code), ["BR"]);
+assert.strictEqual(L.filterAirlines(airlineCatalog, "").length, 3);
+assert.strictEqual(L.filterAirlines(airlineCatalog, "zzz").length, 0);
+assert.deepStrictEqual(
+  L.airlineEntries(airlineCatalog, ["ZZ", "CI"]).map(a => a.code),
+  ["CI", "BR", "U2", "ZZ"]
+);
+assert.strictEqual(L.normalizeAirlineCodeInput(" 9c "), "9C");
+assert.strictEqual(L.isValidAirlineCode("9C"), true);
+assert.strictEqual(L.isValidAirlineCode("C"), false);
+assert.strictEqual(L.isValidAirlineCode("C1X"), false);
+assert.strictEqual(L.isValidAirlineCode("!!"), false);
+
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: " fuk ", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI", "BR"], notifyEnabled: false, notifyTime: "" },
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["BR", "CI"], notifyEnabled: false, notifyTime: "" }
+  ),
+  true
+);
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], notifyEnabled: false, notifyTime: "9:00" },
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], notifyEnabled: false, notifyTime: "" }
+  ),
+  false
+);
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], notifyEnabled: false, notifyTime: " 10:00 " },
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], notifyEnabled: false, notifyTime: "10:00" }
+  ),
+  true
+);
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], notifyEnabled: true, notifyTime: "09:00" },
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], notifyEnabled: true, notifyTime: "09:00" }
+  ),
+  true
+);
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], notifyEnabled: true, notifyTime: "09:00" },
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], notifyEnabled: true, notifyTime: "10:00" }
+  ),
+  false
+);
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], notifyEnabled: true, notifyTime: "09:00" },
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], notifyEnabled: false, notifyTime: "09:00" }
+  ),
+  false
+);
 
 assert.strictEqual(L.isValidNotifyTime("00:00"), true);
 assert.strictEqual(L.isValidNotifyTime("23:59"), true);
@@ -111,10 +178,30 @@ console.log("OK");
         self.assertIn("<!-- INLINE_SETTINGS_STYLE -->", html)
         self.assertIn("<!-- INLINE_SETTINGS_SCRIPT -->", html)
         self.assertIn('id="bootStatus"', html)
-        self.assertNotIn("onclick=", html)
+        self.assertIn('id="applySettingsButton"', html)
+        self.assertIn('id="revertSettingsButton"', html)
+        self.assertIn(">還原變更<", html)
+        self.assertIn("表單最下方「套用」", html)
+        self.assertIn('type="date"', html)
+        self.assertNotIn("inputmode", html)
+        self.assertNotIn('maxlength="2"', html)
+        self.assertNotIn("resetSettingsButton", html)
+        self.assertNotIn("resetAirlinesButton", html)
+        self.assertNotIn("destinationApply", html)
+        self.assertNotIn("/api/line-web/reset", script)
+        self.assertNotIn("/settings/destination", script)
+        self.assertNotIn("/settings/dates", script)
+        self.assertNotIn("/settings/airlines", script)
+        self.assertNotIn("/api/line-web/notify", script)
+        self.assertNotIn("/airlines/reset", script)
         self.assertNotIn("innerHTML", script)
         self.assertNotIn("eval(", script)
+        self.assertNotIn("focus()", script)
         self.assertIn("ngrok-skip-browser-warning", script)
+        self.assertIn("toastError", script)
+        self.assertIn("toastSuccess", script)
+        self.assertIn("設定已套用。", script)
+        self.assertIn("有尚未套用的變更", script)
 
 
 if __name__ == "__main__":

@@ -30,9 +30,9 @@ class LineWebAuthTests(unittest.TestCase):
         self.store.close()
         self.temp_dir.cleanup()
 
-    def test_AC11_short_token_is_hashed_10_min_and_exchanged_for_7_day_long(self) -> None:
+    def test_AC11_short_token_is_hashed_10_min_and_exchanged_for_1_day_long(self) -> None:
         self.assertEqual(SHORT_TOKEN_TTL, timedelta(minutes=10))
-        self.assertEqual(LONG_TOKEN_TTL, timedelta(days=7))
+        self.assertEqual(LONG_TOKEN_TTL, timedelta(days=1))
         short = self.auth.issue_short_token("line:U-1", now=NOW)
         self.assertGreaterEqual(len(short), 32)
         row = self.store._connection.execute(
@@ -53,7 +53,7 @@ class LineWebAuthTests(unittest.TestCase):
         )
         self.assertIsNotNone(result)
         long_token, expires_at = result
-        self.assertEqual(expires_at, NOW + timedelta(minutes=9, seconds=59, days=7))
+        self.assertEqual(expires_at, NOW + timedelta(minutes=9, seconds=59, days=1))
         self.assertNotEqual(long_token, short)
         long_row = self.store._connection.execute(
             "SELECT token_hash, user_key, expires_at_us FROM line_web_long_tokens"
@@ -153,6 +153,88 @@ class LineWebAuthTests(unittest.TestCase):
         url = build_settings_url("https://line.example.test", "abcDEF_-")
         self.assertEqual(
             url, "https://line.example.test/line/settings#token=abcDEF_-"
+        )
+
+    def test_long_tokens_are_channel_neutral_user_keys(self) -> None:
+        short = self.auth.issue_short_token("telegram:777", now=NOW)
+        result = self.auth.exchange_short_token(short, now=NOW)
+        assert result is not None
+        long_token, expires_at = result
+        self.assertEqual(expires_at, NOW + timedelta(days=1))
+        self.assertEqual(
+            self.auth.authenticate_long_token(long_token, now=NOW),
+            "telegram:777",
+        )
+
+    def test_AC10_existing_long_tokens_are_capped_at_created_plus_24h(self) -> None:
+        created = NOW - timedelta(hours=25)
+        self.store.create_web_long_token(
+            hash_token("old-7d"),
+            "telegram:1",
+            created + timedelta(days=7),
+            created,
+        )
+        self.assertIsNone(
+            self.auth.authenticate_long_token("old-7d", now=NOW)
+        )
+
+        recent_created = NOW - timedelta(hours=2)
+        self.store.create_web_long_token(
+            hash_token("recent-7d"),
+            "telegram:2",
+            recent_created + timedelta(days=7),
+            recent_created,
+        )
+        self.assertEqual(
+            self.auth.authenticate_long_token("recent-7d", now=NOW),
+            "telegram:2",
+        )
+        cutoff = recent_created + timedelta(hours=24)
+        self.assertEqual(
+            self.auth.authenticate_long_token(
+                "recent-7d", now=cutoff - timedelta(microseconds=1)
+            ),
+            "telegram:2",
+        )
+        self.assertIsNone(
+            self.auth.authenticate_long_token("recent-7d", now=cutoff)
+        )
+
+        early_expiry = recent_created + timedelta(hours=1)
+        self.store.create_web_long_token(
+            hash_token("early-expiry"),
+            "line:U-early",
+            early_expiry,
+            recent_created,
+        )
+        self.assertEqual(
+            self.auth.authenticate_long_token(
+                "early-expiry",
+                now=early_expiry - timedelta(microseconds=1),
+            ),
+            "line:U-early",
+        )
+        self.assertIsNone(
+            self.auth.authenticate_long_token(
+                "early-expiry", now=early_expiry
+            )
+        )
+
+        boundary_created = NOW - timedelta(days=1)
+        self.store.create_web_long_token(
+            hash_token("boundary-24h"),
+            "line:U-boundary",
+            boundary_created + timedelta(days=1),
+            boundary_created,
+        )
+        self.assertEqual(
+            self.auth.authenticate_long_token(
+                "boundary-24h", now=NOW - timedelta(microseconds=1)
+            ),
+            "line:U-boundary",
+        )
+        self.assertIsNone(
+            self.auth.authenticate_long_token("boundary-24h", now=NOW)
         )
 
 

@@ -31,11 +31,7 @@ from travelbot.bot.base import (
     ReplyTarget,
     TransportRouter,
 )
-from travelbot.bot.commands import (
-    INVALID_AIRLINE_MESSAGE,
-    NOTIFY_USAGE_MESSAGE,
-    parse_slash_command,
-)
+from travelbot.bot.commands import parse_slash_command
 from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.bot.telegram import message_payloads
 from travelbot.criteria import SearchValidationError
@@ -46,8 +42,6 @@ from travelbot.models import (
     UserSearchSettings,
 )
 from travelbot.service import (
-    AIRLINES_ADD_PROMPT,
-    AIRLINES_AT_LEAST_ONE_MESSAGE,
     GLOBAL_ERROR_MESSAGE,
     NO_PUSH_CONTENT_MESSAGE,
     QUERY_IN_PROGRESS_MESSAGE,
@@ -2135,6 +2129,40 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         self.assertEqual(provider.plans[0].date_end, date(2027, 2, 15))
         self.assertEqual(provider.plans[1].date_end, date(2027, 2, 21))
         self.assertEqual(self.store.search_count(NOW.date()), 2)
+
+    async def test_effective_criteria_read_only_does_not_persist_normalization(
+        self,
+    ) -> None:
+        service, _, _ = self.make_service(line_user_ids=("U-a",))
+        old_start = date(2026, 12, 10)
+        old_end = date(2026, 12, 17)
+        self.store.save_user_search_settings(
+            "line:U-a",
+            UserSearchSettings(
+                destination="KIX", date_start=old_start, date_end=old_end
+            ),
+            NOW,
+        )
+        shifted = service.effective_criteria(
+            line_recipient("U-a"),
+            today=NOW.date(),
+            persist_normalized=False,
+        )
+        self.assertEqual(shifted.date_start, date(2026, 12, 15))
+        self.assertEqual(shifted.date_end, date(2026, 12, 22))
+        stored = self.store.get_user_search_settings("line:U-a")
+        self.assertEqual(stored.date_start, old_start)
+        self.assertEqual(stored.date_end, old_end)
+        self.assertEqual(stored.destination, "KIX")
+
+        # Default behavior still persists normalized overrides (query/commands).
+        persisted = service.effective_criteria(
+            line_recipient("U-a"), today=NOW.date()
+        )
+        self.assertEqual(persisted.date_start, date(2026, 12, 15))
+        stored = self.store.get_user_search_settings("line:U-a")
+        self.assertEqual(stored.date_start, date(2026, 12, 15))
+        self.assertEqual(stored.date_end, date(2026, 12, 22))
 
     async def test_AC_A2b_long_date_range_persists_across_restart(
         self,
@@ -4345,7 +4373,7 @@ class CompatibilityAndCacheTests(ServiceTestsBase):
             )
             # Upgrading a legacy v3 database must default notify settings
             # to off for every registered recipient: no surprise pushes
-            # after migration and /notify remains usable on the old DB.
+            # after migration and the shared settings page can enable them.
             for key in ("line:U-legacy", "telegram:999"):
                 self.assertEqual(
                     reopened.get_notify_setting(key), UserNotifySettings()

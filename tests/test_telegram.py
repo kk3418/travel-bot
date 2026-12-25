@@ -33,36 +33,25 @@ from travelbot.bot.base import (
     TransportRouter,
     channel_key,
 )
-from travelbot.bot.commands import (
-    AIRLINES_USAGE_MESSAGE,
-    DATE_USAGE_MESSAGE,
-    DESTINATION_USAGE_MESSAGE,
-    INVALID_AIRLINE_MESSAGE,
-    NOTIFY_USAGE_MESSAGE,
-    QUERY_USAGE_MESSAGE,
-    RESET_USAGE_MESSAGE,
-)
+from travelbot.bot.commands import HELP_USAGE_MESSAGE, QUERY_USAGE_MESSAGE
 from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.bot.telegram import (
     TELEGRAM_MAX_TEXT_CHARS,
     HttpTelegramClient,
     TelegramApiError,
     TelegramPoller,
-    _add_calendar_months,
-    _telegram_calendar_keyboard,
     compose_telegram,
     message_payloads,
     normalize_update,
     offer_text,
 )
+from travelbot.bot.texts import LINE_HELP_MESSAGE
 from travelbot.models import (
     SearchOutcome,
     UserNotifySettings,
     UserSearchSettings,
 )
 from travelbot.service import (
-    AIRLINES_ADD_PROMPT,
-    AIRLINES_AT_LEAST_ONE_MESSAGE,
     GLOBAL_ERROR_MESSAGE,
     NO_PUSH_CONTENT_MESSAGE,
     QUERY_IN_PROGRESS_MESSAGE,
@@ -572,291 +561,248 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
             text=text,
         )
 
-    def _line_event(self, text: str = "", *, kind: str = "message") -> InboundEvent:
+    def _telegram_event_for(
+        self, chat_id: str, text: str = "", *, kind: str = "message"
+    ) -> InboundEvent:
         return InboundEvent(
-            recipient=Recipient(LINE_CHANNEL, "U-1"),
-            target=ReplyTarget("line-reply", channel=LINE_CHANNEL),
+            recipient=Recipient(TELEGRAM_CHANNEL, chat_id),
+            target=ReplyTarget(chat_id, channel=TELEGRAM_CHANNEL),
             kind=kind,
             text=text,
         )
 
-    async def test_AC1_telegram_english_setting_commands_match_line_semantics(
-        self,
-    ) -> None:
-        await self.service.handle_inbound(self._telegram_event("/destination kix"))
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").destination, "KIX"
-        )
-        self.assertIn("KIX", self.telegram.replies[-1][1].text)
-
-        await self.service.handle_inbound(self._telegram_event("/destination"))
-        self.assertIn("KIX", self.telegram.replies[-1][1].text)
-
-        await self.service.handle_inbound(
-            self._telegram_event("/airlines toggle ci")
-        )
-        settings = self.store.get_user_search_settings("telegram:123")
-        self.assertEqual(
-            settings.airlines, ("BR", "CX", "IT", "JL", "JX")
-        )
-        airlines_text = self.telegram.replies[-1][1].text
-        self.assertIn("目前航空公司：BR、CX、IT、JL、JX", airlines_text)
-        self.assertNotIn("CI", airlines_text)
-
-        await self.service.handle_inbound(self._telegram_event("/airlines"))
-        self.assertIn(
-            "目前航空公司：BR、CX、IT、JL、JX",
-            self.telegram.replies[-1][1].text,
+    def _callback_event(self, chat_id: str = "456") -> InboundEvent:
+        return InboundEvent(
+            recipient=Recipient(TELEGRAM_CHANNEL, chat_id),
+            target=ReplyTarget(chat_id, channel=TELEGRAM_CHANNEL),
+            kind="callback",
+            callback_query_id="cb-old",
+            callback_message_id=50,
+            callback_data="tgd:d:2027-02-08",
         )
 
-        await self.service.handle_inbound(
-            self._telegram_event("/dates 2027-02-08 2027-03-15")
-        )
-        settings = self.store.get_user_search_settings("telegram:123")
-        self.assertEqual(
-            (settings.date_start, settings.date_end),
-            (date(2027, 2, 8), date(2027, 3, 15)),
-        )
-        dates_text = self.telegram.replies[-1][1].text
-        self.assertEqual(
-            dates_text,
-            "已將出發日期設為 2027-02-08、回程日期設為 2027-03-15。",
-        )
-        self.assertNotIn("14 天", dates_text)
-        self.assertNotIn("最多", dates_text)
-
-        await self.service.handle_inbound(self._telegram_event("/dates"))
-        dates_prompt = self.telegram.replies[-1][1].text
-        self.assertIn("目前出發日期：2027-02-08", dates_prompt)
-        self.assertIn("回程日期：2027-03-15", dates_prompt)
-        self.assertNotIn("共 ", dates_prompt)
-        self.assertNotIn("14 天", dates_prompt)
-
-        await self.service.handle_inbound(self._telegram_event("/reset"))
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(),
-        )
-        reset_text = self.telegram.replies[-1][1].text
-        self.assertIn("FUK", reset_text)
-        self.assertIn("2026-12-15", reset_text)
-        self.assertIn("2026-12-22", reset_text)
-        self.assertIn("每日推播：已關閉", reset_text)
-        self.assertNotIn("天數", reset_text)
-        self.assertNotIn("6 天", reset_text)
-        self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(NOW.date()), 0)
-
-    async def test_AC1_group_command_suffix_is_accepted_for_telegram(self) -> None:
-        await self.service.handle_inbound(
-            self._telegram_event("/destination@mybot kix")
-        )
-        await self.service.handle_inbound(
-            self._telegram_event("/airlines@mybot toggle ci")
-        )
-        await self.service.handle_inbound(
-            self._telegram_event("/dates@mybot 2027-02-08 2027-03-01")
-        )
-        settings = self.store.get_user_search_settings("telegram:123")
-        self.assertEqual(settings.destination, "KIX")
-        self.assertEqual(
-            settings.airlines, ("BR", "CX", "IT", "JL", "JX")
-        )
-        self.assertEqual(
-            (settings.date_start, settings.date_end),
-            (date(2027, 2, 8), date(2027, 3, 1)),
-        )
-        await self.service.handle_inbound(
-            self._telegram_event("/notify@mybot 09:00")
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("telegram:123").daily_time,
-            "09:00",
-        )
-        await self.service.handle_inbound(
-            self._telegram_event("/notify@mybot")
-        )
-        self.assertEqual(
-            self.telegram.replies[-1][1].text,
-            "目前每日推播：開啟（每日 09:00）",
-        )
-        await self.service.handle_inbound(
-            self._telegram_event("/notify@mybot off")
-        )
-        self.assertEqual(
-            self.telegram.replies[-1][1].text, "已關閉每日推播。"
-        )
-        self.assertEqual(
-            self.store.get_notify_setting("telegram:123"),
-            UserNotifySettings(),
+    def _line_event(self, text: str = "", *, kind: str = "message", user_id: str = "U-1") -> InboundEvent:
+        return InboundEvent(
+            recipient=Recipient(LINE_CHANNEL, user_id),
+            target=ReplyTarget("line-reply", channel=LINE_CHANNEL, user_id=user_id),
+            kind=kind,
+            text=text,
         )
 
-    async def test_AC4_telegram_start_welcome_lists_english_commands_only(
-        self,
-    ) -> None:
-        await self.service.handle_inbound(self._telegram_event(kind="welcome"))
-        text = self.telegram.replies[-1][1].text
-        self.assertIn("歡迎", text)
-        self.assertIn("TPE ⇄ FUK", text)
-        for command in (
-            "/query",
-            "/destination",
-            "/airlines",
-            "/dates",
-            "/notify",
-            "/reset",
-        ):
-            self.assertIn(command, text)
-        self.assertIn("/notify [HH:MM|off]", text)
-        self.assertIn("24 小時制", text)
-        self.assertNotIn("/days", text)
-        self.assertIn("出發日", text)
-        self.assertIn("回程日", text)
-        self.assertNotIn("最多 14 天", text)
-        for chinese in ("/查詢", "/目的地", "/天數", "/日期", "/重設"):
-            self.assertNotIn(chinese, text)
+    @staticmethod
+    def _exchange(url: str) -> str:
+        return url.split("#token=", 1)[1]
 
-        await self.service.handle_inbound(self._line_event(kind="welcome"))
-        line_text = self.line.replies[-1][1].text
-        self.assertIn("歡迎", line_text)
-        self.assertIn("TPE ⇄ FUK", line_text)
-        self.assertIn("/query", line_text)
-        self.assertIn("/help", line_text)
-        self.assertIn("立即查詢", line_text)
-        self.assertIn("設定", line_text)
+    def _telegram_settings_button(self, message: Message) -> tuple[str, str]:
+        self.assertIsInstance(message, StatusMessage)
+        assert isinstance(message, StatusMessage)
+        markup = message.reply_markup
+        self.assertIsNotNone(markup)
+        assert markup is not None
+        rows = markup["inline_keyboard"]  # type: ignore[index]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(rows[0]), 1)
+        button = rows[0][0]
+        self.assertEqual(button["text"], "開啟設定")
+        self.assertTrue(
+            button["url"].startswith(
+                "https://line-settings.example.test/line/settings#token="
+            )
+        )
         for removed in (
             "/destination",
-            "/airlines",
             "/dates",
+            "/airlines",
             "/notify",
             "/reset",
-            "/days",
         ):
-            self.assertNotIn(removed, line_text)
-        for chinese in ("/查詢", "/目的地", "/天數", "/日期", "/重設"):
-            self.assertNotIn(chinese, line_text)
+            self.assertNotIn(removed, message.text)
+        return button["url"], self._exchange(button["url"])
 
-    async def test_AC5_telegram_malformed_commands_reply_with_english_usage_only(
+    async def test_AC10_telegram_help_and_start_have_inline_settings_buttons(
         self,
     ) -> None:
-        cases = (
-            ("/query 8", QUERY_USAGE_MESSAGE),
-            ("/reset 8", RESET_USAGE_MESSAGE),
-            ("/destination FUK extra", DESTINATION_USAGE_MESSAGE),
-            ("/airlines unknown", AIRLINES_USAGE_MESSAGE),
-            ("/airlines add CI", AIRLINES_USAGE_MESSAGE),
-            ("/airlines reset now", AIRLINES_USAGE_MESSAGE),
-            ("/airlines toggle", AIRLINES_USAGE_MESSAGE),
-            ("/airlines toggle C", INVALID_AIRLINE_MESSAGE),
-            ("/airlines toggle C1X", INVALID_AIRLINE_MESSAGE),
-            ("/dates 2027-02-08", DATE_USAGE_MESSAGE),
-            (
-                "/dates 2027-02-08 2027-03-01 extra",
-                DATE_USAGE_MESSAGE,
+        await self.service.handle_inbound(self._telegram_event("/help"))
+        self.assertEqual(len(self.telegram.replies), 1)
+        help_message = self.telegram.replies[-1][1]
+        help_url, help_short = self._telegram_settings_button(help_message)
+        assert isinstance(help_message, StatusMessage)
+        self.assertIn("/query", help_message.text)
+        exchanged = self.service.web_auth.exchange_short_token(
+            help_short, now=NOW
+        )
+        self.assertIsNotNone(exchanged)
+        long_token, expires_at = exchanged  # type: ignore[misc]
+        self.assertEqual(expires_at, NOW + timedelta(days=1))
+        self.assertEqual(
+            self.service.web_auth.authenticate_long_token(long_token, now=NOW),
+            "telegram:123",
+        )
+
+        await self.service.handle_inbound(self._telegram_event(kind="welcome"))
+        welcome_message = self.telegram.replies[-1][1]
+        welcome_url, welcome_short = self._telegram_settings_button(
+            welcome_message
+        )
+        assert isinstance(welcome_message, StatusMessage)
+        self.assertIn("/query", welcome_message.text)
+        self.assertIn("/help", welcome_message.text)
+        self.assertIn("歡迎", welcome_message.text)
+        self.assertNotEqual(help_url, welcome_url)
+        self.assertNotEqual(help_short, welcome_short)
+        welcome_exchanged = self.service.web_auth.exchange_short_token(
+            welcome_short, now=NOW
+        )
+        self.assertIsNotNone(welcome_exchanged)
+        welcome_long, _ = welcome_exchanged  # type: ignore[misc]
+        self.assertEqual(
+            self.service.web_auth.authenticate_long_token(
+                welcome_long, now=NOW
             ),
-            ("/dates 2027-2-8 2027-02-21", "日期格式需為 YYYY-MM-DD。"),
-            ("/notify 9:00", NOTIFY_USAGE_MESSAGE),
-            ("/notify 24:00", NOTIFY_USAGE_MESSAGE),
-            ("/notify on", NOTIFY_USAGE_MESSAGE),
-            ("/notify 09:00 extra", NOTIFY_USAGE_MESSAGE),
-            ("/notify off extra", NOTIFY_USAGE_MESSAGE),
+            "telegram:123",
         )
-        for text, expected in cases:
-            with self.subTest(text=text):
-                before = self.store.get_user_search_settings("telegram:123")
-                await self.service.handle_inbound(self._telegram_event(text))
-                self.assertEqual(self.telegram.replies[-1][1].text, expected)
-                self.assertEqual(
-                    self.store.get_user_search_settings("telegram:123"), before
-                )
-        self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(NOW.date()), 0)
-
-    async def test_AC_A6_dates_direct_command_accepts_over_14_days_and_rejects_invalid(
-        self,
-    ) -> None:
-        invalid_cases = (
-            ("/dates 2026-12-13 2026-12-20", "出發日不得早於今天。"),
-            ("/dates 2027-02-21 2027-02-08", "出發日不得晚於回程日。"),
-            ("/dates 2027-02-30 2027-03-01", "日期格式需為 YYYY-MM-DD。"),
-        )
-        for text, expected in invalid_cases:
-            with self.subTest(text=text):
-                before = self.store.get_user_search_settings("telegram:123")
-                await self.service.handle_inbound(self._telegram_event(text))
-                self.assertEqual(self.telegram.replies[-1][1].text, expected)
-                self.assertEqual(
-                    self.store.get_user_search_settings("telegram:123"), before
-                )
-        self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(NOW.date()), 0)
-
-        # 2027-02-08..2027-03-15 is 36 days inclusive, well over the old 14-day cap.
-        await self.service.handle_inbound(
-            self._telegram_event("/dates 2027-02-08 2027-03-15")
-        )
-        settings = self.store.get_user_search_settings("telegram:123")
-        self.assertEqual(
-            (settings.date_start, settings.date_end),
-            (date(2027, 2, 8), date(2027, 3, 15)),
-        )
-        reply_text = self.telegram.replies[-1][1].text
-        self.assertEqual(
-            reply_text,
-            "已將出發日期設為 2027-02-08、回程日期設為 2027-03-15。",
-        )
-        self.assertNotIn("14 天", reply_text)
-        self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(NOW.date()), 0)
-
-    async def test_AC2_AC3_cross_channel_command_vocabulary_is_silent(self) -> None:
-        for text in (
-            "/查詢",
-            "/目的地 FUK",
-            "/help",
-            "/days",
-            "/days 6",
-            "/foo",
-            "hello",
-        ):
-            await self.service.handle_inbound(self._telegram_event(text))
-        self.assertEqual(self.telegram.replies, [])
-
-        for text in (
-            "/查詢",
-            "/目的地 FUK",
-            "/start",
-            "/days",
-            "/days 6",
-            "/foo",
-        ):
-            await self.service.handle_inbound(self._line_event(text))
-        self.assertEqual(self.line.replies, [])
-
         self.assertEqual(
             self.store.get_user_search_settings("telegram:123"),
             UserSearchSettings(),
         )
+        self.assertEqual(self.store.list_recipients(), (("telegram", "123"),))
+
+    async def test_AC11_telegram_settings_url_and_short_token_binding(self) -> None:
+        url = self.service.telegram_settings_url("777")
+        short = self._exchange(url)
+        exchanged = self.service.web_auth.exchange_short_token(short, now=NOW)
+        self.assertIsNotNone(exchanged)
+        long_token, expires_at = exchanged  # type: ignore[misc]
+        self.assertEqual(expires_at, NOW + timedelta(days=1))
         self.assertEqual(
-            self.store.get_user_search_settings("line:U-1"),
+            self.service.web_auth.authenticate_long_token(long_token, now=NOW),
+            "telegram:777",
+        )
+        self.assertIsNone(
+            self.service.web_auth.authenticate_long_token(
+                long_token, now=expires_at
+            )
+        )
+
+    async def test_AC11_telegram_help_extra_returns_usage_error_no_button(
+        self,
+    ) -> None:
+        await self.service.handle_inbound(
+            self._telegram_event("/help extra")
+        )
+        self.assertEqual(len(self.telegram.replies), 1)
+        reply = self.telegram.replies[-1][1]
+        self.assertIsInstance(reply, StatusMessage)
+        assert isinstance(reply, StatusMessage)
+        self.assertEqual(reply.text, HELP_USAGE_MESSAGE)
+        self.assertIsNone(reply.reply_markup)
+        self.assertIsNone(reply.line_help_uri)
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(NOW.date()), 0)
+
+    async def test_AC12_removed_telegram_commands_are_silent_and_do_not_register(
+        self,
+    ) -> None:
+        removed_texts = (
+            "/destination",
+            "/destination kix",
+            "/destination@mybot kix",
+            "/dates",
+            "/dates 2027-02-08 2027-02-15",
+            "/dates@mybot 2027-02-08 2027-02-15",
+            "/airlines",
+            "/airlines toggle ci",
+            "/airlines add",
+            "/airlines reset",
+            "/airlines@mybot toggle ci",
+            "/notify",
+            "/notify 09:00",
+            "/notify off",
+            "/notify@mybot 09:00",
+            "/reset",
+            "/reset 8",
+            "/reset@mybot",
+            "2027-02-08",
+            "2027-02-15",
+        )
+        for text in removed_texts:
+            with self.subTest(text=text):
+                await self.service.handle_inbound(
+                    self._telegram_event_for("456", text)
+                )
+        self.assertEqual(self.telegram.replies, [])
+        self.assertEqual(self.telegram.pushes, [])
+        self.assertEqual(self.store.list_recipients(), ())
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:456"),
             UserSearchSettings(),
+        )
+        self.assertFalse(
+            self.store.get_notify_setting("telegram:456").enabled
         )
         self.assertEqual(self.provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
 
-    async def test_AC_ADD6_line_help_returns_settings_link_and_old_commands_are_ignored(
+    async def test_AC12_old_telegram_callbacks_answer_only_and_never_register(
         self,
     ) -> None:
-        await self.service.handle_inbound(self._line_event("/destination kix"))
-        self.assertEqual(self.line.replies, [])
+        await self.service.handle_inbound(self._callback_event("456"))
+        self.assertEqual(self.telegram.callback_answers, ["cb-old"])
+        self.assertEqual(self.telegram.replies, [])
+        self.assertEqual(self.telegram.pushes, [])
+        self.assertEqual(self.store.list_recipients(), ())
         self.assertEqual(
-            self.store.get_user_search_settings("line:U-1"),
+            self.store.get_user_search_settings("telegram:456"),
             UserSearchSettings(),
         )
+        self.assertEqual(self.telegram.markup_edits, [])
+
+        # A failed callback answer logs a warning and still never mutates state.
+        self.telegram.fail_callback_answer_at = 2
+        with self.assertLogs("travelbot.service", level="WARNING") as logs:
+            await self.service.handle_inbound(self._callback_event("456"))
+        self.assertTrue(
+            any("Telegram callback answer failed." in line for line in logs.output)
+        )
+        self.assertEqual(self.store.list_recipients(), ())
+        self.assertEqual(self.telegram.replies, [])
+
+        # A normal message still registers and no pending setting exists.
+        await self.service.handle_inbound(
+            self._telegram_event_for("456", "hello")
+        )
+        self.assertEqual(self.store.list_recipients(), (("telegram", "456"),))
+        await self.service.handle_inbound(
+            self._telegram_event_for("456", "2027-02-08")
+        )
+        self.assertEqual(self.telegram.replies, [])
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:456"),
+            UserSearchSettings(),
+        )
+
+    async def test_AC13_line_help_returns_settings_link_and_old_commands_are_ignored(
+        self,
+    ) -> None:
+        await self.service.handle_inbound(
+            self._line_event("/destination kix", user_id="U-old")
+        )
+        await self.service.handle_inbound(
+            self._line_event("/reset", user_id="U-old")
+        )
+        self.assertEqual(self.line.replies, [])
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-old"),
+            UserSearchSettings(),
+        )
+        self.assertEqual(self.store.list_recipients(), ())
+
         await self.service.handle_inbound(self._line_event("/help"))
         self.assertEqual(len(self.line.replies), 1)
         reply = self.line.replies[-1][1]
         self.assertIsInstance(reply, StatusMessage)
+        assert isinstance(reply, StatusMessage)
+        self.assertEqual(reply.text, LINE_HELP_MESSAGE)
         self.assertTrue(
             reply.line_help_uri.startswith(
                 "https://line-settings.example.test/line/settings#token="
@@ -869,7 +815,10 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
             "uri",
         )
         self.assertEqual(
-            payload["quickReply"]["items"][0]["action"]["text"], "/query"
+            payload["quickReply"]["items"],
+            expected_line_quick_reply_items(
+                payload["quickReply"]["items"][1]["action"]["uri"]
+            ),
         )
 
     async def test_AC2_AC3_private_start_and_message_register_recipient(
@@ -1050,1654 +999,6 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(messages[0], StatusMessage)
         self.assertEqual(messages[0].text, NO_PUSH_CONTENT_MESSAGE)  # type: ignore[union-attr]
         self.assertNotIn("⚠️", messages[0].text)  # type: ignore[union-attr]
-
-
-class TelegramInteractiveSettingTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.settings = make_settings(
-            Path(self.temp_dir.name),
-            telegram_bot_token="test-token",
-        )
-        self.clock = datetime(2027, 1, 1, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
-        self.store = NotificationStore(":memory:")
-        self.provider = FakeFlightProvider(
-            (make_date_result(date(2027, 2, 8), offers=(make_offer(),)),)
-        )
-        self.line = FakeLineClient()
-        self.telegram = FakeTelegramClient()
-        router = TransportRouter(
-            {LINE_CHANNEL: self.line, TELEGRAM_CHANNEL: self.telegram}
-        )
-        self.service = TravelBotService(
-            self.settings,
-            self.provider,
-            router,
-            self.store,
-            clock=lambda: self.clock,
-        )
-
-    def tearDown(self) -> None:
-        self.store.close()
-        self.temp_dir.cleanup()
-
-    def _tg_event(
-        self, text: str = "", *, kind: str = "message", chat_id: str = "123"
-    ) -> InboundEvent:
-        return InboundEvent(
-            recipient=Recipient(TELEGRAM_CHANNEL, chat_id),
-            target=ReplyTarget(chat_id, channel=TELEGRAM_CHANNEL),
-            kind=kind,
-            text=text,
-        )
-
-    def _line_event(self, text: str = "", *, kind: str = "message") -> InboundEvent:
-        return InboundEvent(
-            recipient=Recipient(LINE_CHANNEL, "U-1"),
-            target=ReplyTarget("line-reply", channel=LINE_CHANNEL),
-            kind=kind,
-            text=text,
-        )
-
-    def _last_telegram_message(self):
-        return self.telegram.replies[-1][1]
-
-    def _keyboard_dates(self, message) -> list[str]:
-        payload = message_payloads((message,))[0]
-        markup = payload["reply_markup"]
-        self.assertNotIn("inline_keyboard", markup)
-        return [
-            button["text"]
-            for row in markup["keyboard"]  # type: ignore[index]
-            for button in row
-        ]
-
-    def _callback_event(
-        self,
-        data: str,
-        *,
-        callback_id: str = "cb-1",
-        message_id: int = 50,
-        chat_id: str = "123",
-    ) -> InboundEvent:
-        return InboundEvent(
-            recipient=Recipient(TELEGRAM_CHANNEL, chat_id),
-            target=ReplyTarget(chat_id, channel=TELEGRAM_CHANNEL),
-            kind="callback",
-            callback_query_id=callback_id,
-            callback_message_id=message_id,
-            callback_data=data,
-        )
-
-    def _calendar_rows(self, message) -> list[list[dict[str, str]]]:
-        payload = message_payloads((message,))[0]
-        markup = payload["reply_markup"]
-        self.assertEqual(set(markup), {"inline_keyboard"})
-        self.assertNotIn("keyboard", markup)
-        return markup["inline_keyboard"]
-
-    def _calendar_day_buttons(
-        self, rows: list[list[dict[str, str]]]
-    ) -> dict[str, dict[str, str]]:
-        return {
-            button["text"]: button
-            for row in rows[2:]
-            for button in row
-            if button["text"].isdigit()
-        }
-
-    async def test_AC5_bare_destination_prompts_force_reply_then_applies_next_message(
-        self,
-    ) -> None:
-        before = self.store.get_user_search_settings("telegram:123")
-        await self.service.handle_inbound(self._tg_event("/destination"))
-        message = self._last_telegram_message()
-        payload = message_payloads((message,))[0]
-        self.assertIsInstance(message, StatusMessage)
-        self.assertIn("FUK", message.text)
-        self.assertIn("TPE", message.text)
-        self.assertIn("3 碼 IATA", message.text)
-        self.assertTrue(payload["reply_markup"]["force_reply"])
-        self.assertIn(
-            "3碼IATA", payload["reply_markup"]["input_field_placeholder"]
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"), before
-        )
-
-        await self.service.handle_inbound(self._tg_event("kix"))
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").destination,
-            "KIX",
-        )
-        self.assertEqual(
-            self._last_telegram_message().text,
-            "已將旅遊目的地設為 KIX（TPE ⇄ KIX）。",
-        )
-        self.assertNotIn(
-            "reply_markup",
-            message_payloads((self._last_telegram_message(),))[0],
-        )
-        reply_count = len(self.telegram.replies)
-        await self.service.handle_inbound(self._tg_event("nrt"))
-        self.assertEqual(len(self.telegram.replies), reply_count)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").destination,
-            "KIX",
-        )
-        self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(self.clock.date()), 0)
-
-    async def test_AC5_AC11_invalid_destination_clears_pending_without_changes(
-        self,
-    ) -> None:
-        for raw, expected in (
-            ("XX", "目的地需為 3 碼 IATA 機場代碼。"),
-            ("TPE", "目的地不得與出發地相同（TPE）。"),
-        ):
-            with self.subTest(raw=raw):
-                await self.service.handle_inbound(self._tg_event("/destination"))
-                await self.service.handle_inbound(self._tg_event(raw))
-                self.assertEqual(self._last_telegram_message().text, expected)
-                self.assertEqual(
-                    self.store.get_user_search_settings("telegram:123"),
-                    UserSearchSettings(),
-                )
-                reply_count = len(self.telegram.replies)
-                await self.service.handle_inbound(self._tg_event("KIX"))
-                self.assertEqual(len(self.telegram.replies), reply_count)
-                self.assertEqual(
-                    self.store.get_user_search_settings("telegram:123"),
-                    UserSearchSettings(),
-                )
-        self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(self.clock.date()), 0)
-
-    async def test_AC1_AC2_bare_dates_calendar_layout_and_navigation(
-        self,
-    ) -> None:
-        await self.service.handle_inbound(self._tg_event("/dates"))
-        message = self._last_telegram_message()
-        self.assertIsInstance(message, StatusMessage)
-        self.assertIn("請選擇或回覆出發日期（YYYY-MM-DD）。", message.text)
-        rows = self._calendar_rows(message)
-        self.assertEqual(
-            [button["text"] for button in rows[0]],
-            ["◀", "2027年1月", "▶"],
-        )
-        self.assertEqual(
-            [button["text"] for button in rows[1]],
-            ["日", "一", "二", "三", "四", "五", "六"],
-        )
-        self.assertEqual(
-            [button["text"] for button in rows[2]],
-            ["·", "·", "·", "·", "·", "1", "2"],
-        )
-        self.assertEqual(len(rows), 8)
-        self.assertLessEqual(len(rows), 8)
-        self.assertEqual(len(rows[0]), 3)
-        for row in rows[1:]:
-            self.assertEqual(len(row), 7)
-        days = self._calendar_day_buttons(rows)
-        self.assertEqual(sorted(int(day) for day in days), list(range(1, 32)))
-        for day in range(1, 32):
-            self.assertEqual(
-                days[str(day)]["callback_data"],
-                f"tgd:d:2027-01-{day:02d}",
-            )
-        for row in rows:
-            for button in row:
-                self.assertLessEqual(
-                    len(button["callback_data"].encode("utf-8")), 64
-                )
-        self.assertEqual(
-            self.service._pending_telegram_settings["telegram:123"].action,
-            "dates_start",
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(),
-        )
-
-        replies_before = len(self.telegram.replies)
-        await self.service.handle_inbound(
-            self._callback_event("tgd:n:2027-02", callback_id="cb-nav")
-        )
-        self.assertEqual(self.telegram.callback_answers, ["cb-nav"])
-        self.assertEqual(len(self.telegram.replies), replies_before)
-        self.assertEqual(len(self.telegram.markup_edits), 1)
-        chat_id, message_id, markup = self.telegram.markup_edits[-1]
-        self.assertEqual((chat_id, message_id), ("123", 50))
-        edited_rows = markup["inline_keyboard"]
-        self.assertEqual(
-            [button["text"] for button in edited_rows[0]],
-            ["◀", "2027年2月", "▶"],
-        )
-        self.assertEqual(
-            sorted(
-                int(day)
-                for day in self._calendar_day_buttons(edited_rows)
-            ),
-            list(range(1, 29)),
-        )
-        self.assertEqual(
-            self.service._pending_telegram_settings["telegram:123"].action,
-            "dates_start",
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(),
-        )
-
-        # Navigation before the minimum or after the maximum month is ignored.
-        await self.service.handle_inbound(
-            self._callback_event("tgd:n:2026-12", callback_id="cb-before")
-        )
-        self.assertEqual(len(self.telegram.markup_edits), 1)
-        await self.service.handle_inbound(
-            self._callback_event("tgd:n:2028-01", callback_id="cb-max")
-        )
-        self.assertEqual(len(self.telegram.markup_edits), 2)
-        self.assertEqual(
-            [
-                button["text"]
-                for button in self.telegram.markup_edits[-1][2][
-                    "inline_keyboard"
-                ][0]
-            ],
-            ["◀", "2028年1月", "▶"],
-        )
-        await self.service.handle_inbound(
-            self._callback_event("tgd:n:2028-02", callback_id="cb-after")
-        )
-        self.assertEqual(len(self.telegram.markup_edits), 2)
-
-        # Noop, unknown and malformed callback data are answered then ignored.
-        for callback_id, data in (
-            ("cb-noop", "tgd:x"),
-            ("cb-unknown", "tgd:z"),
-            ("cb-bad-month", "tgd:n:2027-13"),
-            ("cb-bad-day", "tgd:d:2027-02-30"),
-        ):
-            await self.service.handle_inbound(
-                self._callback_event(data, callback_id=callback_id)
-            )
-            self.assertEqual(
-                self.telegram.callback_answer_requests[-1], callback_id
-            )
-            self.assertEqual(len(self.telegram.markup_edits), 2)
-            self.assertEqual(len(self.telegram.replies), replies_before)
-        self.assertEqual(
-            self.service._pending_telegram_settings["telegram:123"].action,
-            "dates_start",
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(),
-        )
-        self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(self.clock.date()), 0)
-
-    def test_AC2_calendar_month_math_weekday_alignment_and_range_boundaries(
-        self,
-    ) -> None:
-        self.assertEqual(
-            _add_calendar_months(date(2026, 12, 22), 12),
-            date(2027, 12, 22),
-        )
-        self.assertEqual(
-            _add_calendar_months(date(2027, 1, 31), 12),
-            date(2028, 1, 31),
-        )
-        self.assertEqual(
-            _add_calendar_months(date(2027, 8, 31), 12),
-            date(2028, 8, 31),
-        )
-        self.assertEqual(
-            _add_calendar_months(date(2028, 2, 29), 12),
-            date(2029, 2, 28),
-        )
-
-        january = _telegram_calendar_keyboard(
-            date(2027, 1, 31), date(2027, 1, 1)
-        )["inline_keyboard"]
-        january_days = self._calendar_day_buttons(january)
-        self.assertEqual(january_days["30"]["callback_data"], "tgd:x")
-        self.assertEqual(
-            january_days["31"]["callback_data"], "tgd:d:2027-01-31"
-        )
-
-        february_2028 = _telegram_calendar_keyboard(
-            date(2028, 2, 29), date(2028, 2, 1)
-        )["inline_keyboard"]
-        february_2028_days = self._calendar_day_buttons(february_2028)
-        self.assertEqual(february_2028_days["28"]["callback_data"], "tgd:x")
-        self.assertEqual(
-            february_2028_days["29"]["callback_data"],
-            "tgd:d:2028-02-29",
-        )
-
-        february_2029 = _telegram_calendar_keyboard(
-            date(2028, 2, 29), date(2029, 2, 1)
-        )["inline_keyboard"]
-        february_2029_days = self._calendar_day_buttons(february_2029)
-        self.assertEqual(
-            sorted(int(day) for day in february_2029_days), list(range(1, 29))
-        )
-        self.assertEqual(
-            february_2029_days["28"]["callback_data"],
-            "tgd:d:2029-02-28",
-        )
-        march_2029 = _telegram_calendar_keyboard(
-            date(2028, 2, 29), date(2029, 3, 1)
-        )["inline_keyboard"]
-        for button in self._calendar_day_buttons(march_2029).values():
-            self.assertEqual(button["callback_data"], "tgd:x")
-
-    async def test_AC2_calendar_boundaries_in_callback_flow(self) -> None:
-        self.clock = datetime(2028, 2, 29, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
-        await self.service.handle_inbound(self._tg_event("/dates"))
-        february_2028 = self._calendar_day_buttons(
-            self._calendar_rows(self._last_telegram_message())
-        )
-        self.assertEqual(february_2028["28"]["callback_data"], "tgd:x")
-        self.assertEqual(
-            february_2028["29"]["callback_data"], "tgd:d:2028-02-29"
-        )
-        # Out-of-range start dates are rejected even when forged by callback.
-        await self.service.handle_inbound(
-            self._callback_event("tgd:d:2028-02-28", callback_id="cb-past")
-        )
-        await self.service.handle_inbound(
-            self._callback_event("tgd:d:2029-03-01", callback_id="cb-future")
-        )
-        self.assertEqual(len(self.telegram.replies), 1)
-        self.assertEqual(len(self.telegram.markup_edits), 0)
-        self.assertEqual(
-            self.service._pending_telegram_settings["telegram:123"].action,
-            "dates_start",
-        )
-        # Max selectable date is today + 12 calendar months, clamped to Feb 28.
-        await self.service.handle_inbound(
-            self._callback_event("tgd:d:2029-02-28", callback_id="cb-max")
-        )
-        self.assertEqual(len(self.telegram.replies), 2)
-        self.assertEqual(
-            self.service._pending_telegram_settings["telegram:123"].action,
-            "dates_end",
-        )
-        self.assertEqual(
-            self.service._pending_telegram_settings["telegram:123"].date_start,
-            date(2029, 2, 28),
-        )
-        self.assertIn(
-            "出發日期：2029-02-28。", self._last_telegram_message().text
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(),
-        )
-
-    async def test_AC3_AC4_calendar_selection_manual_input_and_stale_callbacks(
-        self,
-    ) -> None:
-        await self.service.handle_inbound(self._tg_event("/dates"))
-        await self.service.handle_inbound(
-            self._callback_event(
-                "tgd:d:2027-02-08", callback_id="cb-pick", message_id=77
-            )
-        )
-        self.assertEqual(self.telegram.callback_answers, ["cb-pick"])
-        self.assertEqual(
-            self.telegram.markup_edits[-1],
-            ("123", 77, {"inline_keyboard": []}),
-        )
-        end_message = self._last_telegram_message()
-        self.assertEqual(
-            end_message.text,
-            "出發日期：2027-02-08。\n請選擇或回覆回程日期（YYYY-MM-DD）。",
-        )
-        self.assertEqual(
-            self._keyboard_dates(end_message),
-            [
-                (date(2027, 2, 8) + timedelta(days=offset)).isoformat()
-                for offset in range(14)
-            ],
-        )
-        pending = self.service._pending_telegram_settings["telegram:123"]
-        self.assertEqual(pending.action, "dates_end")
-        self.assertEqual(pending.date_start, date(2027, 2, 8))
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(),
-        )
-
-        # Duplicate/old callbacks during the end-date stage only answer.
-        replies_before = len(self.telegram.replies)
-        edits_before = len(self.telegram.markup_edits)
-        await self.service.handle_inbound(
-            self._callback_event("tgd:d:2027-02-09", callback_id="cb-dup")
-        )
-        await self.service.handle_inbound(
-            self._callback_event("tgd:n:2027-02", callback_id="cb-nav-stale")
-        )
-        self.assertEqual(
-            self.telegram.callback_answers, ["cb-pick", "cb-dup", "cb-nav-stale"]
-        )
-        self.assertEqual(len(self.telegram.replies), replies_before)
-        self.assertEqual(len(self.telegram.markup_edits), edits_before)
-        self.assertEqual(
-            self.service._pending_telegram_settings["telegram:123"].action,
-            "dates_end",
-        )
-
-        # Manual end date beyond 14 days still works after callback selection.
-        await self.service.handle_inbound(self._tg_event("2027-03-15"))
-        saved = UserSearchSettings(
-            date_start=date(2027, 2, 8), date_end=date(2027, 3, 15)
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"), saved
-        )
-        success = self._last_telegram_message()
-        self.assertEqual(
-            success.text,
-            "已將出發日期設為 2027-02-08、回程日期設為 2027-03-15。",
-        )
-        self.assertEqual(success.reply_markup, {"remove_keyboard": True})
-        self.assertNotIn("telegram:123", self.service._pending_telegram_settings)
-
-        # Stale callback after completion only answers.
-        replies_before = len(self.telegram.replies)
-        await self.service.handle_inbound(
-            self._callback_event("tgd:d:2027-02-10", callback_id="cb-done")
-        )
-        self.assertEqual(self.telegram.callback_answer_requests[-1], "cb-done")
-        self.assertEqual(len(self.telegram.replies), replies_before)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"), saved
-        )
-
-        # Manual departure input works while the inline calendar is showing.
-        self.store.clear_user_search_settings("telegram:123")
-        await self.service.handle_inbound(self._tg_event("/dates"))
-        await self.service.handle_inbound(self._tg_event("2027-04-01"))
-        manual_end = self._last_telegram_message()
-        self.assertIn("出發日期：2027-04-01。", manual_end.text)
-        self.assertEqual(
-            self._keyboard_dates(manual_end)[0], "2027-04-01"
-        )
-        self.assertEqual(
-            self._keyboard_dates(manual_end)[-1], "2027-04-14"
-        )
-        self.assertEqual(
-            self.service._pending_telegram_settings["telegram:123"].date_start,
-            date(2027, 4, 1),
-        )
-        replies_before = len(self.telegram.replies)
-        edits_before = len(self.telegram.markup_edits)
-        await self.service.handle_inbound(
-            self._callback_event("tgd:d:2027-04-02", callback_id="cb-old-cal")
-        )
-        self.assertEqual(
-            self.telegram.callback_answer_requests[-1], "cb-old-cal"
-        )
-        self.assertEqual(len(self.telegram.replies), replies_before)
-        self.assertEqual(len(self.telegram.markup_edits), edits_before)
-        self.assertEqual(
-            self.service._pending_telegram_settings["telegram:123"].date_start,
-            date(2027, 4, 1),
-        )
-        await self.service.handle_inbound(self._tg_event("2027-05-15"))
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(
-                date_start=date(2027, 4, 1), date_end=date(2027, 5, 15)
-            ),
-        )
-
-        # Invalid manual departure input still returns the existing error,
-        # clears pending, and ignores stale calendar callbacks.
-        self.store.clear_user_search_settings("telegram:123")
-        await self.service.handle_inbound(self._tg_event("/dates"))
-        await self.service.handle_inbound(self._tg_event("2026-12-31"))
-        error = self._last_telegram_message()
-        self.assertEqual(error.text, "出發日不得早於今天。")
-        self.assertEqual(error.reply_markup, {"remove_keyboard": True})
-        self.assertNotIn("telegram:123", self.service._pending_telegram_settings)
-        replies_before = len(self.telegram.replies)
-        await self.service.handle_inbound(
-            self._callback_event("tgd:d:2027-02-08", callback_id="cb-cancelled")
-        )
-        self.assertEqual(
-            self.telegram.callback_answer_requests[-1], "cb-cancelled"
-        )
-        self.assertEqual(len(self.telegram.replies), replies_before)
-        await self.service.handle_inbound(self._tg_event("2027-02-08"))
-        self.assertEqual(len(self.telegram.replies), replies_before)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(),
-        )
-        self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(self.clock.date()), 0)
-
-    async def test_AC5_callback_failures_are_logged_and_do_not_block_flow(
-        self,
-    ) -> None:
-        await self.service.handle_inbound(self._tg_event("/dates"))
-        self.telegram.fail_callback_answer_at = 1
-        with self.assertLogs("travelbot.service", level="WARNING") as logs:
-            await self.service.handle_inbound(
-                self._callback_event("tgd:n:2027-02", callback_id="cb-answer-fail")
-            )
-        self.assertTrue(
-            any("Telegram callback answer failed." in line for line in logs.output)
-        )
-        self.assertEqual(self.telegram.callback_answers, [])
-        self.assertEqual(len(self.telegram.markup_edits), 1)
-        self.assertEqual(
-            self.service._pending_telegram_settings["telegram:123"].action,
-            "dates_start",
-        )
-
-        await self.service.handle_inbound(
-            self._callback_event("tgd:n:2027-03", callback_id="cb-ok")
-        )
-        self.assertEqual(self.telegram.callback_answers, ["cb-ok"])
-        self.assertEqual(
-            [button["text"] for button in self.telegram.markup_edits[-1][2][
-                "inline_keyboard"
-            ][0]],
-            ["◀", "2027年3月", "▶"],
-        )
-
-        self.telegram.fail_markup_edit_at = len(self.telegram.markup_edits) + 1
-        with self.assertLogs("travelbot.service", level="WARNING") as logs:
-            await self.service.handle_inbound(
-                self._callback_event(
-                    "tgd:d:2027-03-01",
-                    callback_id="cb-edit-fail",
-                    message_id=88,
-                )
-            )
-        self.assertTrue(
-            any(
-                "Telegram calendar keyboard update failed." in line
-                for line in logs.output
-            )
-        )
-        self.assertEqual(
-            self.telegram.callback_answers, ["cb-ok", "cb-edit-fail"]
-        )
-        end_message = self._last_telegram_message()
-        self.assertIn("出發日期：2027-03-01。", end_message.text)
-        self.assertEqual(
-            self.service._pending_telegram_settings["telegram:123"].action,
-            "dates_end",
-        )
-        await self.service.handle_inbound(self._tg_event("2027-03-10"))
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(
-                date_start=date(2027, 3, 1), date_end=date(2027, 3, 10)
-            ),
-        )
-        replies_before = len(self.telegram.replies)
-        edits_before = len(self.telegram.markup_edits)
-        await self.service.handle_inbound(
-            self._callback_event("tgd:d:2027-03-02", callback_id="cb-no-pending")
-        )
-        self.assertEqual(
-            self.telegram.callback_answer_requests[-1], "cb-no-pending"
-        )
-        self.assertEqual(len(self.telegram.replies), replies_before)
-        self.assertEqual(len(self.telegram.markup_edits), edits_before)
-
-    async def test_AC3_AC5_concurrent_navigation_and_selection_serialize(
-        self,
-    ) -> None:
-        class GatedEditTelegramClient(FakeTelegramClient):
-            def __init__(self) -> None:
-                super().__init__()
-                self.first_edit_started = asyncio.Event()
-                self.release_first_edit = asyncio.Event()
-                self.edit_calls = 0
-
-            async def edit_message_reply_markup(
-                self,
-                chat_id: str,
-                message_id: int,
-                reply_markup: dict[str, object],
-            ) -> None:
-                self.edit_calls += 1
-                if self.edit_calls == 1:
-                    self.first_edit_started.set()
-                    await self.release_first_edit.wait()
-                await super().edit_message_reply_markup(
-                    chat_id, message_id, reply_markup
-                )
-
-        gated = GatedEditTelegramClient()
-        service = TravelBotService(
-            self.settings,
-            self.provider,
-            TransportRouter({TELEGRAM_CHANNEL: gated}),
-            self.store,
-            clock=lambda: self.clock,
-        )
-        await service.handle_inbound(self._tg_event("/dates"))
-        nav_task = asyncio.create_task(
-            service.handle_inbound(
-                self._callback_event(
-                    "tgd:n:2027-02", callback_id="cb-nav", message_id=70
-                )
-            )
-        )
-        await asyncio.wait_for(gated.first_edit_started.wait(), timeout=1)
-        select_task = asyncio.create_task(
-            service.handle_inbound(
-                self._callback_event(
-                    "tgd:d:2027-02-08", callback_id="cb-select", message_id=70
-                )
-            )
-        )
-        for _ in range(10):
-            await asyncio.sleep(0)
-        self.assertEqual(gated.edit_calls, 1)
-        self.assertEqual(gated.markup_edits, [])
-        self.assertEqual(
-            service._pending_telegram_settings["telegram:123"].action,
-            "dates_start",
-        )
-        self.assertEqual(len(gated.reply_requests), 1)
-        gated.release_first_edit.set()
-        await asyncio.wait_for(
-            asyncio.gather(nav_task, select_task), timeout=1
-        )
-        self.assertEqual(len(gated.markup_edits), 2)
-        self.assertEqual(
-            [button["text"] for button in gated.markup_edits[0][2][
-                "inline_keyboard"
-            ][0]],
-            ["◀", "2027年2月", "▶"],
-        )
-        self.assertEqual(
-            gated.markup_edits[-1],
-            ("123", 70, {"inline_keyboard": []}),
-        )
-        self.assertEqual(
-            service._pending_telegram_settings["telegram:123"].action,
-            "dates_end",
-        )
-        self.assertEqual(len(gated.reply_requests), 2)
-        self.assertIn("出發日期：2027-02-08。", gated.reply_requests[-1][1][0].text)
-
-    async def test_AC_A6_bare_dates_uses_date_keyboards_and_two_step_input(self) -> None:
-        await self.service.handle_inbound(self._tg_event("/dates"))
-        first = self._last_telegram_message()
-        self.assertIsInstance(first, StatusMessage)
-        self.assertIn("目前出發日期：2027-01-02", first.text)
-        self.assertIn("回程日期：2027-01-09", first.text)
-        self.assertIn("YYYY-MM-DD", first.text)
-        self.assertNotIn("最多 14 天", first.text)
-        self.assertNotIn("共 ", first.text)
-        payload = message_payloads((first,))[0]
-        markup = payload["reply_markup"]
-        self.assertEqual(set(markup), {"inline_keyboard"})
-        self.assertNotIn("keyboard", markup)
-        calendar_rows = markup["inline_keyboard"]
-        self.assertEqual(
-            [button["text"] for button in calendar_rows[0]],
-            ["◀", "2027年1月", "▶"],
-        )
-        self.assertEqual(
-            [button["text"] for button in calendar_rows[1]],
-            ["日", "一", "二", "三", "四", "五", "六"],
-        )
-        day_buttons = {
-            button["text"]: button
-            for row in calendar_rows[2:]
-            for button in row
-            if button["text"].isdigit()
-        }
-        self.assertEqual(sorted(int(day) for day in day_buttons), list(range(1, 32)))
-        self.assertEqual(
-            day_buttons["1"]["callback_data"], "tgd:d:2027-01-01"
-        )
-        self.assertEqual(
-            day_buttons["31"]["callback_data"], "tgd:d:2027-01-31"
-        )
-        for row in calendar_rows:
-            self.assertEqual(len(row), 7 if row is not calendar_rows[0] else 3)
-            for button in row:
-                self.assertLessEqual(len(button["callback_data"].encode("utf-8")), 64)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(),
-        )
-
-        await self.service.handle_inbound(self._tg_event("2027-02-08"))
-        second = self._last_telegram_message()
-        self.assertIn("出發日期：2027-02-08", second.text)
-        self.assertIn("回程日期", second.text)
-        self.assertIn("YYYY-MM-DD", second.text)
-        self.assertNotIn("最多 14 天", second.text)
-        self.assertEqual(
-            self._keyboard_dates(second),
-            [
-                (date(2027, 2, 8) + timedelta(days=offset)).isoformat()
-                for offset in range(14)
-            ],
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(),
-        )
-
-        await self.service.handle_inbound(self._tg_event("2027-02-21"))
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(
-                date_start=date(2027, 2, 8), date_end=date(2027, 2, 21)
-            ),
-        )
-        self.assertEqual(
-            self._last_telegram_message().text,
-            "已將出發日期設為 2027-02-08、回程日期設為 2027-02-21。",
-        )
-        self.assertEqual(
-            message_payloads((self._last_telegram_message(),))[0][
-                "reply_markup"
-            ],
-            {"remove_keyboard": True},
-        )
-        reply_count = len(self.telegram.replies)
-        await self.service.handle_inbound(self._tg_event("2027-03-01"))
-        self.assertEqual(len(self.telegram.replies), reply_count)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").date_start,
-            date(2027, 2, 8),
-        )
-
-    async def test_AC_A6_dates_manual_input_accepts_over_14_days_beyond_buttons(
-        self,
-    ) -> None:
-        await self.service.handle_inbound(self._tg_event("/dates"))
-        await self.service.handle_inbound(self._tg_event("2027-02-08"))
-        # The quick keyboard for start 2027-02-08 only covers 02-08..02-21.
-        buttons = self._keyboard_dates(self._last_telegram_message())
-        self.assertEqual(buttons[0], "2027-02-08")
-        self.assertEqual(buttons[-1], "2027-02-21")
-        # Manual return date 2027-03-15 is outside the button range and
-        # 36 days inclusive (> old 14-day cap).
-        await self.service.handle_inbound(self._tg_event("2027-03-15"))
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(
-                date_start=date(2027, 2, 8), date_end=date(2027, 3, 15)
-            ),
-        )
-        saved_message = self._last_telegram_message()
-        self.assertEqual(
-            saved_message.text,
-            "已將出發日期設為 2027-02-08、回程日期設為 2027-03-15。",
-        )
-        self.assertNotIn("14 天", saved_message.text)
-        self.assertEqual(
-            message_payloads((saved_message,))[0]["reply_markup"],
-            {"remove_keyboard": True},
-        )
-
-        # Bare /dates shows the saved departure/return dates (no day count or
-        # 14-day cap) and still uses the recent-14-day Reply keyboard.
-        await self.service.handle_inbound(self._tg_event("/dates"))
-        display = self._last_telegram_message()
-        self.assertIn("目前出發日期：2027-02-08", display.text)
-        self.assertIn("回程日期：2027-03-15", display.text)
-        self.assertNotIn("天數", display.text)
-        self.assertNotIn("14 天", display.text)
-        self.assertNotIn("最多", display.text)
-        display_markup = message_payloads((display,))[0]["reply_markup"]
-        self.assertEqual(set(display_markup), {"inline_keyboard"})
-        self.assertEqual(
-            [button["text"] for button in display_markup["inline_keyboard"][0]],
-            ["◀", "2027年1月", "▶"],
-        )
-        self.assertEqual(
-            display_markup["inline_keyboard"][0][1]["callback_data"],
-            "tgd:x",
-        )
-        self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(self.clock.date()), 0)
-
-    async def test_AC7_dates_keyboard_supports_latest_representable_start(self) -> None:
-        await self.service.handle_inbound(self._tg_event("/dates"))
-        await self.service.handle_inbound(self._tg_event("9999-12-18"))
-        self.assertEqual(
-            self._keyboard_dates(self._last_telegram_message()),
-            [
-                (date(9999, 12, 18) + timedelta(days=offset)).isoformat()
-                for offset in range(14)
-            ],
-        )
-        await self.service.handle_inbound(self._tg_event("9999-12-31"))
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(
-                date_start=date(9999, 12, 18), date_end=date(9999, 12, 31)
-            ),
-        )
-        self.assertEqual(
-            self._last_telegram_message().text,
-            "已將出發日期設為 9999-12-18、回程日期設為 9999-12-31。",
-        )
-
-    async def test_AC8_invalid_date_format_clears_pending_and_removes_keyboard(
-        self,
-    ) -> None:
-        cases = (
-            (("/dates", "2027/02/08"), "日期格式需為 YYYY-MM-DD。"),
-            (("/dates", "2027-02-30"), "日期格式需為 YYYY-MM-DD。"),
-            (
-                ("/dates", "2027-02-08", "2027/02/21"),
-                "日期格式需為 YYYY-MM-DD。",
-            ),
-        )
-        for steps, expected in cases:
-            with self.subTest(steps=steps):
-                self.store.clear_user_search_settings("telegram:123")
-                for step in steps:
-                    await self.service.handle_inbound(self._tg_event(step))
-                self.assertEqual(self._last_telegram_message().text, expected)
-                self.assertEqual(
-                    message_payloads((self._last_telegram_message(),))[0][
-                        "reply_markup"
-                    ],
-                    {"remove_keyboard": True},
-                )
-                self.assertEqual(
-                    self.store.get_user_search_settings("telegram:123"),
-                    UserSearchSettings(),
-                )
-                reply_count = len(self.telegram.replies)
-                await self.service.handle_inbound(self._tg_event("2027-02-08"))
-                self.assertEqual(len(self.telegram.replies), reply_count)
-                self.assertEqual(
-                    self.store.get_user_search_settings("telegram:123"),
-                    UserSearchSettings(),
-                )
-        self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(self.clock.date()), 0)
-
-    async def test_AC8_invalid_date_rules_clear_pending_and_remove_keyboard(
-        self,
-    ) -> None:
-        cases = (
-            (
-                UserSearchSettings(destination="KIX"),
-                ("/dates", "2027-02-21", "2027-02-08"),
-                "出發日不得晚於回程日。",
-            ),
-            (
-                UserSearchSettings(destination="KIX"),
-                ("/dates", "2026-12-31", "2027-01-05"),
-                "出發日不得早於今天。",
-            ),
-        )
-        for saved, steps, expected in cases:
-            with self.subTest(steps=steps):
-                self.store.clear_user_search_settings("telegram:123")
-                if saved != UserSearchSettings():
-                    self.store.save_user_search_settings(
-                        "telegram:123", saved, self.clock
-                    )
-                for step in steps:
-                    await self.service.handle_inbound(self._tg_event(step))
-                self.assertEqual(self._last_telegram_message().text, expected)
-                self.assertEqual(
-                    message_payloads((self._last_telegram_message(),))[0][
-                        "reply_markup"
-                    ],
-                    {"remove_keyboard": True},
-                )
-                self.assertEqual(
-                    self.store.get_user_search_settings("telegram:123"), saved
-                )
-                reply_count = len(self.telegram.replies)
-                await self.service.handle_inbound(self._tg_event("2027-02-08"))
-                self.assertEqual(len(self.telegram.replies), reply_count)
-                self.assertEqual(
-                    self.store.get_user_search_settings("telegram:123"), saved
-                )
-        self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(self.clock.date()), 0)
-
-    async def test_AC9_inline_arguments_still_apply_directly_without_pending(
-        self,
-    ) -> None:
-        await self.service.handle_inbound(self._tg_event("/destination kix"))
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").destination,
-            "KIX",
-        )
-        self.assertIn("已將旅遊目的地設為 KIX", self._last_telegram_message().text)
-        reply_count = len(self.telegram.replies)
-        await self.service.handle_inbound(self._tg_event("nrt"))
-        self.assertEqual(len(self.telegram.replies), reply_count)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").destination,
-            "KIX",
-        )
-
-        await self.service.handle_inbound(
-            self._tg_event("/dates 2027-02-08 2027-03-01")
-        )
-        settings = self.store.get_user_search_settings("telegram:123")
-        self.assertEqual(
-            (settings.date_start, settings.date_end),
-            (date(2027, 2, 8), date(2027, 3, 1)),
-        )
-        dates_reply = self._last_telegram_message()
-        self.assertEqual(
-            dates_reply.text,
-            "已將出發日期設為 2027-02-08、回程日期設為 2027-03-01。",
-        )
-        self.assertNotIn("14 天", dates_reply.text)
-        reply_count = len(self.telegram.replies)
-        await self.service.handle_inbound(self._tg_event("2027-03-15"))
-        self.assertEqual(len(self.telegram.replies), reply_count)
-
-        await self.service.handle_inbound(
-            self._tg_event("/airlines toggle ci")
-        )
-        settings = self.store.get_user_search_settings("telegram:123")
-        self.assertEqual(
-            settings.airlines, ("BR", "CX", "IT", "JL", "JX")
-        )
-        self.assertIn("目前航空公司", self._last_telegram_message().text)
-        reply_count = len(self.telegram.replies)
-        await self.service.handle_inbound(self._tg_event("HO"))
-        self.assertEqual(len(self.telegram.replies), reply_count)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").airlines,
-            ("BR", "CX", "IT", "JL", "JX"),
-        )
-
-        cases = (
-            ("/dates 2027-02-08", DATE_USAGE_MESSAGE),
-            ("/destination A B C", DESTINATION_USAGE_MESSAGE),
-            ("/airlines unknown", AIRLINES_USAGE_MESSAGE),
-            ("/airlines toggle C", INVALID_AIRLINE_MESSAGE),
-            ("/airlines add CI", AIRLINES_USAGE_MESSAGE),
-        )
-        for text, expected in cases:
-            with self.subTest(text=text):
-                before = self.store.get_user_search_settings("telegram:123")
-                await self.service.handle_inbound(self._tg_event(text))
-                self.assertEqual(self._last_telegram_message().text, expected)
-                reply_count = len(self.telegram.replies)
-                await self.service.handle_inbound(self._tg_event("FUK"))
-                self.assertEqual(len(self.telegram.replies), reply_count)
-                self.assertEqual(
-                    self.store.get_user_search_settings("telegram:123"), before
-                )
-        self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(self.clock.date()), 0)
-
-    async def test_AC10_slash_commands_cancel_pending_before_executing(self) -> None:
-        # Slash cancels pending dates_start and executes the destination command.
-        await self.service.handle_inbound(self._tg_event("/dates"))
-        await self.service.handle_inbound(self._tg_event("/destination kix"))
-        self.assertEqual(
-            self._last_telegram_message().text,
-            "已將旅遊目的地設為 KIX（TPE ⇄ KIX）。",
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(destination="KIX"),
-        )
-        reply_count = len(self.telegram.replies)
-        await self.service.handle_inbound(self._tg_event("2027-02-08"))
-        self.assertEqual(len(self.telegram.replies), reply_count)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(destination="KIX"),
-        )
-
-        # Slash cancels pending and executes /query.
-        await self.service.handle_inbound(self._tg_event("/dates"))
-        await self.service.handle_inbound(self._tg_event("/query"))
-        self.assertEqual(
-            self._last_telegram_message().text, QUERY_IN_PROGRESS_MESSAGE
-        )
-        self.assertEqual(len(self.telegram.pushes), 1)
-        self.assertIsNone(
-            self.store.get_user_search_settings("telegram:123").date_start
-        )
-        reply_count = len(self.telegram.replies)
-        await self.service.handle_inbound(self._tg_event("2027-02-08"))
-        self.assertEqual(len(self.telegram.replies), reply_count)
-
-        # Slash cancels pending and executes /reset.
-        await self.service.handle_inbound(self._tg_event("/dates"))
-        await self.service.handle_inbound(self._tg_event("/reset"))
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(),
-        )
-        reply_count = len(self.telegram.replies)
-        await self.service.handle_inbound(self._tg_event("2027-02-08"))
-        self.assertEqual(len(self.telegram.replies), reply_count)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(),
-        )
-
-        # Welcome cancels pending.
-        await self.service.handle_inbound(self._tg_event("/dates"))
-        await self.service.handle_inbound(self._tg_event(kind="welcome"))
-        self.assertIn("歡迎", self._last_telegram_message().text)
-        reply_count = len(self.telegram.replies)
-        await self.service.handle_inbound(self._tg_event("2027-02-08"))
-        self.assertEqual(len(self.telegram.replies), reply_count)
-        self.assertIsNone(
-            self.store.get_user_search_settings("telegram:123").date_start
-        )
-
-        # Unknown slash cancels pending silently and is itself ignored.
-        await self.service.handle_inbound(self._tg_event("/dates"))
-        reply_count = len(self.telegram.replies)
-        await self.service.handle_inbound(self._tg_event("/foo"))
-        self.assertEqual(len(self.telegram.replies), reply_count)
-        await self.service.handle_inbound(self._tg_event("2027-02-08"))
-        self.assertEqual(len(self.telegram.replies), reply_count)
-        self.assertIsNone(
-            self.store.get_user_search_settings("telegram:123").date_start
-        )
-
-        # Removed /days slash still cancels pending, silently.
-        await self.service.handle_inbound(self._tg_event("/dates"))
-        reply_count = len(self.telegram.replies)
-        await self.service.handle_inbound(self._tg_event("/days 6"))
-        self.assertEqual(len(self.telegram.replies), reply_count)
-        await self.service.handle_inbound(self._tg_event("2027-02-08"))
-        self.assertEqual(len(self.telegram.replies), reply_count)
-        self.assertIsNone(
-            self.store.get_user_search_settings("telegram:123").date_start
-        )
-
-    async def test_AC5_AC6_AC10_failed_prompt_does_not_clear_newer_same_command_pending(
-        self,
-    ) -> None:
-        class RacingTelegramClient(FakeTelegramClient):
-            def __init__(self) -> None:
-                super().__init__()
-                self.first_started = asyncio.Event()
-                self.release_first = asyncio.Event()
-                self.second_done = asyncio.Event()
-                self.reply_calls = 0
-
-            async def reply(self, target, messages) -> None:
-                self.reply_calls += 1
-                call_number = self.reply_calls
-                if call_number == 1:
-                    self.first_started.set()
-                    await self.release_first.wait()
-                    raise TelegramApiError("mock first prompt failure")
-                await super().reply(target, messages)
-                if call_number == 2:
-                    self.second_done.set()
-
-        client = RacingTelegramClient()
-        service = TravelBotService(
-            self.settings,
-            self.provider,
-            TransportRouter({TELEGRAM_CHANNEL: client}),
-            self.store,
-            clock=lambda: self.clock,
-        )
-        first_prompt = asyncio.create_task(
-            service.handle_inbound(self._tg_event("/destination"))
-        )
-        try:
-            await asyncio.wait_for(client.first_started.wait(), timeout=1)
-            second_prompt = asyncio.create_task(
-                service.handle_inbound(self._tg_event("/destination"))
-            )
-            await asyncio.wait_for(client.second_done.wait(), timeout=1)
-            client.release_first.set()
-            await asyncio.wait_for(
-                asyncio.gather(first_prompt, second_prompt), timeout=1
-            )
-        finally:
-            client.release_first.set()
-            await asyncio.gather(first_prompt, return_exceptions=True)
-        self.assertEqual(len(client.replies), 1)
-        await service.handle_inbound(self._tg_event("kix"))
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").destination,
-            "KIX",
-        )
-        self.assertEqual(
-            client.replies[-1][1].text,
-            "已將旅遊目的地設為 KIX（TPE ⇄ KIX）。",
-        )
-
-    async def test_AC10_slash_command_cancels_pending_dates_stage(self) -> None:
-        await self.service.handle_inbound(self._tg_event("/dates"))
-        await self.service.handle_inbound(self._tg_event("2027-02-08"))
-        await self.service.handle_inbound(self._tg_event("/destination kix"))
-        self.assertEqual(
-            self._last_telegram_message().text,
-            "已將旅遊目的地設為 KIX（TPE ⇄ KIX）。",
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(destination="KIX"),
-        )
-        reply_count = len(self.telegram.replies)
-        await self.service.handle_inbound(self._tg_event("2027-02-21"))
-        self.assertEqual(len(self.telegram.replies), reply_count)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(destination="KIX"),
-        )
-
-    async def test_AC10_pending_is_per_user_and_lost_on_restart(self) -> None:
-        await self.service.handle_inbound(self._tg_event("/dates", chat_id="123"))
-        await self.service.handle_inbound(self._tg_event("2027-02-08", chat_id="456"))
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:456"),
-            UserSearchSettings(),
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(),
-        )
-        await self.service.handle_inbound(self._tg_event("2027-02-08", chat_id="123"))
-        self.assertIn("回程日期", self._last_telegram_message().text)
-        await self.service.handle_inbound(self._tg_event("2027-02-21", chat_id="123"))
-        saved = UserSearchSettings(
-            date_start=date(2027, 2, 8), date_end=date(2027, 2, 21)
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"), saved
-        )
-
-        await self.service.handle_inbound(self._tg_event("/dates", chat_id="123"))
-        restarted_telegram = FakeTelegramClient()
-        restarted = TravelBotService(
-            self.settings,
-            self.provider,
-            TransportRouter({TELEGRAM_CHANNEL: restarted_telegram}),
-            self.store,
-            clock=lambda: self.clock,
-        )
-        await restarted.handle_inbound(self._tg_event("2027-03-01", chat_id="123"))
-        self.assertEqual(restarted_telegram.replies, [])
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"), saved
-        )
-
-    async def test_AC2_pending_state_is_set_before_prompt_reply_awaits(self) -> None:
-        class GatedTelegramClient(FakeTelegramClient):
-            def __init__(self) -> None:
-                super().__init__()
-                self.first_reply_started = asyncio.Event()
-                self.release_first_reply = asyncio.Event()
-                self.second_reply_done = asyncio.Event()
-                self.reply_calls = 0
-
-            async def reply(self, target, messages) -> None:
-                self.reply_calls += 1
-                call_number = self.reply_calls
-                if call_number == 1:
-                    self.first_reply_started.set()
-                    await self.release_first_reply.wait()
-                await super().reply(target, messages)
-                if call_number >= 2:
-                    self.second_reply_done.set()
-
-        gated = GatedTelegramClient()
-        service = TravelBotService(
-            self.settings,
-            self.provider,
-            TransportRouter({TELEGRAM_CHANNEL: gated}),
-            self.store,
-            clock=lambda: self.clock,
-        )
-        prompt_task = asyncio.create_task(
-            service.handle_inbound(self._tg_event("/airlines add"))
-        )
-        try:
-            await asyncio.wait_for(gated.first_reply_started.wait(), timeout=1)
-            input_task = asyncio.create_task(
-                service.handle_inbound(self._tg_event("9c"))
-            )
-            await asyncio.wait_for(gated.second_reply_done.wait(), timeout=1)
-            self.assertIn(
-                "9C",
-                self.store.get_user_search_settings("telegram:123").airlines
-                or (),
-            )
-            self.assertFalse(prompt_task.done())
-            gated.release_first_reply.set()
-            await asyncio.wait_for(
-                asyncio.gather(prompt_task, input_task), timeout=1
-            )
-        finally:
-            gated.release_first_reply.set()
-            await asyncio.gather(prompt_task, return_exceptions=True)
-
-    async def test_AC5_AC6_AC7_prompt_send_failure_clears_pending(self) -> None:
-        class FailingTelegramClient(FakeTelegramClient):
-            def __init__(self) -> None:
-                super().__init__()
-                self.fail_next_reply = False
-
-            async def reply(self, target, messages) -> None:
-                if self.fail_next_reply:
-                    self.fail_next_reply = False
-                    raise TelegramApiError("mock prompt failure")
-                await super().reply(target, messages)
-
-        for action in ("/destination", "/airlines add", "/dates"):
-            with self.subTest(action=action):
-                client = FailingTelegramClient()
-                service = TravelBotService(
-                    self.settings,
-                    self.provider,
-                    TransportRouter({TELEGRAM_CHANNEL: client}),
-                    self.store,
-                    clock=lambda: self.clock,
-                )
-                client.fail_next_reply = True
-                await service.handle_inbound(self._tg_event(action))
-                self.assertEqual(client.replies, [])
-                await service.handle_inbound(self._tg_event("hello"))
-                self.assertEqual(client.replies, [])
-                self.assertEqual(
-                    self.store.get_user_search_settings("telegram:123"),
-                    UserSearchSettings(),
-                )
-
-        client = FailingTelegramClient()
-        service = TravelBotService(
-            self.settings,
-            self.provider,
-            TransportRouter({TELEGRAM_CHANNEL: client}),
-            self.store,
-            clock=lambda: self.clock,
-        )
-        await service.handle_inbound(self._tg_event("/dates"))
-        self.assertEqual(len(client.replies), 1)
-        client.fail_next_reply = True
-        await service.handle_inbound(self._tg_event("2027-02-08"))
-        self.assertEqual(len(client.replies), 1)
-        await service.handle_inbound(self._tg_event("2027-02-21"))
-        self.assertEqual(len(client.replies), 1)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(),
-        )
-        self.assertEqual(self.provider.plans, [])
-
-class TelegramAirlinesSettingTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.settings = make_settings(
-            Path(self.temp_dir.name),
-            airlines=("CI", "BR", "JL"),
-            telegram_bot_token="test-token",
-        )
-        self.clock = datetime(2027, 1, 1, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
-        self.store = NotificationStore(":memory:")
-        self.provider = FakeFlightProvider(
-            (make_date_result(date(2027, 2, 8), offers=(make_offer(),)),)
-        )
-        self.line = FakeLineClient()
-        self.telegram = FakeTelegramClient()
-        router = TransportRouter(
-            {LINE_CHANNEL: self.line, TELEGRAM_CHANNEL: self.telegram}
-        )
-        self.service = TravelBotService(
-            self.settings,
-            self.provider,
-            router,
-            self.store,
-            clock=lambda: self.clock,
-        )
-
-    def tearDown(self) -> None:
-        self.store.close()
-        self.temp_dir.cleanup()
-
-    def _tg_event(
-        self, text: str = "", *, kind: str = "message", chat_id: str = "123"
-    ) -> InboundEvent:
-        return InboundEvent(
-            recipient=Recipient(TELEGRAM_CHANNEL, chat_id),
-            target=ReplyTarget(chat_id, channel=TELEGRAM_CHANNEL),
-            kind=kind,
-            text=text,
-        )
-
-    def _line_event(self, text: str = "", *, kind: str = "message") -> InboundEvent:
-        return InboundEvent(
-            recipient=Recipient(LINE_CHANNEL, "U-1"),
-            target=ReplyTarget("line-reply", channel=LINE_CHANNEL),
-            kind=kind,
-            text=text,
-        )
-
-    def _last_telegram_message(self):
-        return self.telegram.replies[-1][1]
-
-    def _keyboard_buttons(self, message) -> list[str]:
-        payload = message_payloads((message,))[0]
-        markup = payload["reply_markup"]
-        self.assertNotIn("inline_keyboard", markup)
-        self.assertTrue(markup["one_time_keyboard"])
-        self.assertTrue(markup["resize_keyboard"])
-        self.assertTrue(
-            all(len(row) <= 2 for row in markup["keyboard"])  # type: ignore[index]
-        )
-        return [
-            button["text"]
-            for row in markup["keyboard"]  # type: ignore[index]
-            for button in row
-        ]
-
-    async def test_AC_A7_airlines_menu_payload_toggle_and_custom_codes(
-        self,
-    ) -> None:
-        await self.service.handle_inbound(self._tg_event("/airlines"))
-        menu = self._last_telegram_message()
-        self.assertIsInstance(menu, StatusMessage)
-        self.assertIn("目前航空公司：BR、CI、JL", menu.text)
-        self.assertIn("至少保留 1 家", menu.text)
-        expected_buttons = [
-            "/airlines toggle BR",
-            "/airlines toggle CI",
-            "/airlines toggle JL",
-            "/airlines add",
-            "/airlines reset",
-        ]
-        self.assertEqual(self._keyboard_buttons(menu), expected_buttons)
-        payload = message_payloads((menu,))[0]
-        self.assertNotIn("parse_mode", payload)
-        self.assertNotIn("inline_keyboard", payload["reply_markup"])
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(),
-        )
-        self.assertEqual(self.provider.plans, [])
-
-        # Toggle an enabled default airline off: menu and persisted override update.
-        await self.service.handle_inbound(self._tg_event("/airlines toggle CI"))
-        menu = self._last_telegram_message()
-        self.assertIn("目前航空公司：BR、JL", menu.text)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").airlines,
-            ("BR", "JL"),
-        )
-        self.assertEqual(self._keyboard_buttons(menu), expected_buttons)
-        self.assertEqual(
-            self.service.effective_criteria(
-                Recipient(TELEGRAM_CHANNEL, "123")
-            ).airlines,
-            ("BR", "JL"),
-        )
-
-        # Lowercase code toggles CI back on.
-        await self.service.handle_inbound(self._tg_event("/airlines toggle ci"))
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").airlines,
-            ("BR", "CI", "JL"),
-        )
-        self.assertIn(
-            "目前航空公司：BR、CI、JL", self._last_telegram_message().text
-        )
-
-        # AC-A20: custom code appears in the menu with a toggle/remove button.
-        await self.service.handle_inbound(self._tg_event("/airlines toggle 9c"))
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").airlines,
-            ("9C", "BR", "CI", "JL"),
-        )
-        menu = self._last_telegram_message()
-        self.assertIn("目前航空公司：9C、BR、CI、JL", menu.text)
-        self.assertEqual(
-            self._keyboard_buttons(menu),
-            [
-                "/airlines toggle 9C",
-                "/airlines toggle BR",
-                "/airlines toggle CI",
-                "/airlines toggle JL",
-                "/airlines add",
-                "/airlines reset",
-            ],
-        )
-
-        # Pressing the custom code's toggle button removes it again.
-        await self.service.handle_inbound(self._tg_event("/airlines toggle 9C"))
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").airlines,
-            ("BR", "CI", "JL"),
-        )
-        menu = self._last_telegram_message()
-        self.assertIn("目前航空公司：BR、CI、JL", menu.text)
-        self.assertEqual(self._keyboard_buttons(menu), expected_buttons)
-
-    async def test_AC_A7_reset_per_user_and_channel_isolation(self) -> None:
-        await self.service.handle_inbound(self._tg_event("/airlines toggle ci"))
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").airlines,
-            ("BR", "JL"),
-        )
-
-        # Another Telegram user still sees the config default.
-        await self.service.handle_inbound(
-            self._tg_event("/airlines", chat_id="456")
-        )
-        self.assertIn(
-            "目前航空公司：BR、CI、JL", self._last_telegram_message().text
-        )
-        self.assertIsNone(
-            self.store.get_user_search_settings("telegram:456").airlines
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").airlines,
-            ("BR", "JL"),
-        )
-
-        # The LINE user has an independent override (now edited via web API).
-        self.store.save_user_search_settings(
-            "line:U-1",
-            UserSearchSettings(airlines=("CI", "JL")),
-            self.clock,
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-1").airlines,
-            ("CI", "JL"),
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").airlines,
-            ("BR", "JL"),
-        )
-
-        # /airlines reset only resets the Telegram user back to config defaults.
-        await self.service.handle_inbound(self._tg_event("/airlines reset"))
-        menu = self._last_telegram_message()
-        self.assertTrue(
-            menu.text.startswith(
-                "已將航空公司清單重設為預設。\n目前航空公司：BR、CI、JL"
-            )
-        )
-        self.assertIsNone(
-            self.store.get_user_search_settings("telegram:123").airlines
-        )
-        self.assertEqual(
-            self.service.effective_criteria(
-                Recipient(TELEGRAM_CHANNEL, "123")
-            ).airlines,
-            ("BR", "CI", "JL"),
-        )
-        self.assertEqual(
-            self.service.effective_criteria(
-                Recipient(LINE_CHANNEL, "U-1")
-            ).airlines,
-            ("CI", "JL"),
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-1").airlines,
-            ("CI", "JL"),
-        )
-
-    async def test_AC_A8_airlines_add_prompt_normalizes_custom_codes(self) -> None:
-        await self.service.handle_inbound(self._tg_event("/airlines add"))
-        prompt = self._last_telegram_message()
-        self.assertIsInstance(prompt, StatusMessage)
-        self.assertEqual(prompt.text, AIRLINES_ADD_PROMPT)
-        payload = message_payloads((prompt,))[0]
-        self.assertNotIn("parse_mode", payload)
-        self.assertTrue(payload["reply_markup"]["force_reply"])
-        self.assertIn(
-            "2碼", payload["reply_markup"]["input_field_placeholder"]
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123"),
-            UserSearchSettings(),
-        )
-
-        await self.service.handle_inbound(self._tg_event("9c"))
-        menu = self._last_telegram_message()
-        self.assertIn("已新增航空公司 9C。", menu.text)
-        self.assertIn("目前航空公司：9C、BR、CI、JL", menu.text)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").airlines,
-            ("9C", "BR", "CI", "JL"),
-        )
-        self.assertEqual(
-            self._keyboard_buttons(menu),
-            [
-                "/airlines toggle 9C",
-                "/airlines toggle BR",
-                "/airlines toggle CI",
-                "/airlines toggle JL",
-                "/airlines add",
-                "/airlines reset",
-            ],
-        )
-
-        # Pending is consumed; the next plain message is ignored.
-        reply_count = len(self.telegram.replies)
-        await self.service.handle_inbound(self._tg_event("HO"))
-        self.assertEqual(len(self.telegram.replies), reply_count)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").airlines,
-            ("9C", "BR", "CI", "JL"),
-        )
-
-        # " ci " is trimmed/upper-cased and already present: no duplicate.
-        await self.service.handle_inbound(self._tg_event("/airlines add"))
-        await self.service.handle_inbound(self._tg_event(" ci "))
-        menu = self._last_telegram_message()
-        self.assertIn("航空公司 CI 已在清單中。", menu.text)
-        self.assertIn("目前航空公司：9C、BR、CI、JL", menu.text)
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").airlines,
-            ("9C", "BR", "CI", "JL"),
-        )
-
-        # Another arbitrary valid code is normalized and appended.
-        await self.service.handle_inbound(self._tg_event("/airlines add"))
-        await self.service.handle_inbound(self._tg_event("ho"))
-        self.assertIn(
-            "目前航空公司：9C、BR、CI、HO、JL",
-            self._last_telegram_message().text,
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").airlines,
-            ("9C", "BR", "CI", "HO", "JL"),
-        )
-        self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(self.clock.date()), 0)
-
-    async def test_AC_A7_AC_A20_cannot_remove_last_airline_and_reset_restores_defaults(
-        self,
-    ) -> None:
-        self.store.save_user_search_settings(
-            "telegram:123",
-            UserSearchSettings(airlines=("9C",)),
-            self.clock,
-        )
-        await self.service.handle_inbound(self._tg_event("/airlines toggle 9C"))
-        message = self._last_telegram_message()
-        self.assertEqual(message.text, AIRLINES_AT_LEAST_ONE_MESSAGE)
-        self.assertNotIn("reply_markup", message_payloads((message,))[0])
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:123").airlines,
-            ("9C",),
-        )
-
-        # Menu still lists the custom code first and all config toggles.
-        await self.service.handle_inbound(self._tg_event("/airlines"))
-        menu = self._last_telegram_message()
-        self.assertIn("目前航空公司：9C", menu.text)
-        self.assertEqual(
-            self._keyboard_buttons(menu),
-            [
-                "/airlines toggle 9C",
-                "/airlines toggle BR",
-                "/airlines toggle CI",
-                "/airlines toggle JL",
-                "/airlines add",
-                "/airlines reset",
-            ],
-        )
-
-        # Reset restores config defaults and drops 9C.
-        await self.service.handle_inbound(self._tg_event("/airlines reset"))
-        menu = self._last_telegram_message()
-        self.assertIn("已將航空公司清單重設為預設。", menu.text)
-        self.assertIn("目前航空公司：BR、CI、JL", menu.text)
-        self.assertIsNone(
-            self.store.get_user_search_settings("telegram:123").airlines
-        )
-        self.assertEqual(
-            self._keyboard_buttons(menu),
-            [
-                "/airlines toggle BR",
-                "/airlines toggle CI",
-                "/airlines toggle JL",
-                "/airlines add",
-                "/airlines reset",
-            ],
-        )
-
-        # The config default list cannot be emptied either.
-        await self.service.handle_inbound(
-            self._tg_event("/airlines toggle BR", chat_id="456")
-        )
-        await self.service.handle_inbound(
-            self._tg_event("/airlines toggle JL", chat_id="456")
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:456").airlines,
-            ("CI",),
-        )
-        await self.service.handle_inbound(
-            self._tg_event("/airlines toggle CI", chat_id="456")
-        )
-        self.assertEqual(
-            self._last_telegram_message().text, AIRLINES_AT_LEAST_ONE_MESSAGE
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("telegram:456").airlines,
-            ("CI",),
-        )
 
 
 class InboundNormalizationParityTests(unittest.TestCase):
@@ -2907,7 +1208,7 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(client.configured)
         await client.close()
 
-    async def test_AC1_set_my_commands_registers_all_english_commands(
+    async def test_AC11_set_my_commands_registers_start_help_query_only(
         self,
     ) -> None:
         requests: list[tuple[str, str, dict]] = []
@@ -2926,12 +1227,8 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
             await client.close()
         expected_commands = [
             {"command": "start", "description": "開始使用與查看指令說明"},
+            {"command": "help", "description": "取得設定頁連結"},
             {"command": "query", "description": "立即查詢目前設定"},
-            {"command": "dates", "description": "查看或設定出發與回程日期"},
-            {"command": "destination", "description": "查看或設定目的地（3碼IATA）"},
-            {"command": "airlines", "description": "查看或設定航空公司清單"},
-            {"command": "notify", "description": "查看或設定每日推播（HH:MM／off）"},
-            {"command": "reset", "description": "清除個人設定，回復預設"},
         ]
         self.assertEqual(
             requests,
@@ -2944,25 +1241,9 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         command_names = [item["command"] for item in expected_commands]
-        self.assertEqual(
-            command_names,
-            [
-                "start",
-                "query",
-                "dates",
-                "destination",
-                "airlines",
-                "notify",
-                "reset",
-            ],
-        )
-        self.assertNotIn("days", command_names)
-        self.assertIn("airlines", command_names)
-        notify_item = next(
-            item for item in expected_commands if item["command"] == "notify"
-        )
-        self.assertIn("推播", notify_item["description"])
-        self.assertIn("HH:MM", notify_item["description"])
+        self.assertEqual(command_names, ["start", "help", "query"])
+        for removed in ("dates", "destination", "airlines", "notify", "reset"):
+            self.assertNotIn(removed, command_names)
 
     async def test_AC6_get_updates_allows_callbacks_and_long_poll_timeout(
         self,
@@ -3012,9 +1293,7 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(timeouts[0]["read"], 60.0)
         self.assertEqual(timeouts[1]["read"], 30.0)
 
-    async def test_AC5_answer_callback_and_edit_markup_payloads(
-        self,
-    ) -> None:
+    async def test_AC12_answer_callback_only_payload(self) -> None:
         requests: list[tuple[str, dict]] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -3028,8 +1307,8 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
         )
         try:
             await client.answer_callback_query("cb-1")
-            await client.edit_message_reply_markup(
-                "123", 50, {"inline_keyboard": []}
+            self.assertFalse(
+                hasattr(client, "edit_message_reply_markup")
             )
         finally:
             await client.close()
@@ -3039,14 +1318,6 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
                 (
                     "/bottest-token/answerCallbackQuery",
                     {"callback_query_id": "cb-1"},
-                ),
-                (
-                    "/bottest-token/editMessageReplyMarkup",
-                    {
-                        "chat_id": "123",
-                        "message_id": 50,
-                        "reply_markup": {"inline_keyboard": []},
-                    },
                 ),
             ],
         )
@@ -3110,9 +1381,6 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
                 client.set_my_commands,
                 lambda: client.get_updates(0),
                 lambda: client.answer_callback_query("cb-1"),
-                lambda: client.edit_message_reply_markup(
-                    "123", 50, {"inline_keyboard": []}
-                ),
             ):
                 with self.subTest(call=call):
                     try:
@@ -3285,7 +1553,7 @@ class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
                         "update_id": 10,
                         "message": {
                             "chat": {"id": 123, "type": "private"},
-                            "text": "/dates",
+                            "text": "/query",
                         },
                     },
                     {
@@ -3894,6 +2162,21 @@ class _NotifyTestBase(unittest.IsolatedAsyncioTestCase):
             current,
         )
 
+    def _enable_telegram_notify(
+        self,
+        store: NotificationStore,
+        chat_id: str,
+        time_value: str,
+    ) -> None:
+        current = self.clock_value
+        store.register_recipient("telegram", chat_id, current)
+        store.save_notify_setting(
+            f"telegram:{chat_id}",
+            time_value,
+            notify_start_date(time_value, current),
+            current,
+        )
+
     def _disable_line_notify(
         self, store: NotificationStore, user: str
     ) -> None:
@@ -3920,9 +2203,7 @@ class NotifyDailyPushTests(_NotifyTestBase):
             self.store, "telegram:123", destination="KIX"
         )
         self._enable_line_notify(self.store, "U-a", "09:00")
-        await self.service.handle_inbound(
-            self._tg_event("/notify 21:30", chat_id="123")
-        )
+        self._enable_telegram_notify(self.store, "123", "21:30")
         self.store.register_recipient("line", "U-c", self.clock_value)
         self._save_search_settings(self.store, "line:U-c")
 
@@ -4188,13 +2469,9 @@ class NotifyDailyPushTests(_NotifyTestBase):
                 self.store, key, destination=destination
             )
         self._enable_line_notify(self.store, "U-a", "09:00")
-        await self.service.handle_inbound(
-            self._tg_event("/notify 09:00", chat_id="123")
-        )
+        self._enable_telegram_notify(self.store, "123", "09:00")
         self._enable_line_notify(self.store, "U-c", "12:00")
-        await self.service.handle_inbound(
-            self._tg_event("/notify 12:00", chat_id="456")
-        )
+        self._enable_telegram_notify(self.store, "456", "12:00")
 
         self.clock_value = datetime(2026, 12, 14, 9, 0, tzinfo=tz)
         result = await self.service.run_daily_search()
@@ -4617,9 +2894,7 @@ class NotifyDailyPushTests(_NotifyTestBase):
         self._save_search_settings(self.store, "line:U-a")
         self._save_search_settings(self.store, "telegram:123")
         self._enable_line_notify(self.store, "U-a", "09:00")
-        await self.service.handle_inbound(
-            self._tg_event("/notify 09:00", chat_id="123")
-        )
+        self._enable_telegram_notify(self.store, "123", "09:00")
         self.clock_value = datetime(2026, 12, 14, 9, 0, tzinfo=tz)
         result = await self.service.run_daily_search()
         self.assertEqual(result.status, "notified")
@@ -4635,9 +2910,7 @@ class NotifyDailyPushTests(_NotifyTestBase):
         self.clock_value = datetime(2026, 12, 14, 9, 30, tzinfo=tz)
         self._disable_line_notify(self.store, "U-a")
         self._enable_line_notify(self.store, "U-a", "12:00")
-        await self.service.handle_inbound(
-            self._tg_event("/notify 10:00", chat_id="123")
-        )
+        self._enable_telegram_notify(self.store, "123", "10:00")
         self.assertEqual(
             self.store.get_notify_setting("line:U-a").start_date,
             date(2026, 12, 14),

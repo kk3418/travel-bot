@@ -34,6 +34,7 @@ from travelbot.bot.texts import (
 from travelbot.criteria import SearchValidationError
 from travelbot.models import UserSearchSettings
 from travelbot.store import NotificationStore
+from travelbot.web_auth import hash_token
 
 NOW = datetime(2026, 12, 23, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 TODAY = NOW.date()
@@ -96,14 +97,24 @@ class LineWebApiTestBase(unittest.IsolatedAsyncioTestCase):
     def issue_short_token(
         self, user_id: str = "U-user", *, now: datetime | None = None
     ) -> str:
+        return self.issue_short_token_for(f"line:{user_id}", now=now)
+
+    def issue_short_token_for(
+        self, user_key: str, *, now: datetime | None = None
+    ) -> str:
         return self.app.state.service.web_auth.issue_short_token(
-            f"line:{user_id}", now=now or self.current
+            user_key, now=now or self.current
         )
 
     async def long_token(
         self, user_id: str = "U-user", *, now: datetime | None = None
     ) -> str:
-        short = self.issue_short_token(user_id, now=now or self.current)
+        return await self.long_token_for(f"line:{user_id}", now=now)
+
+    async def long_token_for(
+        self, user_key: str, *, now: datetime | None = None
+    ) -> str:
+        short = self.issue_short_token_for(user_key, now=now or self.current)
         response = await self.client.post(
             "/api/line-web/token/exchange", json={"token": short}
         )
@@ -133,7 +144,7 @@ class LineWebAuthApiTests(LineWebApiTestBase):
         self.assertEqual(payload["token_type"], "Bearer")
         self.assertEqual(
             payload["expires_at"],
-            (self.current + timedelta(days=7)).isoformat(),
+            (self.current + timedelta(days=1)).isoformat(),
         )
         self.assertGreaterEqual(len(payload["token"]), 32)
         self.assertNotEqual(payload["token"], short)
@@ -199,21 +210,100 @@ class LineWebAuthApiTests(LineWebApiTestBase):
             )
             self.assertEqual(response.status_code, 200)
 
-    async def test_AC12_long_token_expiry_7_days_and_restart_not_applicable(self) -> None:
+    async def test_AC10_long_token_expiry_1_day(self) -> None:
         long_token = await self.long_token()
-        self.current = NOW + timedelta(days=7) - timedelta(seconds=1)
+        self.current = NOW + timedelta(days=1) - timedelta(seconds=1)
         self.assertEqual(
             (await self.client.get(
                 "/api/line-web/settings", headers=self.bearer(long_token)
             )).status_code,
             200,
         )
-        self.current = NOW + timedelta(days=7)
+        self.current = NOW + timedelta(days=1)
         expired = await self.client.get(
             "/api/line-web/settings", headers=self.bearer(long_token)
         )
         self.assertEqual(expired.status_code, 401)
         self.assertEqual(expired.json(), {"error": "unauthorized"})
+
+    async def test_AC10_existing_long_tokens_are_shortened_on_read(self) -> None:
+        created = NOW - timedelta(hours=25)
+        self.store.create_web_long_token(
+            hash_token("old-7d-token"),
+            "line:U-old",
+            created + timedelta(days=7),
+            created,
+        )
+        old = await self.client.get(
+            "/api/line-web/settings",
+            headers=self.bearer("old-7d-token"),
+        )
+        self.assertEqual(old.status_code, 401)
+        self.assertEqual(old.json(), {"error": "unauthorized"})
+
+        recent_created = NOW - timedelta(hours=2)
+        self.store.create_web_long_token(
+            hash_token("recent-7d-token"),
+            "telegram:777",
+            recent_created + timedelta(days=7),
+            recent_created,
+        )
+        recent = await self.client.get(
+            "/api/line-web/settings",
+            headers=self.bearer("recent-7d-token"),
+        )
+        self.assertEqual(recent.status_code, 200)
+        cutoff = recent_created + timedelta(hours=24)
+        self.current = cutoff - timedelta(microseconds=1)
+        before_cutoff = await self.client.get(
+            "/api/line-web/settings",
+            headers=self.bearer("recent-7d-token"),
+        )
+        self.assertEqual(before_cutoff.status_code, 200)
+        self.current = cutoff
+        at_cutoff = await self.client.get(
+            "/api/line-web/settings",
+            headers=self.bearer("recent-7d-token"),
+        )
+        self.assertEqual(at_cutoff.status_code, 401)
+
+        early_expiry = NOW + timedelta(minutes=10)
+        self.store.create_web_long_token(
+            hash_token("early-expiry-token"),
+            "line:U-early",
+            early_expiry,
+            NOW,
+        )
+        self.current = early_expiry - timedelta(microseconds=1)
+        before_early = await self.client.get(
+            "/api/line-web/settings",
+            headers=self.bearer("early-expiry-token"),
+        )
+        self.assertEqual(before_early.status_code, 200)
+        self.current = early_expiry
+        at_early = await self.client.get(
+            "/api/line-web/settings",
+            headers=self.bearer("early-expiry-token"),
+        )
+        self.assertEqual(at_early.status_code, 401)
+
+        for raw_token, user_key in (
+            ("bad-channel-token", "foo:1"),
+            ("missing-user-token", "telegram:"),
+            ("missing-separator-token", "telegram"),
+        ):
+            with self.subTest(user_key=user_key):
+                self.store.create_web_long_token(
+                    hash_token(raw_token),
+                    user_key,
+                    NOW + timedelta(days=1),
+                    NOW,
+                )
+                rejected = await self.client.get(
+                    "/api/line-web/settings",
+                    headers=self.bearer(raw_token),
+                )
+                self.assertEqual(rejected.status_code, 401)
 
     async def test_AC12_auth_required_and_existing_tokens_do_not_cross(self) -> None:
         response = await self.client.get("/api/line-web/settings")
@@ -304,11 +394,7 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
         self.assertEqual(data["today"], TODAY.isoformat())
         self.assertEqual(
             data["date_bounds"],
-            {
-                "start_min": TODAY.isoformat(),
-                "start_max": (TODAY + timedelta(days=180)).isoformat(),
-                "return_max_offset_days": 30,
-            },
+            {"start_min": TODAY.isoformat()},
         )
         airports = {entry["code"]: entry for entry in data["airports"]}
         self.assertEqual(airports["FUK"]["zh"], "福岡機場")
@@ -347,6 +433,381 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
         self.assertEqual(
             data["notify"], {"enabled": True, "time": "10:30"}
         )
+
+    async def test_AC1_AC8_put_whole_settings_saves_every_field_atomically(
+        self,
+    ) -> None:
+        token = await self.long_token()
+        headers = self.bearer(token)
+        body = {
+            "destination": " kix ",
+            "date_start": "2030-01-01",
+            "date_end": "2030-03-01",
+            "airlines": [" ci ", "br", "CI"],
+            "notify": {"enabled": True, "time": "10:30"},
+        }
+        response = await self.client.put(
+            "/api/line-web/settings", headers=headers, json=body
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        data = response.json()
+        self.assertEqual(data["destination"], "KIX")
+        self.assertEqual(data["date_start"], "2030-01-01")
+        self.assertEqual(data["date_end"], "2030-03-01")
+        self.assertEqual(data["airlines"], ["BR", "CI"])
+        self.assertEqual(data["notify"], {"enabled": True, "time": "10:30"})
+        self.assertEqual(data["date_bounds"], {"start_min": TODAY.isoformat()})
+
+        saved = self.store.get_user_search_settings("line:U-user")
+        self.assertEqual(saved.destination, "KIX")
+        self.assertEqual(saved.date_start, date(2030, 1, 1))
+        self.assertEqual(saved.date_end, date(2030, 3, 1))
+        self.assertEqual(saved.airlines, ("BR", "CI"))
+        notify = self.store.get_notify_setting("line:U-user")
+        self.assertTrue(notify.enabled)
+        self.assertEqual(notify.daily_time, "10:30")
+        self.assertEqual(notify.start_date, TODAY)
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(TODAY), 0)
+
+        reloaded = await self.client.get(
+            "/api/line-web/settings", headers=headers
+        )
+        self.assertEqual(reloaded.json(), data)
+
+        early = await self.client.put(
+            "/api/line-web/settings",
+            headers=headers,
+            json={
+                **body,
+                "notify": {"enabled": True, "time": "08:00"},
+            },
+        )
+        self.assertEqual(early.status_code, 200)
+        self.assertEqual(
+            self.store.get_notify_setting("line:U-user").start_date,
+            TODAY + timedelta(days=1),
+        )
+
+    async def test_AC2_AC7_put_whole_settings_validation_is_all_or_nothing(
+        self,
+    ) -> None:
+        token = await self.long_token()
+        headers = self.bearer(token)
+        baseline_body = {
+            "destination": "KIX",
+            "date_start": "2027-02-08",
+            "date_end": "2027-02-15",
+            "airlines": ["BR", "CI"],
+            "notify": {"enabled": True, "time": "10:30"},
+        }
+        baseline = await self.client.put(
+            "/api/line-web/settings", headers=headers, json=baseline_body
+        )
+        self.assertEqual(baseline.status_code, 200)
+        baseline_data = baseline.json()
+        baseline_settings = self.store.get_user_search_settings("line:U-user")
+        baseline_notify = self.store.get_notify_setting("line:U-user")
+
+        invalid_bodies = (
+            ({**baseline_body, "destination": "XX"}, "destination"),
+            ({**baseline_body, "destination": "TPE"}, "destination"),
+            (
+                {
+                    **baseline_body,
+                    "destination": "NRT",
+                    "date_start": (TODAY - timedelta(days=1)).isoformat(),
+                },
+                "date_start",
+            ),
+            (
+                {
+                    **baseline_body,
+                    "date_start": "2027-03-10",
+                    "date_end": "2027-03-09",
+                },
+                "date_start",
+            ),
+            ({**baseline_body, "date_start": "2027-2-8"}, "date_start"),
+            ({**baseline_body, "date_end": "2027-02-30"}, "date_end"),
+            (
+                {
+                    "destination": "NRT",
+                    "date_end": "2027-02-15",
+                    "airlines": ["CI"],
+                    "notify": {"enabled": False},
+                },
+                "date_start",
+            ),
+            ({**baseline_body, "airlines": []}, "airlines"),
+            ({**baseline_body, "airlines": ["CI", "!!"]}, "airlines"),
+            ({**baseline_body, "airlines": "CI"}, "airlines"),
+            (
+                {
+                    "destination": "NRT",
+                    "date_start": "2027-02-08",
+                    "date_end": "2027-02-15",
+                    "airlines": ["CI"],
+                },
+                "notify",
+            ),
+            (
+                {
+                    **baseline_body,
+                    "notify": "bogus",
+                },
+                "notify",
+            ),
+            (
+                {
+                    **baseline_body,
+                    "notify": {"enabled": True, "time": "9:00"},
+                },
+                "time",
+            ),
+            (
+                {
+                    **baseline_body,
+                    "notify": {"enabled": True, "time": "24:00"},
+                },
+                "time",
+            ),
+            (
+                {
+                    **baseline_body,
+                    "notify": {"enabled": True},
+                },
+                "time",
+            ),
+            (
+                {
+                    **baseline_body,
+                    "notify": {"enabled": "true", "time": "10:00"},
+                },
+                "enabled",
+            ),
+        )
+        with unittest.mock.patch.object(
+            self.store,
+            "save_web_settings_bundle",
+            wraps=self.store.save_web_settings_bundle,
+        ) as save_mock:
+            for body, expected_field in invalid_bodies:
+                with self.subTest(expected_field=expected_field, body=body):
+                    response = await self.client.put(
+                        "/api/line-web/settings", headers=headers, json=body
+                    )
+                    self.assertEqual(response.status_code, 400)
+                    payload = response.json()
+                    self.assertEqual(payload["error"], "invalid_request")
+                    self.assertEqual(payload["field"], expected_field)
+                    self.assertTrue(payload["message"])
+                    self.assertEqual(
+                        self.store.get_user_search_settings("line:U-user"),
+                        baseline_settings,
+                    )
+                    self.assertEqual(
+                        self.store.get_notify_setting("line:U-user"),
+                        baseline_notify,
+                    )
+            self.assertEqual(save_mock.call_count, 0)
+
+            malformed = await self.client.put(
+                "/api/line-web/settings",
+                headers=headers,
+                content=b"[]",
+            )
+            self.assertEqual(malformed.status_code, 400)
+            self.assertEqual(malformed.json(), {"error": "invalid_request"})
+            self.assertEqual(save_mock.call_count, 0)
+
+        self.assertEqual(
+            (
+                await self.client.get(
+                    "/api/line-web/settings", headers=headers
+                )
+            ).json(),
+            baseline_data,
+        )
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(TODAY), 0)
+
+    async def test_AC8_ADD2_put_disabled_notify_ignores_invalid_time_and_keeps_state(
+        self,
+    ) -> None:
+        token = await self.long_token()
+        headers = self.bearer(token)
+        initial = await self.client.put(
+            "/api/line-web/settings",
+            headers=headers,
+            json={
+                "destination": "KIX",
+                "date_start": "2027-02-08",
+                "date_end": "2027-02-15",
+                "airlines": ["CI"],
+                "notify": {"enabled": True, "time": "10:30"},
+            },
+        )
+        self.assertEqual(initial.status_code, 200)
+        self.store.record_daily_push_state(
+            "line:U-user", TODAY, "claimed", NOW
+        )
+        response = await self.client.put(
+            "/api/line-web/settings",
+            headers=headers,
+            json={
+                "destination": "NRT",
+                "date_start": "2027-03-01",
+                "date_end": "2027-03-05",
+                "airlines": ["BR"],
+                "notify": {"enabled": False, "time": "not-a-time"},
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        data = response.json()
+        self.assertEqual(data["destination"], "NRT")
+        self.assertEqual(data["notify"], {"enabled": False, "time": None})
+        self.assertEqual(
+            self.store.get_notify_setting("line:U-user").enabled, False
+        )
+        self.assertEqual(
+            self.store.get_daily_push_state("line:U-user", TODAY), "claimed"
+        )
+
+    async def test_AC11_telegram_token_reads_writes_and_queries_own_settings(
+        self,
+    ) -> None:
+        line_token = await self.long_token("U-a")
+        telegram_token = await self.long_token_for("telegram:777")
+        line_settings = await self.client.put(
+            "/api/line-web/settings",
+            headers=self.bearer(line_token),
+            json={
+                "destination": "NRT",
+                "date_start": "2027-02-08",
+                "date_end": "2027-02-12",
+                "airlines": ["BR"],
+                "notify": {"enabled": False},
+            },
+        )
+        self.assertEqual(line_settings.status_code, 200)
+        telegram_settings = await self.client.put(
+            "/api/line-web/settings",
+            headers=self.bearer(telegram_token),
+            json={
+                "destination": "KIX",
+                "date_start": "2027-03-01",
+                "date_end": "2027-03-07",
+                "airlines": ["CI", "JL"],
+                "notify": {"enabled": True, "time": "10:30"},
+            },
+        )
+        self.assertEqual(telegram_settings.status_code, 200)
+        self.assertEqual(telegram_settings.json()["destination"], "KIX")
+        self.assertEqual(
+            self.store.get_user_search_settings("telegram:777").destination,
+            "KIX",
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-a").destination,
+            "NRT",
+        )
+        self.assertEqual(
+            self.store.get_notify_setting("telegram:777").daily_time,
+            "10:30",
+        )
+        self.assertFalse(
+            self.store.get_notify_setting("line:U-a").enabled
+        )
+
+        # Passing another user id in the query string is ignored.
+        telegram_get = await self.client.get(
+            "/api/line-web/settings?user_id=line:U-a",
+            headers=self.bearer(telegram_token),
+        )
+        self.assertEqual(telegram_get.status_code, 200)
+        self.assertEqual(telegram_get.json()["destination"], "KIX")
+        line_get = await self.client.get(
+            "/api/line-web/settings", headers=self.bearer(line_token)
+        )
+        self.assertEqual(line_get.json()["destination"], "NRT")
+
+        self.provider.results = (
+            make_date_result(
+                date(2027, 3, 1),
+                return_date=date(2027, 3, 7),
+                offers=(
+                    make_offer(
+                        departure_date=date(2027, 3, 1),
+                        return_date=date(2027, 3, 7),
+                    ),
+                ),
+            ),
+        )
+        telegram_query = await self.client.post(
+            "/api/line-web/query", headers=self.bearer(telegram_token)
+        )
+        self.assertEqual(telegram_query.status_code, 200)
+        self.assertEqual(telegram_query.json()["status"], "results")
+        self.assertEqual(len(self.provider.plans), 1)
+        plan = self.provider.plans[0]
+        self.assertEqual(plan.destination, "KIX")
+        self.assertEqual(plan.date_start, date(2027, 3, 1))
+        self.assertEqual(plan.date_end, date(2027, 3, 7))
+        self.assertEqual(plan.airlines, ("CI", "JL"))
+
+        self.provider.results = (
+            make_date_result(
+                date(2027, 2, 8),
+                return_date=date(2027, 2, 12),
+                offers=(
+                    make_offer(
+                        departure_date=date(2027, 2, 8),
+                        return_date=date(2027, 2, 12),
+                    ),
+                ),
+            ),
+        )
+        line_query = await self.client.post(
+            "/api/line-web/query", headers=self.bearer(line_token)
+        )
+        self.assertEqual(line_query.status_code, 200)
+        self.assertEqual(line_query.json()["status"], "results")
+        self.assertEqual(len(self.provider.plans), 2)
+        self.assertEqual(self.provider.plans[1].destination, "NRT")
+        self.assertEqual(self.line.replies, [])
+        self.assertEqual(self.line.pushes, [])
+
+    async def test_AC3_get_settings_normalizes_expired_dates_without_writeback(
+        self,
+    ) -> None:
+        token = await self.long_token()
+        old_start = TODAY - timedelta(days=5)
+        old_end = old_start + timedelta(days=7)
+        self.store.save_user_search_settings(
+            "line:U-user",
+            UserSearchSettings(
+                destination="KIX",
+                date_start=old_start,
+                date_end=old_end,
+            ),
+            NOW,
+        )
+        response = await self.client.get(
+            "/api/line-web/settings", headers=self.bearer(token)
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        shifted_start = TODAY + timedelta(days=1)
+        self.assertEqual(data["date_start"], shifted_start.isoformat())
+        self.assertEqual(
+            data["date_end"],
+            (shifted_start + timedelta(days=7)).isoformat(),
+        )
+        stored = self.store.get_user_search_settings("line:U-user")
+        self.assertEqual(stored.date_start, old_start)
+        self.assertEqual(stored.date_end, old_end)
+        self.assertEqual(stored.destination, "KIX")
 
     async def test_AC3_destination_update_normalizes_validates_and_persists(
         self,
@@ -903,23 +1364,46 @@ class LineWebStaticPageTests(LineWebApiTestBase):
         for marker in (
             'id="bootStatus"',
             'id="destinationInput"',
-            'id="startDate"',
-            'id="endDate"',
+            'id="startDate" type="date"',
+            'id="endDate" type="date"',
             'id="airlineList"',
+            'id="airlineSearchInput"',
+            'id="addAirlineInput"',
             'id="notifyEnabled"',
             'id="notifyTime"',
             'id="queryButton"',
-            'id="resetSettingsButton"',
+            'id="applySettingsButton"',
+            'id="revertSettingsButton"',
+            ">套用<",
+            ">還原變更<",
             "<style>",
             "<script>",
             "TravelBotLogic",
             "ngrok-skip-browser-warning",
             "正在載入設定，請稍候…",
+            "表單最下方「套用」",
         ):
             self.assertIn(marker, html)
+        self.assertNotIn("id=\"resetSettingsButton\"", html)
+        self.assertNotIn("id=\"resetAirlinesButton\"", html)
+        self.assertNotIn("id=\"destinationApply\"", html)
+        self.assertNotIn("inputmode=\"numeric\"", html)
+        self.assertNotIn("maxlength=\"2\"", html)
+        self.assertNotIn("重設航空公司", html)
+        self.assertNotIn("重設個人設定", html)
         self.assertNotIn("U-user", html)
         self.assertNotIn("/line/settings/assets/", html)
         self.assertIn("sha256-", response.headers["content-security-policy"])
+        settings_js = (
+            Path(__file__).resolve().parents[1]
+            / "travelbot"
+            / "web"
+            / "settings.js"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("回到 LINE", settings_js)
+        self.assertNotIn("請從 LINE", settings_js)
+        self.assertIn("聊天室", settings_js)
+        self.assertIn("toastError", settings_js)
 
         for asset, content_type in (
             ("settings.css", "text/css"),
