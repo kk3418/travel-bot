@@ -74,7 +74,7 @@
     const terms = raw.split(/\s+/).filter(Boolean);
     return airports.filter((airport) => {
       if (!airport || typeof airport !== "object") return false;
-      const haystack = [airport.code, airport.zh, airport.en]
+      const haystack = [airport.code, airport.zh, airport.en, airport.country]
         .filter((part) => typeof part === "string")
         .join(" ")
         .toLowerCase();

@@ -110,6 +110,9 @@ function settingsData(overrides) {
       { code: "BR", zh: "長榮航空", en: "EVA Air" },
       { code: "JL", zh: "日本航空", en: "Japan Airlines" },
       { code: "U2", zh: null, en: "easyJet" },
+      { code: "DL", zh: "達美航空", en: "Delta Air Lines" },
+      { code: "DE", zh: "神鷹航空", en: "Condor" },
+      { code: "LS", zh: null, en: "Jet2.com" },
     ],
   }, overrides || {});
 }
@@ -894,7 +897,7 @@ class WebSettingsJsTests(unittest.TestCase):
     ]
   );
 
-  // Search behavior stays code/zh/en based; country is not a search field.
+  // Search covers code/zh/en/country with multi-term AND matching.
   env.elements.destinationInput.value = "kix";
   fireEvent(env.elements.destinationInput, "input");
   assert.deepStrictEqual(
@@ -911,6 +914,24 @@ class WebSettingsJsTests(unittest.TestCase):
     ["日本・福岡機場（FUK）"]
   );
   env.elements.destinationInput.value = "日本";
+  fireEvent(env.elements.destinationInput, "input");
+  assert.deepStrictEqual(
+    buttons(env.elements.destinationList).map((b) => b.textContent),
+    ["日本・福岡機場（FUK）", "日本・關西國際機場（KIX）"]
+  );
+  env.elements.destinationInput.value = "德國";
+  fireEvent(env.elements.destinationInput, "input");
+  assert.deepStrictEqual(
+    buttons(env.elements.destinationList).map((b) => b.textContent),
+    ["德國・法蘭克福機場（FRA）"]
+  );
+  env.elements.destinationInput.value = "日本 關西";
+  fireEvent(env.elements.destinationInput, "input");
+  assert.deepStrictEqual(
+    buttons(env.elements.destinationList).map((b) => b.textContent),
+    ["日本・關西國際機場（KIX）"]
+  );
+  env.elements.destinationInput.value = "zzz";
   fireEvent(env.elements.destinationInput, "input");
   assert.match(
     env.elements.destinationList.children[0].textContent,
@@ -1076,6 +1097,66 @@ class WebSettingsJsTests(unittest.TestCase):
     ["easyJet（U2）"]
   );
   assert.strictEqual(focusCalls, 0);
+  console.log("OK");
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
+    def test_AC3_airline_search_finds_new_global_airlines(self) -> None:
+        self._run(r"""
+(async () => {
+  const calls = [];
+  const savedBodies = [];
+  const env = makeEnv(bootstrapFetch(calls, savedBodies), {
+    stored: "long-token",
+  });
+  await env.fire();
+  const search = env.elements.airlineSearchInput;
+  const list = env.elements.airlineList;
+  env.elements.airlineDropdownButton.click();
+  assert.strictEqual(env.elements.airlinePanel.hidden, false);
+
+  search.value = "達美";
+  fireEvent(search, "input");
+  assert.deepStrictEqual(
+    buttons(list).map((b) => b.textContent),
+    ["達美航空（DL）"]
+  );
+  buttons(list)[0].click();
+  let chips = env.elements.airlineSelection.children.map((c) => c.textContent);
+  assert.ok(chips.includes("達美航空（DL）"));
+
+  search.value = "DELTA";
+  fireEvent(search, "input");
+  assert.deepStrictEqual(
+    buttons(list).map((b) => b.textContent),
+    ["✓ 達美航空（DL）"]
+  );
+
+  search.value = "神鷹";
+  fireEvent(search, "input");
+  assert.deepStrictEqual(
+    buttons(list).map((b) => b.textContent),
+    ["神鷹航空（DE）"]
+  );
+  buttons(list)[0].click();
+
+  search.value = "Jet2";
+  fireEvent(search, "input");
+  assert.deepStrictEqual(
+    buttons(list).map((b) => b.textContent),
+    ["Jet2.com（LS）"]
+  );
+  buttons(list)[0].click();
+  chips = env.elements.airlineSelection.children.map((c) => c.textContent);
+  assert.ok(chips.includes("神鷹航空（DE）"));
+  assert.ok(chips.includes("Jet2.com（LS）"));
+
+  search.value = "QANTAS";
+  fireEvent(search, "input");
+  assert.strictEqual(buttons(list).length, 0);
+  assert.match(list.children[0].textContent, /找不到符合的航空公司/);
+  assert.strictEqual(focusCalls, 0);
+  assert.strictEqual(calls.length, 1);
   console.log("OK");
 })().catch((error) => { console.error(error); process.exit(1); });
 """)
