@@ -71,6 +71,8 @@ assert.strictEqual(
   "日本・關西國際機場（KIX）"
 );
 assert.strictEqual(L.airportLabelForCode(airports, "XYZ"), "XYZ");
+assert.strictEqual(L.airportLabelForCode(airports, "KUL"), "KUL");
+assert.strictEqual(L.resolveDestinationCode("KUL", airports), "KUL");
 assert.strictEqual(L.resolveDestinationCode(" kix "), "KIX");
 assert.strictEqual(
   L.resolveDestinationCode("日本・關西國際機場（KIX）", airports),
@@ -231,6 +233,8 @@ console.log("OK");
         self.assertIn('id="revertSettingsButton"', html)
         self.assertIn('id="airlineDropdownButton"', html)
         self.assertIn('id="airlinePanel"', html)
+        self.assertIn('id="destinationClearButton"', html)
+        self.assertIn('aria-label="清除目的地"', html)
         self.assertNotIn("autofocus", html)
         self.assertIn(">還原變更<", html)
         self.assertIn("表單最下方「套用」", html)

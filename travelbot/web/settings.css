@@ -160,6 +160,35 @@ button:focus-visible {
   position: relative;
 }
 
+.combo-input {
+  position: relative;
+}
+
+.combo-input input {
+  padding-right: 48px;
+}
+
+.combo-clear {
+  position: absolute;
+  top: 50%;
+  right: 2px;
+  width: 40px;
+  min-height: 40px;
+  padding: 0;
+  transform: translateY(-50%);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 1.25rem;
+  line-height: 1;
+}
+
+.combo-clear:hover,
+.combo-clear:focus {
+  background: #e8edf2;
+  color: var(--text);
+}
+
 .combo-trigger {
   width: 100%;
 }

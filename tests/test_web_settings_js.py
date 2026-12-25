@@ -102,7 +102,7 @@ function settingsData(overrides) {
     date_bounds: { start_min: "2026-12-23" },
     airports: [
       { code: "FUK", zh: "福岡機場", en: "Fukuoka Airport", country: "日本" },
-      { code: "TPE", zh: "桃園國際機場", en: "Taoyuan International Airport", country: "台灣" },
+      { code: "FRA", zh: "法蘭克福機場", en: "Frankfurt Airport", country: "德國" },
       { code: "KIX", zh: "關西國際機場", en: "Kansai International Airport", country: "日本" },
     ],
     airlines_catalog: [
@@ -148,7 +148,8 @@ function makeEnv(fetchImpl, options) {
   const ids = [
     "bootStatus", "app", "authError", "authErrorMessage", "toastSuccess",
     "toastError", "routeSummary", "settingsForm", "destinationCombo",
-    "destinationInput", "destinationList", "startDate", "endDate",
+    "destinationInput", "destinationClearButton", "destinationList",
+    "startDate", "endDate",
     "airlineSelection", "airlineCombo", "airlineDropdownButton",
     "airlinePanel", "airlineSearchInput", "airlineList",
     "addAirlineInput", "addAirlineButton", "notifyEnabled", "notifyTime",
@@ -175,7 +176,9 @@ function makeEnv(fetchImpl, options) {
     elements[id].ownerDocument = document;
   });
   elements.destinationCombo.appendChild(elements.destinationInput);
+  elements.destinationCombo.appendChild(elements.destinationClearButton);
   elements.destinationCombo.appendChild(elements.destinationList);
+  elements.destinationClearButton.hidden = true;
   elements.airlineCombo.appendChild(elements.airlineDropdownButton);
   elements.airlineCombo.appendChild(elements.airlinePanel);
   elements.airlinePanel.appendChild(elements.airlineSearchInput);
@@ -886,7 +889,7 @@ class WebSettingsJsTests(unittest.TestCase):
     buttons(env.elements.destinationList).map((b) => b.textContent),
     [
       "日本・福岡機場（FUK）",
-      "台灣・桃園國際機場（TPE）",
+      "德國・法蘭克福機場（FRA）",
       "日本・關西國際機場（KIX）",
     ]
   );
@@ -1072,6 +1075,85 @@ class WebSettingsJsTests(unittest.TestCase):
     buttons(list).map((b) => b.textContent),
     ["easyJet（U2）"]
   );
+  assert.strictEqual(focusCalls, 0);
+  console.log("OK");
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
+    def test_AC1_destination_clear_button_clears_and_opens_full_list_without_focus(self) -> None:
+        self._run(r"""
+(async () => {
+  const calls = [];
+  const savedBodies = [];
+  const env = makeEnv(bootstrapFetch(calls, savedBodies), {
+    stored: "long-token",
+  });
+  await env.fire();
+  const initialCalls = calls.length;
+  const input = env.elements.destinationInput;
+  const clear = env.elements.destinationClearButton;
+  const list = env.elements.destinationList;
+
+  assert.strictEqual(input.value, "日本・福岡機場（FUK）");
+  assert.strictEqual(clear.hidden, false);
+  assert.strictEqual(list.hidden, true);
+  assert.strictEqual(focusCalls, 0);
+
+  // Clicking X clears the whole draft, hides X, opens all airports, and
+  // neither focuses the input nor sends an API request.
+  clear.click();
+  assert.strictEqual(input.value, "");
+  assert.strictEqual(clear.hidden, true);
+  assert.strictEqual(list.hidden, false);
+  assert.strictEqual(input.attrs["aria-expanded"], "true");
+  assert.deepStrictEqual(
+    buttons(list).map((b) => b.textContent),
+    [
+      "日本・福岡機場（FUK）",
+      "德國・法蘭克福機場（FRA）",
+      "日本・關西國際機場（KIX）",
+    ]
+  );
+  assert.strictEqual(focusCalls, 0);
+  assert.strictEqual(calls.length, initialCalls);
+
+  // Typing shows X again and filters the list; selecting restores X and
+  // closes the list.
+  input.value = "kix";
+  fireEvent(input, "input");
+  assert.strictEqual(clear.hidden, false);
+  assert.deepStrictEqual(
+    buttons(list).map((b) => b.textContent),
+    ["日本・關西國際機場（KIX）"]
+  );
+  buttons(list)[0].click();
+  assert.strictEqual(input.value, "日本・關西國際機場（KIX）");
+  assert.strictEqual(clear.hidden, false);
+  assert.strictEqual(list.hidden, true);
+
+  // Manually deleting all text hides X; focusing/opening lists all airports.
+  input.value = "";
+  fireEvent(input, "input");
+  assert.strictEqual(clear.hidden, true);
+  assert.strictEqual(list.hidden, false);
+  assert.strictEqual(buttons(list).length, 3);
+
+  // Clearing then applying is rejected client-side with no PUT.
+  clear.click();
+  assert.strictEqual(input.value, "");
+  assert.strictEqual(clear.hidden, true);
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 0);
+  assert.match(env.elements.toastError.textContent, /目的地需為 3 碼/);
+  assert.strictEqual(focusCalls, 0);
+
+  // Revert reloads the saved full label and shows X again.
+  env.elements.revertSettingsButton.click();
+  await flush(10);
+  assert.strictEqual(input.value, "日本・福岡機場（FUK）");
+  assert.strictEqual(clear.hidden, false);
+  assert.strictEqual(calls.length, initialCalls + 1);
   assert.strictEqual(focusCalls, 0);
   console.log("OK");
 })().catch((error) => { console.error(error); process.exit(1); });

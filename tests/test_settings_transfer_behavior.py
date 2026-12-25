@@ -213,6 +213,8 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page.status_code, 200)
         self.assertIn('id="airlineDropdownButton"', page.text)
         self.assertIn('id="airlinePanel"', page.text)
+        self.assertIn('id="destinationClearButton"', page.text)
+        self.assertIn('aria-label="清除目的地"', page.text)
         self.assertIn("country", page.text)
         self.assertNotIn("autofocus", page.text)
 
@@ -222,7 +224,7 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(settings.status_code, 200)
         payload = settings.json()
         airports = {entry["code"]: entry for entry in payload["airports"]}
-        self.assertEqual(len(airports), 192)
+        self.assertEqual(len(airports), 177)
         self.assertTrue(all(entry["country"].strip() for entry in airports.values()))
         self.assertEqual(airports["FUK"]["country"], "日本")
         self.assertEqual(airports["HKG"]["country"], "香港")
@@ -264,6 +266,52 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 for entry in settings2.json()["airports"]
             )
         )
+
+    async def test_AC1_AC2_AC3_clear_button_markers_and_removed_code_compat(
+        self,
+    ) -> None:
+        provider = ScenarioProvider(direct_prices=(16780,))
+        app, client = await self._launch(provider=provider)
+
+        page = await client.get("/line/settings")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn('id="destinationClearButton"', page.text)
+        self.assertIn('aria-label="清除目的地"', page.text)
+        self.assertNotIn("autofocus", page.text)
+
+        token = await self._long_token(app, client)
+        auth = {"Authorization": f"Bearer {token}"}
+        settings = await client.get("/api/line-web/settings", headers=auth)
+        self.assertEqual(settings.status_code, 200)
+        airports = {
+            entry["code"]: entry for entry in settings.json()["airports"]
+        }
+        self.assertEqual(len(airports), 177)
+        self.assertEqual(airports["FRA"]["country"], "德國")
+        self.assertEqual(airports["CDG"]["country"], "法國")
+        self.assertEqual(airports["LHR"]["country"], "英國")
+        self.assertEqual(airports["SYD"]["country"], "澳洲")
+        self.assertEqual(airports["JFK"]["country"], "美國")
+        self.assertNotIn("KUL", airports)
+        self.assertNotIn("TPE", airports)
+        self.assertNotIn("ITM", airports)
+
+        applied = await client.put(
+            "/api/line-web/settings",
+            headers=auth,
+            json={
+                "destination": "kul",
+                "date_start": "2027-02-08",
+                "date_end": "2027-02-14",
+                "airlines": ["ci"],
+                "notify": {"enabled": False},
+            },
+        )
+        self.assertEqual(applied.status_code, 200, applied.text)
+        self.assertEqual(applied.json()["destination"], "KUL")
+        reloaded = await client.get("/api/line-web/settings", headers=auth)
+        self.assertEqual(reloaded.status_code, 200)
+        self.assertEqual(reloaded.json()["destination"], "KUL")
 
     async def test_AC4_AC5_AC6_web_query_fallback_cache_and_tag(
         self,
