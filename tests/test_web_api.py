@@ -415,9 +415,18 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
         )
         self.assertEqual(airports["FCO"]["en"], "Leonardo da Vinci–Fiumicino Airport")
         airlines = {entry["code"]: entry for entry in data["airlines_catalog"]}
+        self.assertEqual(len(airlines), 129)
         self.assertEqual(airlines["CI"]["zh"], "中華航空")
         self.assertIsNone(airlines["U2"]["zh"])
         self.assertEqual(airlines["U2"]["en"], "easyJet")
+        self.assertEqual(airlines["DL"]["zh"], "達美航空")
+        self.assertEqual(airlines["DE"]["zh"], "神鷹航空")
+        self.assertEqual(airlines["EY"]["zh"], "阿提哈德航空")
+        self.assertEqual(airlines["SU"]["zh"], "俄羅斯航空")
+        self.assertIsNone(airlines["LS"]["zh"])
+        self.assertEqual(airlines["LS"]["en"], "Jet2.com")
+        self.assertNotIn("QF", airlines)
+        self.assertNotIn("ET", airlines)
 
     async def test_AC1_existing_overrides_outside_dropdown_range_are_displayed(
         self,

@@ -94,7 +94,19 @@ assert.deepStrictEqual(L.filterAirports(airports, "福岡").map(a => a.code), ["
 assert.deepStrictEqual(L.filterAirports(airports, "KANSAI").map(a => a.code), ["KIX"]);
 assert.deepStrictEqual(L.filterAirports(airports, "羅馬").map(a => a.code), ["FCO"]);
 assert.deepStrictEqual(L.filterAirports(airports, "fuk 福岡").map(a => a.code), ["FUK"]);
-assert.deepStrictEqual(L.filterAirports(airports, "日本").length, 0);
+assert.deepStrictEqual(L.filterAirports(airports, "日本").map(a => a.code), ["FUK", "KIX"]);
+assert.deepStrictEqual(L.filterAirports(airports, "義大利").map(a => a.code), ["FCO"]);
+assert.deepStrictEqual(L.filterAirports(airports, "日本 福岡").map(a => a.code), ["FUK"]);
+assert.deepStrictEqual(L.filterAirports(airports, "義大利 羅馬").map(a => a.code), ["FCO"]);
+const countryAirports = [
+  ...airports,
+  { code: "FRA", zh: "法蘭克福機場", en: "Frankfurt Airport", country: "德國" },
+  { code: "LAS", zh: "拉斯維加斯哈里·瑞德國際機場", en: "Harry Reid International Airport", country: "美國" },
+];
+assert.deepStrictEqual(
+  L.filterAirports(countryAirports, "德國").map(a => a.code),
+  ["FRA", "LAS"]
+);
 assert.strictEqual(L.filterAirports(airports, "").length, 3);
 assert.strictEqual(L.filterAirports(airports, "zzz").length, 0);
 
@@ -277,6 +289,9 @@ console.log("OK");
         self.assertIn('id="airlinePanel"', html)
         self.assertIn('id="destinationClearButton"', html)
         self.assertIn('aria-label="清除目的地"', html)
+        self.assertIn(
+            'placeholder="輸入代碼、國家、中文或英文搜尋"', html
+        )
         self.assertNotIn("autofocus", html)
         parser = _ElementAncestors()
         parser.feed(html)

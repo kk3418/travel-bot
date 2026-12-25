@@ -215,6 +215,9 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('id="airlinePanel"', page.text)
         self.assertIn('id="destinationClearButton"', page.text)
         self.assertIn('aria-label="清除目的地"', page.text)
+        self.assertIn(
+            'placeholder="輸入代碼、國家、中文或英文搜尋"', page.text
+        )
         self.assertIn("country", page.text)
         self.assertNotIn("autofocus", page.text)
 
@@ -229,6 +232,15 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(airports["FUK"]["country"], "日本")
         self.assertEqual(airports["HKG"]["country"], "香港")
         self.assertEqual(airports["MFM"]["country"], "澳門")
+        airlines = {
+            entry["code"]: entry for entry in payload["airlines_catalog"]
+        }
+        self.assertEqual(len(airlines), 129)
+        self.assertEqual(airlines["DL"]["zh"], "達美航空")
+        self.assertEqual(airlines["DE"]["zh"], "神鷹航空")
+        self.assertEqual(airlines["LS"]["zh"], None)
+        self.assertEqual(airlines["LS"]["en"], "Jet2.com")
+        self.assertNotIn("QF", airlines)
 
         applied = await client.put(
             "/api/line-web/settings",
