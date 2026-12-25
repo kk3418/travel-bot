@@ -235,6 +235,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         offer = results[0].offers[0]
         self.assertEqual(offer.airline_code, "IT")
         self.assertEqual(offer.airline, "台灣虎航")
+        self.assertEqual(offer.stops, 0)
 
     async def test_search_drops_multi_airline_when_any_code_outside_allowlist(
         self,
@@ -352,6 +353,38 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         offer = results[0].offers[0]
         self.assertEqual(offer.airline_code, "CX")
         self.assertEqual(offer.airline, "國泰航空")
+        self.assertEqual(offer.stops, 1)
+
+    async def test_search_multi_airline_edge_airline_lists(self) -> None:
+        cases = (
+            ("empty", [], "no_results"),
+            ("non-list", "中華航空", "no_results"),
+            ("duplicate-name", ["中華航空", "中華航空"], "ok"),
+            ("single-verified-name", ["中華航空"], "ok"),
+        )
+        for label, airlines, expected_status in cases:
+            with self.subTest(label=label):
+                parsed = make_result_list(
+                    [
+                        make_flights(
+                            code="multi",
+                            name="中華航空",
+                            airlines=airlines,  # type: ignore[arg-type]
+                        )
+                    ]
+                )
+                provider = FastFlightsProvider(
+                    fetch_html=lambda _: FAKE_HTML,
+                    parse_html=lambda _: parsed,
+                    request_interval_seconds=0,
+                    retry_delay_seconds=0,
+                )
+                results = await provider.search(CRITERIA, now=NOW)
+                self.assertEqual(results[0].status, expected_status)
+                if expected_status == "ok":
+                    self.assertEqual(len(results[0].offers), 1)
+                    self.assertEqual(results[0].offers[0].airline_code, "CI")
+                    self.assertEqual(results[0].offers[0].stops, 0)
 
     async def test_search_deduplicates_identical_offers(self) -> None:
         parsed = make_result_list([make_flights(), make_flights()])
