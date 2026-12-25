@@ -17,11 +17,11 @@
 
 1. **criteria（`criteria.py`）**：合併個人設定與 config／當日動態預設，產生有效條件（目的地、出發日、回程日、航空公司清單）。
 2. **plan（`pricing.py`）**：驗證後交給 provider。
-3. **provider（`fast_flights_provider.py`）**：以 fast-flights 查 Google Flights 來回票價；重試延遲加入隨機 jitter（基準 × U(2/3, 4/3)），只降低固定節奏特徵，不保證避免驗證頁或限流。
-4. **outcome（`service.py`）**：依總價排序取最便宜前 20 筆；查價異常或無法解析的航班／日期靜默不顯示。
-5. **compose（`bot/line.py`／`bot/telegram.py`／`web_api.py`）**：LINE 每則 Flex carousel 最多 5 筆、Telegram 每則訊息最多 5 筆，超過拆成多則，最多 4 則共 20 筆；全部查詢失敗時 `/result` 回錯誤訊息、每日推播不送、API 回 `status=error`。設定網頁查詢直接回結構化 JSON（最多 20 筆），不送聊天訊息。
+3. **provider（`fast_flights_provider.py`）**：以 fast-flights 查 Google Flights 來回票價；先以去回程 `max_stops=0` 只查直飛（parser 只接受單段），重試延遲加入隨機 jitter（基準 × U(2/3, 4/3)），只降低固定節奏特徵，不保證避免驗證頁或限流。
+4. **outcome（`service.py`）**：依總價排序取最便宜前 20 筆；查價異常或無法解析的航班／日期靜默不顯示。第一次查詢若為 `no_results`（含套用航空公司 allowlist 後 0 筆）才再以去回程 `max_stops=1` 查一次；第二次結果一律標記 `stops=1`（轉機一次，可能去程或回程轉機）。第一次 `error` 不 fallback。
+5. **compose（`bot/line.py`／`bot/telegram.py`／`web_api.py`）**：LINE 每則 Flex carousel 最多 5 筆、Telegram 每則訊息最多 5 筆，超過拆成多則，最多 4 則共 20 筆；`stops=1` 的 offer 在 LINE Flex bubble 顯示「轉機 1 次」小標籤、Telegram 標題加 `<code>轉機 1 次</code>`、設定頁結果卡片顯示「轉機 1 次」tag，`stops=0` 直飛不顯示；全部查詢失敗時 `/result` 回錯誤訊息、每日推播不送、API 回 `status=error`。設定網頁查詢直接回結構化 JSON（最多 20 筆），不送聊天訊息。
 
-轉機限制固定為最多 1 次（去程與回程皆同）；fast-flights parser 以 1 或 2 段行程為支援範圍。
+轉機限制：第一次只查直飛，查無結果才 fallback 查最多 1 次轉機（去程與回程皆同）；fast-flights parser 的直接查詢只接受 1 段（直飛），轉機 fallback 以 1 或 2 段行程為支援範圍。
 
 ## 日期語意
 
@@ -40,9 +40,9 @@
 
 ## 快取／額度／限流模型
 
-- **當日快取**：同日同條件第一次有結果後快取在**單一 process 記憶體**，後續查詢不呼叫 provider、不扣次數；只有成功結果進快取（`error`／`no_results` 不快取）。
-- **每日額度（`daily_search_limit`）**：每日實際呼叫 Google Flights 上限，全體使用者與所有入口（LINE／Telegram 聊天、共用設定網頁、每日推播、HTTP API）共用；claim 在呼叫 provider 前計次（provider 失敗仍計 1 次）。
-- **短時限流（`rate_limit`）**：全域滑動視窗，只計實際呼叫 provider 的搜尋；快取命中不受限流影響；與每日額度同時觸發時，每日額度用盡優先。
+- **當日快取**：同日同條件第一次有結果後快取在**單一 process 記憶體**，後續查詢不呼叫 provider、不扣次數；只有成功結果進快取（`error`／`no_results` 不快取）；fallback 成功的結果也以原條件進快取。
+- **每日額度（`daily_search_limit`）**：每日實際呼叫 Google Flights 上限，全體使用者與所有入口（LINE／Telegram 聊天、共用設定網頁、每日推播、HTTP API）共用；每次 provider 呼叫（含直飛無結果後 fallback 的第二次）各 claim 1 次，claim 在呼叫 provider 前計次（provider 失敗仍計 1 次）。若 fallback 前額度已用盡，回 `quota_exhausted`（不呼叫第二次 provider）。
+- **短時限流（`rate_limit`）**：全域滑動視窗，只計實際呼叫 provider 的搜尋（含 fallback 第二次）；快取命中不受限流影響；與每日額度同時觸發時，每日額度用盡優先。每日推播沿用 `enforce_rate_limit=False`：fallback 的第二次仍會寫入限流事件，但不會因短時限流被擋（只受每日額度限制）；即時查詢／網頁／HTTP API 的第二次若被短時限流擋下回 `rate_limited`。
 
 ## SQLite tables 職責
 

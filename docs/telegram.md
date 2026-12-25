@@ -31,6 +31,6 @@ Telegram 提供以下兩個 slash 指令，使用英文指令與繁體中文回�
 
 ## 呈現與共用管線
 
-- 查詢結果與每日推播最多 20 筆、分成最多 4 則訊息（每則最多 5 筆）；每筆結果為精簡摘要（出發日、航空公司、來回總價），摘要行本身為訊息內可點連結（`parse_mode="HTML"` 的 `<a href="…">`，連到該筆 booking URL），明細（航線、去程時間／時長、回程日）收在 `<blockquote expandable>` 預設收合；不顯示 URL，也不附 inline URL 按鈕；每則訊息渲染後維持 ≤4096 字元（超出由尾端略過無法容納的優惠）。無失敗日期警告註記。
+- 查詢結果與每日推播最多 20 筆、分成最多 4 則訊息（每則最多 5 筆）；每筆結果為精簡摘要（出發日、航空公司、來回總價），摘要行本身為訊息內可點連結（`parse_mode="HTML"` 的 `<a href="…">`，連到該筆 booking URL），明細（航線、去程時間／時長、回程日）收在 `<blockquote expandable>` 預設收合；`stops=1`（轉機 fallback 結果）在標題「✈️ 低價機票提醒」後加上 `<code>轉機 1 次</code>` 小標籤，`stops=0` 直飛不顯示；每日推播與立即查詢共用相同 compose。不顯示 URL，也不附 inline URL 按鈕；每則訊息渲染後維持 ≤4096 字元（超出由尾端略過無法容納的優惠）。無失敗日期警告註記。
 - 每日額度全域共用；Telegram 去重使用 `getUpdates` 的 `update_id` offset（啟動時從 SQLite 還原），回應遺失或極窄窗 crash 仍可能重複一次，與 LINE at-least-once 限制相同。`getUpdates` 的 HTTP read timeout 大於長輪詢 timeout（預設 50 秒，read 60 秒）；callback 以 `answerCallbackQuery` 回應，錯誤只記 warning、不影響其他使用者。
 - 時間一律以 config `timezone` 計算本地時間（每日推播 `start_date` 規則與網頁相同），無個人時區。
