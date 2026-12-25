@@ -325,7 +325,7 @@ class FastFlightsProvider:
                     sorted(visible_codes),
                 )
                 continue
-            airline_code = _primary_code(item, visible_codes)
+            airline_code = _primary_code(item, visible_codes, name_to_code)
             airline = code_to_name.get(airline_code)
             if not airline:
                 names = getattr(item, "airlines", None)
@@ -369,16 +369,24 @@ class FastFlightsProvider:
         if not isinstance(item_type, str):
             return None
         normalized_type = item_type.strip().upper()
-        if normalized_type == "MULTI":
-            # A multi-airline itinerary cannot be attributed to one visible
-            # carrier; the strict allowlist rule drops it.
-            return None
-        if not _AIRLINE_CODE.fullmatch(normalized_type):
-            return None
-        codes = {normalized_type}
         names = getattr(item, "airlines", None)
         if not isinstance(names, list):
             return None
+        if normalized_type == "MULTI":
+            # Every named airline must be resolved to a metadata code; the
+            # caller then checks that all codes are in the user allowlist.
+            if not names:
+                return None
+            codes: set[str] = set()
+            for name in names:
+                code = name_to_code.get(str(name))
+                if code is None:
+                    return None
+                codes.add(code)
+            return frozenset(codes) if codes else None
+        if not _AIRLINE_CODE.fullmatch(normalized_type):
+            return None
+        codes = {normalized_type}
         for name in names:
             code = name_to_code.get(str(name))
             if code is None:
@@ -422,10 +430,21 @@ def build_query(
     )
 
 
-def _primary_code(item: Any, visible_codes: Iterable[str]) -> str:
+def _primary_code(
+    item: Any,
+    visible_codes: Iterable[str],
+    name_to_code: dict[str, str] | None = None,
+) -> str:
     item_type = str(getattr(item, "type", "")).strip().upper()
     if item_type in visible_codes:
         return item_type
+    if name_to_code:
+        names = getattr(item, "airlines", None)
+        if isinstance(names, list):
+            for name in names:
+                code = name_to_code.get(str(name))
+                if code in visible_codes:
+                    return code
     return sorted(visible_codes)[0]
 
 

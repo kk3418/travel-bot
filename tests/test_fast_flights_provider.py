@@ -214,7 +214,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([offer.airline_code for offer in offers], ["IT"])
         self.assertEqual(offers[0].total_price_twd, 16000)
 
-    async def test_search_drops_multi_airline_type(self) -> None:
+    async def test_search_accepts_multi_airline_when_all_codes_allowed(self) -> None:
         parsed = make_result_list(
             [
                 make_flights(
@@ -231,7 +231,127 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             retry_delay_seconds=0,
         )
         results = await provider.search(CRITERIA, now=NOW)
+        self.assertEqual(results[0].status, "ok")
+        offer = results[0].offers[0]
+        self.assertEqual(offer.airline_code, "IT")
+        self.assertEqual(offer.airline, "台灣虎航")
+
+    async def test_search_drops_multi_airline_when_any_code_outside_allowlist(
+        self,
+    ) -> None:
+        parsed = make_result_list(
+            [
+                make_flights(
+                    code="multi",
+                    name="中華航空",
+                    airlines=["中華航空", "長榮航空"],
+                )
+            ]
+        )
+        provider = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=lambda _: parsed,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(CRITERIA, now=NOW)
+        # CRITERIA allows IT and CI, not BR.
         self.assertEqual(results[0].status, "no_results")
+
+    async def test_search_drops_multi_airline_when_name_cannot_be_mapped(
+        self,
+    ) -> None:
+        parsed = make_result_list(
+            [
+                make_flights(
+                    code="multi",
+                    name="台灣虎航",
+                    airlines=["台灣虎航", "未知航空"],
+                )
+            ]
+        )
+        provider = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=lambda _: parsed,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(CRITERIA, now=NOW)
+        self.assertEqual(results[0].status, "no_results")
+
+    async def test_search_accepts_ci_de_multi_airline_in_fallback(self) -> None:
+        plan = SearchCriteria(
+            origin="TPE",
+            destination="FCO",
+            date_start=date(2027, 7, 5),
+            date_end=date(2027, 7, 15),
+            airlines=("CI", "DE"),
+        )
+        parsed = make_result_list(
+            [
+                make_flights(
+                    code="multi",
+                    name="中華航空",
+                    price=46854,
+                    departure_date=(2027, 7, 5),
+                    from_code="TPE",
+                    to_code="FCO",
+                    airlines=["中華航空", "神鷹航空"],
+                )
+            ],
+            airlines=[("CI", "中華航空"), ("DE", "神鷹航空")],
+        )
+        provider = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=lambda _: parsed,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(plan, now=NOW, max_stops=1)
+        self.assertEqual(results[0].status, "ok")
+        offer = results[0].offers[0]
+        self.assertEqual(offer.airline_code, "CI")
+        self.assertEqual(offer.airline, "中華航空")
+        self.assertEqual(offer.stops, 1)
+        self.assertEqual(offer.total_price_twd, 46854)
+
+    async def test_search_multi_airline_primary_code_uses_first_named_carrier(
+        self,
+    ) -> None:
+        # CX sorts after AF, so sorting visible codes would pick AF; the
+        # first listed carrier must win.
+        plan = SearchCriteria(
+            origin="TPE",
+            destination="CDG",
+            date_start=date(2027, 4, 8),
+            date_end=date(2027, 4, 15),
+            airlines=("CX", "AF"),
+        )
+        parsed = make_result_list(
+            [
+                make_flights(
+                    code="multi",
+                    name="國泰航空",
+                    price=56820,
+                    departure_date=(2027, 4, 8),
+                    from_code="TPE",
+                    to_code="CDG",
+                    airlines=["國泰航空", "法國航空"],
+                )
+            ],
+            airlines=[("CX", "國泰航空"), ("AF", "法國航空")],
+        )
+        provider = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=lambda _: parsed,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(plan, now=NOW, max_stops=1)
+        self.assertEqual(results[0].status, "ok")
+        offer = results[0].offers[0]
+        self.assertEqual(offer.airline_code, "CX")
+        self.assertEqual(offer.airline, "國泰航空")
 
     async def test_search_deduplicates_identical_offers(self) -> None:
         parsed = make_result_list([make_flights(), make_flights()])

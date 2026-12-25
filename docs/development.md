@@ -39,3 +39,9 @@ TRAVEL_BOT_CONFIG=config.json nohup .venv/bin/python -m travelbot >> travelbot.l
 ```
 
 此腳本建立暫存 config 與 SQLite、以動態預設日期跑一次每日搜尋、檢查記錄的 LINE payload（最多 4 則、每則最多 5 筆、最多 20 筆；quick reply 2 顆）與同日快取（不送真 LINE 訊息），並以真 HTTP socket 驗證 `GET /explore-flights-price`。
+
+多航空公司聯營（`MULTI`）allowlist 接受邏輯可用獨立的真 fast-flights 腳本驗證（需連網，涵蓋 FCO／MXP／CDG／JFK／LAX 案例）：
+
+```sh
+PYTHONPATH=. .venv/bin/python scripts/live_fast_flights_multi_check.py
+```
