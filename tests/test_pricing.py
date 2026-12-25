@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import unittest
 from datetime import date, time
 
@@ -227,6 +228,20 @@ class OfferFormattingTests(unittest.TestCase):
         text = compose_telegram(outcome)[0]
         self.assertNotIn("部分日期查價失敗", str(text))
         self.assertNotIn("⚠️", str(text))
+
+    def test_AC6_transfer_offer_text_includes_tag_only_when_stops(self) -> None:
+        direct = make_offer(stops=0)
+        transfer = make_offer(stops=1)
+        self.assertNotIn("轉機 1 次", format_offer_text(direct))
+        self.assertIn("轉機 1 次", format_offer_text(transfer))
+        self.assertNotIn(
+            "轉機 1 次",
+            json.dumps(build_offer_bubble(direct), ensure_ascii=False),
+        )
+        self.assertIn(
+            "轉機 1 次",
+            json.dumps(build_offer_bubble(transfer), ensure_ascii=False),
+        )
 
 
 if __name__ == "__main__":

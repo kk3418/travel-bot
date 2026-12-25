@@ -89,6 +89,7 @@ class RecordingProvider:
     def __init__(self, inner: FastFlightsProvider) -> None:
         self.inner = inner
         self.plans: list[SearchCriteria] = []
+        self.max_stops_calls: list[int] = []
         self.results: tuple[DateSearchResult, ...] = ()
 
     @property
@@ -96,10 +97,17 @@ class RecordingProvider:
         return self.inner.configured
 
     async def search(
-        self, criteria: SearchCriteria, *, now: datetime
+        self,
+        criteria: SearchCriteria,
+        *,
+        now: datetime,
+        max_stops: int = 0,
     ) -> tuple[DateSearchResult, ...]:
         self.plans.append(criteria)
-        self.results = await self.inner.search(criteria, now=now)
+        self.max_stops_calls.append(max_stops)
+        self.results = await self.inner.search(
+            criteria, now=now, max_stops=max_stops
+        )
         return self.results
 
     async def close(self) -> None:
@@ -289,7 +297,11 @@ class PlanOnlyProvider:
         self.plans: list[SearchCriteria] = []
 
     async def search(
-        self, criteria: SearchCriteria, *, now: datetime
+        self,
+        criteria: SearchCriteria,
+        *,
+        now: datetime,
+        max_stops: int = 0,
     ) -> tuple[DateSearchResult, ...]:
         self.plans.append(criteria)
         return (
@@ -345,9 +357,12 @@ async def run_past_dates_live() -> bool:
         f"shifted={stored.date_start}..{stored.date_end}"
     )
     assert result.status == "no_matches"
-    assert len(provider.plans) == 1
+    # Direct query had no results, so the service also tried the one-stop fallback.
+    assert len(provider.plans) == 2
     assert provider.plans[0].date_start == date(2026, 12, 15)
     assert provider.plans[0].date_end == date(2026, 12, 28)
+    assert provider.plans[1].date_start == date(2026, 12, 15)
+    assert provider.plans[1].date_end == date(2026, 12, 28)
     assert stored.date_start == date(2026, 12, 15)
     assert stored.date_end == date(2026, 12, 28)
     assert line.pushes == []

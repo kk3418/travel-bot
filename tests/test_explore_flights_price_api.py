@@ -563,6 +563,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
             "arrival_time",
             "duration_minutes",
             "total_price_twd",
+            "stops",
             "booking_url",
             "source",
             "queried_at",
@@ -574,6 +575,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(offer["departure_date"], "2027-02-08")
             self.assertEqual(offer["return_date"], "2027-02-13")
             self.assertTrue(offer["booking_url"])
+            self.assertEqual(offer["stops"], 0)
             self.assertEqual(offer["queried_at"], "2026-12-14T09:00:00+08:00")
         plan = self.provider.plans[0]
         self.assertEqual(plan.date_start, EXPLICIT_START)
@@ -1097,7 +1099,7 @@ class ExploreFlightsPriceCrossMidnightTests(unittest.IsolatedAsyncioTestCase):
                 self.started = asyncio.Event()
                 self.release = asyncio.Event()
 
-            async def search(self, criteria, *, now):
+            async def search(self, criteria, *, now, max_stops: int = 0):
                 self.plans.append(criteria)
                 if len(self.plans) == 1:
                     self.started.set()
@@ -1157,21 +1159,25 @@ class ExploreFlightsPriceCrossMidnightTests(unittest.IsolatedAsyncioTestCase):
                     )
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json()["status"], "no_results")
-                self.assertEqual(len(provider.plans), 2)
+                # Each no_results search tries direct then one-stop.
+                self.assertEqual(len(provider.plans), 4)
                 self.assertEqual(
-                    provider.plans[0].date_start, date(2026, 12, 15)
+                    [plan.date_start for plan in provider.plans],
+                    [
+                        date(2026, 12, 15),
+                        date(2026, 12, 15),
+                        date(2026, 12, 16),
+                        date(2026, 12, 16),
+                    ],
                 )
                 self.assertEqual(
                     provider.plans[0].date_end, date(2026, 12, 22)
                 )
                 self.assertEqual(
-                    provider.plans[1].date_start, date(2026, 12, 16)
+                    provider.plans[2].date_end, date(2026, 12, 23)
                 )
-                self.assertEqual(
-                    provider.plans[1].date_end, date(2026, 12, 23)
-                )
-                self.assertEqual(store.search_count(date(2026, 12, 14)), 1)
-                self.assertEqual(store.search_count(date(2026, 12, 15)), 1)
+                self.assertEqual(store.search_count(date(2026, 12, 14)), 2)
+                self.assertEqual(store.search_count(date(2026, 12, 15)), 2)
             finally:
                 store.close()
 
@@ -1214,10 +1220,20 @@ class ExploreFlightsPriceSerializationUnitTests(unittest.TestCase):
         serialized_offer = payload["offers"][0]
         self.assertEqual(serialized_offer["departure_time"], "08:30:00")
         self.assertEqual(serialized_offer["arrival_time"], "12:00:00")
+        self.assertEqual(serialized_offer["stops"], 0)
         self.assertEqual(
             serialized_offer["queried_at"],
             "2026-12-14T09:00:00+08:00",
         )
+
+    def test_serializes_transfer_stops_additively(self) -> None:
+        payload = _serialize_outcome(
+            SearchOutcome(
+                status="results",
+                offers=(make_offer(stops=1),),
+            )
+        )
+        self.assertEqual(payload["offers"][0]["stops"], 1)
 
     def test_no_results_outcome_carries_fixed_message(self) -> None:
         payload = _serialize_outcome(SearchOutcome(status="no_results"))

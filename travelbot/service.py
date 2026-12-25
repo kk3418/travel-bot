@@ -216,11 +216,15 @@ class TravelBotService:
     ) -> SearchOutcome:
         """Search once, reusing the day's cached result for the criteria.
 
+        Each cache miss first tries direct flights (max_stops=0). Only a
+        no_results outcome triggers one fallback provider call with
+        max_stops=1; each provider call claims its own quota/rate event.
         `manual` is kept for callers to express intent; the daily quota is
         shared by scheduled, manual, and HTTP searches and is claimed only on
         a cache miss. Cache entries are keyed by (local date, full criteria).
         ``enforce_rate_limit=False`` is used by daily pushes: they still count
-        as provider searches but are never blocked by the short-window limit.
+        as provider searches and write rate events, but are never blocked by
+        the short-window limit.
         """
         def resolve_for(today: date) -> SearchCriteria:
             if criteria_factory is not None:
@@ -249,50 +253,79 @@ class TravelBotService:
             prechecked = self._precheck_outcome(local_date, effective)
             if prechecked is not None:
                 return prechecked
-            claim = self.store.claim_search(
+            outcome = await self._search_attempt(
                 local_date,
                 current,
-                daily_limit=self.settings.daily_search_limit,
-                max_queries=(
-                    self.settings.rate_limit.max_queries
-                    if enforce_rate_limit
-                    else None
-                ),
-                window_minutes=self.settings.rate_limit.window_minutes,
+                effective,
+                enforce_rate_limit=enforce_rate_limit,
+                max_stops=0,
             )
-            if claim == "quota_exhausted":
-                return SearchOutcome(status="quota_exhausted")
-            if claim == "rate_limited":
-                return SearchOutcome(status="rate_limited")
-            try:
-                provider_results = await self.provider.search(
-                    effective, now=current
+            if outcome.status == "no_results":
+                logger.info(
+                    "No direct flights for %s->%s; retrying with one stop.",
+                    effective.origin,
+                    effective.destination,
                 )
-            except FlightSourceNotConfigured:
-                return SearchOutcome(status="unconfigured")
-            except Exception as error:
-                logger.exception("Flight provider search failed.")
-                return SearchOutcome(status="error", error_message=str(error))
-
-            by_date = {
-                item.departure_date: item
-                for item in provider_results
-                if item.departure_date == effective.date_start
-            }
-            result = by_date.get(effective.date_start)
-            if result is None:
-                result = DateSearchResult(
-                    departure_date=effective.date_start,
-                    return_date=effective.date_end,
-                    status="error",
-                    error_message="Provider omitted a requested date.",
+                outcome = await self._search_attempt(
+                    local_date,
+                    current,
+                    effective,
+                    enforce_rate_limit=enforce_rate_limit,
+                    max_stops=1,
                 )
-            outcome = select_outcome(
-                (result,), max_offers=MAX_RESULT_OFFERS
-            )
             if outcome.status == "results":
                 self._cache[self._cache_key(local_date, effective)] = outcome
             return outcome
+
+    async def _search_attempt(
+        self,
+        local_date: date,
+        current: datetime,
+        criteria: SearchCriteria,
+        *,
+        enforce_rate_limit: bool,
+        max_stops: int,
+    ) -> SearchOutcome:
+        """Claim one search event and run one provider call."""
+        claim = self.store.claim_search(
+            local_date,
+            current,
+            daily_limit=self.settings.daily_search_limit,
+            max_queries=(
+                self.settings.rate_limit.max_queries
+                if enforce_rate_limit
+                else None
+            ),
+            window_minutes=self.settings.rate_limit.window_minutes,
+        )
+        if claim == "quota_exhausted":
+            return SearchOutcome(status="quota_exhausted")
+        if claim == "rate_limited":
+            return SearchOutcome(status="rate_limited")
+        try:
+            provider_results = await self.provider.search(
+                criteria, now=current, max_stops=max_stops
+            )
+        except FlightSourceNotConfigured:
+            return SearchOutcome(status="unconfigured")
+        except Exception as error:
+            logger.exception("Flight provider search failed.")
+            return SearchOutcome(status="error", error_message=str(error))
+
+        by_date = {
+            item.departure_date: item
+            for item in provider_results
+            if item.departure_date == criteria.date_start
+        }
+        result = by_date.get(criteria.date_start)
+        if result is None:
+            result = DateSearchResult(
+                departure_date=criteria.date_start,
+                return_date=criteria.date_end,
+                status="error",
+                error_message="Provider omitted a requested date.",
+            )
+        return select_outcome((result,), max_offers=MAX_RESULT_OFFERS)
 
     @staticmethod
     def _cache_key(

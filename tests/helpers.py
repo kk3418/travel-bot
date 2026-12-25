@@ -111,6 +111,7 @@ def make_offer(
     booking_url: str = "https://www.google.com/travel/flights/search?tfs=test",
     source: str = "Google Flights（fast-flights）",
     queried_at: datetime | None = None,
+    stops: int = 0,
 ) -> FlightOffer:
     return FlightOffer(
         origin=origin,
@@ -127,6 +128,7 @@ def make_offer(
         source=source,
         queried_at=queried_at
         or datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei")),
+        stops=stops,
     )
 
 
@@ -154,20 +156,33 @@ class FakeFlightProvider:
         *,
         configured: bool = True,
         error: Exception | None = None,
+        results_by_max_stops: dict[int, tuple[DateSearchResult, ...]] | None = None,
+        errors_by_max_stops: dict[int, Exception] | None = None,
     ) -> None:
         self.results = results
         self.configured = configured
         self.error = error
+        self.results_by_max_stops = dict(results_by_max_stops or {})
+        self.errors_by_max_stops = dict(errors_by_max_stops or {})
         self.plans: list[SearchCriteria] = []
         self.nows: list[datetime] = []
+        self.max_stops_calls: list[int] = []
 
     async def search(
-        self, criteria: SearchCriteria, *, now: datetime
+        self,
+        criteria: SearchCriteria,
+        *,
+        now: datetime,
+        max_stops: int = 0,
     ) -> tuple[DateSearchResult, ...]:
         self.plans.append(criteria)
         self.nows.append(now)
-        if self.error is not None:
-            raise self.error
+        self.max_stops_calls.append(max_stops)
+        error = self.errors_by_max_stops.get(max_stops, self.error)
+        if error is not None:
+            raise error
+        if max_stops in self.results_by_max_stops:
+            return self.results_by_max_stops[max_stops]
         if self.results is not None:
             return self.results
         return (make_date_result(criteria.date_start),)

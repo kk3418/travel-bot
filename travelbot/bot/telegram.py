@@ -84,6 +84,9 @@ def offer_text(offer: FlightOffer) -> str:
         f"{_escape(offer.departure_date.isoformat())}｜"
         f"{_escape(offer.airline)}｜來回總價 NT${offer.total_price_twd:,}"
     )
+    title = "✈️ 低價機票提醒"
+    if offer.stops == 1:
+        title += " <code>轉機 1 次</code>"
     details = "\n".join(
         (
             f"{_escape(offer.origin)} ⇄ {_escape(offer.destination)}",
@@ -96,7 +99,7 @@ def offer_text(offer: FlightOffer) -> str:
         )
     )
     return (
-        "✈️ 低價機票提醒\n"
+        f"{title}\n"
         f'<a href="{_escape(offer.booking_url)}">{summary}</a>\n'
         f"<blockquote expandable>{details}</blockquote>"
     )

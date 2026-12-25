@@ -96,16 +96,33 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outbound.date, "2027-02-08")
         self.assertEqual(outbound.from_airport.airport, "TPE")
         self.assertEqual(outbound.to_airport.airport, "FUK")
-        self.assertEqual(outbound.max_stops, 1)
+        self.assertTrue(outbound.HasField("max_stops"))
+        self.assertEqual(outbound.max_stops, 0)
         self.assertEqual(list(outbound.airlines), ["IT", "CI"])
         self.assertEqual(inbound.date, "2027-02-13")
         self.assertEqual(inbound.from_airport.airport, "FUK")
         self.assertEqual(inbound.to_airport.airport, "TPE")
-        self.assertEqual(inbound.max_stops, 1)
+        self.assertTrue(inbound.HasField("max_stops"))
+        self.assertEqual(inbound.max_stops, 0)
         self.assertEqual(list(inbound.airlines), ["IT", "CI"])
         self.assertIn("hl=zh-TW", query.url())
         self.assertIn("curr=TWD", query.url())
         self.assertIn("tfs=", query.url())
+
+    def test_AC4_build_query_one_stop_applies_to_both_legs(self) -> None:
+        query = build_query(
+            CRITERIA, date(2027, 2, 8), date(2027, 2, 13), max_stops=1
+        )
+        info = Info.FromString(query.to_bytes())
+        outbound, inbound = info.data
+        self.assertTrue(outbound.HasField("max_stops"))
+        self.assertTrue(inbound.HasField("max_stops"))
+        self.assertEqual(outbound.max_stops, 1)
+        self.assertEqual(inbound.max_stops, 1)
+        with self.assertRaises(ValueError):
+            build_query(
+                CRITERIA, date(2027, 2, 8), date(2027, 2, 13), max_stops=2
+            )
 
     def test_build_query_supports_dynamic_destination_and_return_date(self) -> None:
         plan = SearchCriteria(
@@ -127,8 +144,8 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(inbound.from_airport.airport, "KIX")
         self.assertEqual(inbound.to_airport.airport, "TPE")
         self.assertEqual(list(outbound.airlines), ["CI", "BR"])
-        self.assertEqual(outbound.max_stops, 1)
-        self.assertEqual(inbound.max_stops, 1)
+        self.assertEqual(outbound.max_stops, 0)
+        self.assertEqual(inbound.max_stops, 0)
 
     async def test_search_returns_filtered_offer_with_return_date(self) -> None:
         provider = FastFlightsProvider(
@@ -149,6 +166,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(offer.total_price_twd, 16780)
         self.assertEqual(offer.return_date, date(2027, 2, 13))
         self.assertEqual(offer.source, "Google Flights（fast-flights）")
+        self.assertEqual(offer.stops, 0)
         self.assertTrue(offer.booking_url.startswith("https://www.google.com/"))
         self.assertEqual(offer.queried_at, NOW)
 
@@ -417,10 +435,13 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
-        results = await provider.search(plan, now=NOW)
+        direct = await provider.search(plan, now=NOW)
+        self.assertEqual(direct[0].status, "no_results")
+        results = await provider.search(plan, now=NOW, max_stops=1)
         self.assertEqual(results[0].status, "ok")
         offer = results[0].offers[0]
         self.assertEqual(offer.airline_code, "LJ")
+        self.assertEqual(offer.stops, 1)
         self.assertEqual(offer.departure_time, time(8, 0))
         self.assertEqual(offer.arrival_time, time(16, 30))
         self.assertEqual(offer.duration_minutes, 155 + 145 + 150)
@@ -465,8 +486,26 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
-        results = await provider.search(CRITERIA, now=NOW)
-        self.assertEqual(results[0].status, "no_results")
+        for max_stops in (0, 1):
+            with self.subTest(max_stops=max_stops):
+                results = await provider.search(
+                    CRITERIA, now=NOW, max_stops=max_stops
+                )
+                self.assertEqual(results[0].status, "no_results")
+
+    async def test_AC4_one_stop_search_marks_direct_outbound_as_transfer(self) -> None:
+        # fast-flights only exposes the outbound segments; the return leg can
+        # still be the one-stop leg, so anything found by the fallback query
+        # is tagged stops=1 even when the outbound itinerary is a single leg.
+        provider = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=lambda _: make_result_list([make_flights()]),
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(CRITERIA, now=NOW, max_stops=1)
+        self.assertEqual(results[0].status, "ok")
+        self.assertEqual(results[0].offers[0].stops, 1)
 
     async def test_nonstop_airport_and_date_mismatches_are_skipped(self) -> None:
         parsed = make_result_list(

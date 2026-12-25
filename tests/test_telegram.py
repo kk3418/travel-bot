@@ -234,6 +234,35 @@ class TelegramRenderTests(unittest.TestCase):
             )
             self.assertNotIn(oversized.booking_url, payload["text"])
 
+    def test_AC6_telegram_transfer_tag_only_for_transfer_offers(self) -> None:
+        direct = make_offer(stops=0)
+        transfer = make_offer(stops=1, total_price_twd=15980)
+        direct_text = offer_text(direct)
+        transfer_text = offer_text(transfer)
+        self.assertNotIn("轉機 1 次", direct_text)
+        self.assertIn("轉機 1 次", transfer_text)
+        self.assertIn("<code>轉機 1 次</code>", transfer_text)
+
+        payload = message_payloads(
+            compose_telegram(make_outcome((direct, transfer)))
+        )[0]
+        self.assertEqual(payload["text"].count("轉機 1 次"), 1)
+        self.assertIn("<code>轉機 1 次</code>", payload["text"])
+        self.assertNotIn("reply_markup", payload)
+
+    def test_AC6_twenty_transfer_offers_fit_telegram_limits(self) -> None:
+        offers = tuple(
+            make_offer(total_price_twd=15000 + index, stops=1)
+            for index in range(20)
+        )
+        messages = compose_telegram(make_outcome(offers))
+        self.assertEqual(
+            [len(message.offers) for message in messages], [5, 5, 5, 5]
+        )
+        for payload in message_payloads(messages):
+            self.assertLessEqual(len(payload["text"]), TELEGRAM_MAX_TEXT_CHARS)
+            self.assertEqual(payload["text"].count("轉機 1 次"), 5)
+
     def test_compose_returns_empty_for_non_results(self) -> None:
         self.assertEqual(compose_telegram(SearchOutcome(status="no_results")), ())
         self.assertEqual(compose_telegram(SearchOutcome(status="error")), ())
@@ -2655,9 +2684,11 @@ class NotifyDailyPushTests(_NotifyTestBase):
 
             def __init__(self) -> None:
                 self.plans = []
+                self.max_stops_calls = []
 
-            async def search(self, criteria, *, now):
+            async def search(self, criteria, *, now, max_stops: int = 0):
                 self.plans.append(criteria)
+                self.max_stops_calls.append(max_stops)
                 if criteria.destination == "KIX":
                     return (
                         make_date_result(
@@ -2707,7 +2738,12 @@ class NotifyDailyPushTests(_NotifyTestBase):
         self.assertEqual(
             [recipient for recipient, _ in line.push_requests], ["U-a"]
         )
-        self.assertEqual(len(provider.plans), 3)
+        self.assertEqual(
+            [(plan.destination, max_stops) for plan, max_stops in zip(
+                provider.plans, provider.max_stops_calls
+            )],
+            [("FUK", 0), ("KIX", 0), ("NRT", 0), ("NRT", 1)],
+        )
         self.assertEqual(
             store.get_daily_push_state("line:U-a", date(2026, 12, 14)),
             "notified",
@@ -2720,7 +2756,7 @@ class NotifyDailyPushTests(_NotifyTestBase):
             store.get_daily_push_state("line:U-c", date(2026, 12, 14)),
             "no_matches",
         )
-        self.assertEqual(store.search_count(date(2026, 12, 14)), 3)
+        self.assertEqual(store.search_count(date(2026, 12, 14)), 4)
 
     async def test_AC_B9_single_user_push_failure_does_not_affect_others(
         self,

@@ -398,6 +398,14 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
         )
         airports = {entry["code"]: entry for entry in data["airports"]}
         self.assertEqual(airports["FUK"]["zh"], "福岡機場")
+        self.assertEqual(airports["FUK"]["country"], "日本")
+        self.assertEqual(airports["HKG"]["country"], "香港")
+        self.assertEqual(airports["MFM"]["country"], "澳門")
+        self.assertEqual(airports["BWN"]["country"], "汶萊")
+        self.assertEqual(airports["DIL"]["country"], "東帝汶")
+        self.assertTrue(
+            all(entry["country"].strip() for entry in data["airports"])
+        )
         self.assertEqual(airports["FCO"]["en"], "Leonardo da Vinci–Fiumicino Airport")
         airlines = {entry["code"]: entry for entry in data["airlines_catalog"]}
         self.assertEqual(airlines["CI"]["zh"], "中華航空")
@@ -1217,7 +1225,8 @@ class LineWebQueryTests(LineWebApiTestBase):
         self.assertEqual(data["status"], "no_results")
         self.assertEqual(data["offers"], [])
         self.assertEqual(data["message"], "查無符合條件的機票。")
-        self.assertEqual(len(self.provider.plans), 1)
+        self.assertEqual(len(self.provider.plans), 2)
+        self.assertEqual(self.provider.max_stops_calls, [0, 1])
 
     async def test_AC7_unconfigured_and_error_outcomes_hide_error_detail(self) -> None:
         self.provider.configured = False

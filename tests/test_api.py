@@ -936,7 +936,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                 self.cancelled = asyncio.Event()
                 self._never = asyncio.Event()
 
-            async def search(self, criteria, *, now):
+            async def search(self, criteria, *, now, max_stops: int = 0):
                 self.started.set()
                 try:
                     await self._never.wait()
