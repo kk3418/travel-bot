@@ -14,6 +14,7 @@ from .codes import (
     DATE_PATTERN as _DATE_PATTERN,
     NOTIFY_TIME_PATTERN,
 )
+from .criteria import normalize_airlines
 from .models import UserNotifySettings, UserSearchSettings
 
 logger = logging.getLogger(__name__)
@@ -990,22 +991,18 @@ def _parse_stored_date_range(
 def _normalize_stored_airlines(
     value: tuple[str, ...] | list[str] | None,
 ) -> tuple[str, ...] | None:
+    """Validate and canonicalize an airline list before persistence.
+
+    Delegates to ``criteria.normalize_airlines`` so the command, web and
+    store paths share one normalizer. The raised exception stays a
+    ``ValueError`` (``SearchValidationError`` subclasses it); only the
+    message text differs from the former store-local errors. Delegation
+    also accepts lowercase input (e.g. ``"ci"``), which live callers never
+    send because they normalize before persisting.
+    """
     if value is None:
         return None
-    if not isinstance(value, (tuple, list)):
-        raise ValueError(
-            "airlines must be a non-empty list of 2-character IATA airline codes."
-        )
-    codes: set[str] = set()
-    for item in value:
-        if not isinstance(item, str) or not _AIRLINE_PATTERN.fullmatch(item):
-            raise ValueError(
-                "airlines must contain only 2-character uppercase airline codes."
-            )
-        codes.add(item)
-    if not codes:
-        raise ValueError("airlines must contain at least one airline.")
-    return tuple(sorted(codes))
+    return normalize_airlines(value)
 
 
 def _parse_stored_airlines(
