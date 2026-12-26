@@ -38,24 +38,6 @@
     return `${year}-${month}-${day}`;
   }
 
-  function addDays(isoDate, days) {
-    const ms = parseIsoDate(isoDate);
-    if (ms === null || !Number.isInteger(days)) return null;
-    return formatIsoDate(ms + days * 86400000);
-  }
-
-  function buildDateOptions(startIso, endIso) {
-    const start = parseIsoDate(startIso);
-    const end = parseIsoDate(endIso);
-    if (start === null || end === null || start > end) return [];
-    const options = [];
-    for (let cursor = start; cursor <= end; cursor += 86400000) {
-      options.push(formatIsoDate(cursor));
-      if (options.length > 10000) break;
-    }
-    return options;
-  }
-
   function adjustReturnDate(startIso, previousEndIso) {
     const start = parseIsoDate(startIso);
     const fallback =
@@ -308,8 +290,6 @@
   return {
     parseIsoDate,
     formatIsoDate,
-    addDays,
-    buildDateOptions,
     adjustReturnDate,
     filterAirports,
     formatAirportLabel,

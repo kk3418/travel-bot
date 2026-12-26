@@ -36,12 +36,7 @@ from .bot.telegram import HttpTelegramClient, TelegramPoller
 from .models import SearchCriteria
 from .provider import FlightProvider
 from .scheduler import DailyScheduler
-from .serialization import (
-    QUERY_NO_RESULTS_MESSAGE,
-    QUERY_STATUS_MESSAGES,
-    serialize_offer as _serialize_offer,
-    serialize_outcome as _serialize_outcome,
-)
+from .serialization import serialize_outcome as _serialize_outcome
 from .service import RATE_LIMITED_MESSAGE, TravelBotService
 from .store import NotificationStore
 from .web_api import register_line_web_routes

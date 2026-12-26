@@ -21,12 +21,12 @@ from tests.helpers import (
     seed_notify_setting,
 )
 from travelbot.api import (
-    QUERY_NO_RESULTS_MESSAGE,
     QUERY_TOKEN_UNCONFIGURED_MESSAGE,
     _authorized,
     _serialize_outcome,
     create_app,
 )
+from travelbot.serialization import QUERY_NO_RESULTS_MESSAGE
 from travelbot.models import SearchOutcome, UserSearchSettings
 from travelbot.service import (
     GLOBAL_ERROR_MESSAGE,

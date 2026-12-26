@@ -177,20 +177,6 @@ def _offer_detail_lines(offer: FlightOffer) -> tuple[str, ...]:
     )
 
 
-def format_offer_text(offer: FlightOffer) -> str:
-    """Legacy text layout, kept as the parity reference for tests."""
-    title = "✈️ 低價機票提醒："
-    if offer.stops == 1:
-        title = f"✈️ 低價機票提醒（{TRANSFER_TAG_TEXT}）："
-    return "\n".join(
-        (
-            title,
-            *_offer_detail_lines(offer),
-            f"查看 Google Flights：{offer.booking_url}",
-        )
-    )
-
-
 def _bubble_text(text: str, **options: object) -> dict[str, object]:
     return {"type": "text", "text": text, "wrap": True, **options}
 

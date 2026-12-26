@@ -66,16 +66,6 @@ const L = require(process.argv[1]);
 assert.strictEqual(L.parseIsoDate("2026-12-23"), Date.UTC(2026, 11, 23));
 assert.strictEqual(L.parseIsoDate("2026-02-30"), null);
 assert.strictEqual(L.parseIsoDate("2026-2-3"), null);
-assert.strictEqual(L.addDays("2026-12-23", 180), "2027-06-21");
-assert.strictEqual(L.addDays("2027-02-28", 1), "2027-03-01");
-
-const startOptions = L.buildDateOptions("2026-12-23", "2027-06-21");
-assert.strictEqual(startOptions.length, 181);
-assert.strictEqual(startOptions[0], "2026-12-23");
-assert.strictEqual(startOptions[startOptions.length - 1], "2027-06-21");
-const returnOptions = L.buildDateOptions("2027-02-08", "2027-03-10");
-assert.strictEqual(returnOptions.length, 31);
-assert.deepStrictEqual(L.buildDateOptions("2027-02-08", "2027-02-07"), []);
 
 assert.strictEqual(L.adjustReturnDate("2027-02-08", "2027-02-01"), "2027-02-08");
 assert.strictEqual(L.adjustReturnDate("2027-02-08", "2027-02-08"), "2027-02-08");

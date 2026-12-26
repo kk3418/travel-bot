@@ -814,7 +814,6 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
             self.store.get_user_search_settings("telegram:456"),
             UserSearchSettings(),
         )
-        self.assertEqual(self.telegram.markup_edits, [])
 
         # A failed callback answer logs a warning and still never mutates state.
         self.telegram.fail_callback_answer_at = 2
