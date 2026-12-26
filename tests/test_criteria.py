@@ -241,6 +241,26 @@ class ResolveCriteriaTests(unittest.TestCase):
             )
         self.assertEqual(raised.exception.field, "date_start")
 
+    def test_resolution_treats_only_none_airlines_as_unrestricted(self) -> None:
+        settings = make_settings(Path("/tmp"))
+        criteria = resolve_criteria(
+            settings,
+            UserSearchSettings(airlines=None),
+            today=date(2026, 12, 21),
+        )
+        self.assertEqual(criteria.airlines, ())
+        for empty in ([], ()):
+            with self.subTest(empty=empty):
+                with self.assertRaises(SearchValidationError) as raised:
+                    resolve_criteria(
+                        settings,
+                        UserSearchSettings(
+                            airlines=empty,  # type: ignore[arg-type]
+                        ),
+                        today=date(2026, 12, 21),
+                    )
+                self.assertEqual(raised.exception.field, "airlines")
+
 
 class ExpiredDateShiftingTests(unittest.TestCase):
     def test_AC19_expired_dates_shift_to_tomorrow_preserving_days(self) -> None:

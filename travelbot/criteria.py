@@ -244,7 +244,7 @@ def resolve_criteria(
         date_start, date_end = default_date_range(today)
     airlines = (
         normalize_airlines(overrides.airlines)
-        if overrides.airlines
+        if overrides.airlines is not None
         else ()
     )
     criteria = SearchCriteria(

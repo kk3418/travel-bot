@@ -1,7 +1,7 @@
 # 已知限制
 
 - 當日快取與查詢鎖只在單一 service process 記憶體；重啟後當天可能重新查詢；請維持單一 uvicorn process、不要多 worker。只有成功結果進快取（`error`／`no_results` 不快取）。
-- 預設日期為明天出發～+7 天回程（含頭尾 8 天），隨當日變動（跨日重算）；個人設定的固定日期（LINE／Telegram 共用設定網頁）不每日重算，但跨日後若出發日早於今天會自動順延到明天起並維持相同天數。時區以 config `timezone` 為準。設定網頁提供「還原變更」重新載入 server 已存值；不提供清除回預設的 UI。
+- 預設日期為明天出發～+7 天回程（含頭尾 8 天），隨當日變動（跨日重算）；個人設定的固定日期（LINE／Telegram 共用設定網頁）不每日重算，但跨日後若出發日早於今天會自動順延到明天起並維持相同天數。時區以 config `timezone` 為準。設定網頁提供「還原變更」重新載入 server 已存值；不提供清除所有設定回預設的 UI（航空公司限制可取消勾選「僅限特定航空」後套用清除回不限）。升級新版後，部署前已開啟的設定頁分頁請重新整理：舊頁面載入的 JS 與新 `airlines:null` API 契約不相容，可能無法套用，或把版本升級前的舊清單寫回。
 - Google Flights 可能以驗證頁限流，屬外部風險，jitter 不保證避免。查詢先以去回程 `max_stops=0` 查直飛，parser 只接受 1 段行程；直飛 `no_results` 才再以 `max_stops=1` 查一次，parser 以 1 或 2 段（0 或 1 次轉機）行程為支援範圍，超過 2 段、缺時間／時長、負 layover 一律靜默略過。**預設不限航空公司**：查詢不帶 airline filter，parser 不因航空公司不在 repo 129 家對照表或無法對應 metadata 代碼而略過，多航空公司聯營（`type='multi'`）一律接受；航空公司代碼／名稱以 `item.type`（2 碼代碼）、metadata 名稱對照、`item.airlines` 原名取最佳可得值（至少一項非空；完全無航空公司識別或無 metadata 時仍略過）。**勾選「僅限特定航空」時**：查詢帶所選航空公司 filter，parser 只接受可見航空公司全部在清單內的行程；聯營行程需 `item.airlines` 全部名稱都能對照 metadata 代碼且全部在清單內（主航空公司／`airline_code` 取第一家對應代碼；空清單、非清單、重複名稱去重、單一已驗證代碼接受、任一航空公司不在清單或無法對應則略過）；Google airline filter 本身可能回 0 筆（例如 TPE⇄FCO 的 CI+DE 需同時選 CI 與 DE）。fallback 結果無法分辨是去程或回程轉機（parser 只解析去程 segments），一律標記 `stops=1` 與「轉機 1 次」tag；直接查詢的單段防禦也只驗證去程 segments，回程是否轉機仍依賴 Google 遵守 `max_stops=0`（若 Google 忽略 filter，回程轉機行程可能被標為直飛）。無直飛的路線每次查詢會多用 1 次 provider 呼叫（各計 1 次每日額度與限流），可調高 `config.json` 的 `daily_search_limit`／`rate_limit.max_queries`。
 - 多使用者每日推播按收件人數消耗 LINE push 額度；不同使用者可在不同時間到點，各自有效條件不同時各自搜尋、各自計入每日共用額度（無 per-group 保留）。每人每日最多一次；服務在到點分鐘未運行或時間已過不補推。
 - 短時限流為全域合計且只存事件時間在 SQLite；無法按使用者區分，超限時所有人都會被暫時擋下至視窗滑出；每日排程推播不受阻擋但仍會消耗視窗額度（可能延長手動查詢被限流的時間）。
