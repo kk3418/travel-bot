@@ -231,6 +231,43 @@ assert.strictEqual(
   false
 );
 
+assert.strictEqual(
+  L.normalizeDraft(
+    { airlines: ["ci"], limitAirlines: true },
+    airports
+  ).limitAirlines,
+  true
+);
+assert.strictEqual(
+  L.normalizeDraft({ airlines: ["ci"] }, airports).limitAirlines,
+  true
+);
+assert.strictEqual(
+  L.normalizeDraft({ airlines: [] }, airports).limitAirlines,
+  false
+);
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], limitAirlines: true, notifyEnabled: false, notifyTime: "" },
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], limitAirlines: false, notifyEnabled: false, notifyTime: "" }
+  ),
+  false
+);
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], limitAirlines: false, notifyEnabled: false, notifyTime: "" },
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: [], limitAirlines: false, notifyEnabled: false, notifyTime: "" }
+  ),
+  true
+);
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["CI"], limitAirlines: true, notifyEnabled: false, notifyTime: "" },
+    { destination: "FUK", dateStart: "2027-02-08", dateEnd: "2027-02-15", airlines: ["BR"], limitAirlines: true, notifyEnabled: false, notifyTime: "" }
+  ),
+  false
+);
+
 assert.strictEqual(L.isValidNotifyTime("00:00"), true);
 assert.strictEqual(L.isValidNotifyTime("23:59"), true);
 assert.strictEqual(L.isValidNotifyTime("9:00"), false);
@@ -287,6 +324,9 @@ console.log("OK");
         self.assertIn('id="revertSettingsButton"', html)
         self.assertIn('id="airlineDropdownButton"', html)
         self.assertIn('id="airlinePanel"', html)
+        self.assertIn('id="limitAirlinesCheckbox"', html)
+        self.assertIn('id="airlineFilterSection" hidden', html)
+        self.assertIn("僅限特定航空", html)
         self.assertIn('id="destinationClearButton"', html)
         self.assertIn('aria-label="清除目的地"', html)
         self.assertIn(
@@ -298,6 +338,14 @@ console.log("OK");
         self.assertIn(
             "destinationCombo",
             parser.ancestors.get("destinationClearButton", []),
+        )
+        self.assertIn(
+            "airlineFilterSection",
+            parser.ancestors.get("airlineDropdownButton", []),
+        )
+        self.assertNotIn(
+            "airlineFilterSection",
+            parser.ancestors.get("limitAirlinesCheckbox", []),
         )
         self.assertIn(">還原變更<", html)
         self.assertIn("表單最下方「套用」", html)

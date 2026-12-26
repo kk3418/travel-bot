@@ -386,10 +386,7 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
         self.assertEqual(data["destination"], "FUK")
         self.assertEqual(data["date_start"], DEFAULT_START.isoformat())
         self.assertEqual(data["date_end"], DEFAULT_END.isoformat())
-        self.assertEqual(
-            data["airlines"],
-            sorted(self.settings.airlines),
-        )
+        self.assertIsNone(data["airlines"])
         self.assertEqual(data["notify"], {"enabled": False, "time": None})
         self.assertEqual(data["today"], TODAY.isoformat())
         self.assertEqual(
@@ -478,6 +475,101 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
             self.store.get_user_search_settings("line:U-user").destination,
             "KUL",
         )
+
+    async def test_AC7_put_settings_null_airlines_clears_restriction(self) -> None:
+        token = await self.long_token()
+        headers = self.bearer(token)
+        restricted = await self.client.put(
+            "/api/line-web/settings",
+            headers=headers,
+            json={
+                "destination": "KIX",
+                "date_start": "2030-01-01",
+                "date_end": "2030-01-10",
+                "airlines": ["BR", "CI"],
+                "notify": {"enabled": False},
+            },
+        )
+        self.assertEqual(restricted.status_code, 200)
+        self.assertEqual(restricted.json()["airlines"], ["BR", "CI"])
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-user").airlines,
+            ("BR", "CI"),
+        )
+
+        cleared = await self.client.put(
+            "/api/line-web/settings",
+            headers=headers,
+            json={
+                "destination": "KIX",
+                "date_start": "2030-01-01",
+                "date_end": "2030-01-10",
+                "airlines": None,
+                "notify": {"enabled": False},
+            },
+        )
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertIsNone(cleared.json()["airlines"])
+        saved = self.store.get_user_search_settings("line:U-user")
+        self.assertEqual(saved.destination, "KIX")
+        self.assertIsNone(saved.airlines)
+        rows = self.store._connection.execute(
+            "SELECT COUNT(*) FROM user_airline_settings WHERE user_id = ?",
+            ("line:U-user",),
+        ).fetchone()[0]
+        self.assertEqual(rows, 0)
+
+        # Omitting the airlines key is equivalent to null (unrestricted).
+        self.store.save_user_search_settings(
+            "line:U-user",
+            UserSearchSettings(
+                destination="KIX",
+                date_start=date(2030, 1, 1),
+                date_end=date(2030, 1, 10),
+                airlines=("JL",),
+            ),
+            NOW,
+        )
+        omitted = await self.client.put(
+            "/api/line-web/settings",
+            headers=headers,
+            json={
+                "destination": "KIX",
+                "date_start": "2030-01-01",
+                "date_end": "2030-01-10",
+                "notify": {"enabled": False},
+            },
+        )
+        self.assertEqual(omitted.status_code, 200, omitted.text)
+        self.assertIsNone(omitted.json()["airlines"])
+        self.assertIsNone(
+            self.store.get_user_search_settings("line:U-user").airlines
+        )
+
+    async def test_AC7_put_settings_rejects_empty_or_non_list_airlines(
+        self,
+    ) -> None:
+        token = await self.long_token()
+        headers = self.bearer(token)
+        base = {
+            "destination": "KIX",
+            "date_start": "2030-01-01",
+            "date_end": "2030-01-10",
+            "notify": {"enabled": False},
+        }
+        for value in ([], "", "CI", 123, True, ["CI", "!!"], [123], {"a": 1}):
+            with self.subTest(value=value):
+                response = await self.client.put(
+                    "/api/line-web/settings",
+                    headers=headers,
+                    json={**base, "airlines": value},
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json()["field"], "airlines")
+                self.assertIsNone(
+                    self.store.get_user_search_settings("line:U-user").airlines
+                )
+        self.assertEqual(self.provider.plans, [])
 
     async def test_AC1_AC8_put_whole_settings_saves_every_field_atomically(
         self,
@@ -988,9 +1080,7 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
             "/api/line-web/settings/airlines/reset", headers=headers
         )
         self.assertEqual(reset.status_code, 200)
-        self.assertEqual(
-            reset.json()["airlines"], sorted(self.settings.airlines)
-        )
+        self.assertIsNone(reset.json()["airlines"])
         self.assertEqual(reset.json()["destination"], "KIX")
         self.assertIsNone(
             self.store.get_user_search_settings("line:U-user").airlines
@@ -1002,6 +1092,7 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
             {"airlines": ["CI", "!!"]},
             {"airlines": ["CI", 123]},
             {"airlines": "CI"},
+            {"airlines": None},
             {},
         ):
             with self.subTest(body=body):
@@ -1133,7 +1224,7 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
         self.assertEqual(data["destination"], "FUK")
         self.assertEqual(data["date_start"], DEFAULT_START.isoformat())
         self.assertEqual(data["date_end"], DEFAULT_END.isoformat())
-        self.assertEqual(data["airlines"], sorted(self.settings.airlines))
+        self.assertIsNone(data["airlines"])
         self.assertEqual(data["notify"], {"enabled": False, "time": None})
         self.assertEqual(
             self.store.get_user_search_settings("line:U-a"),
@@ -1412,6 +1503,9 @@ class LineWebStaticPageTests(LineWebApiTestBase):
             'id="destinationInput"',
             'id="startDate" type="date"',
             'id="endDate" type="date"',
+            'id="limitAirlinesCheckbox"',
+            'id="airlineFilterSection" hidden',
+            '僅限特定航空',
             'id="airlineList"',
             'id="airlineSearchInput"',
             'id="addAirlineInput"',

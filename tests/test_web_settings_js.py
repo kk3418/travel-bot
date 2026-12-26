@@ -153,6 +153,7 @@ function makeEnv(fetchImpl, options) {
     "toastError", "routeSummary", "settingsForm", "destinationCombo",
     "destinationInput", "destinationClearButton", "destinationList",
     "startDate", "endDate",
+    "limitAirlinesCheckbox", "airlineFilterSection",
     "airlineSelection", "airlineCombo", "airlineDropdownButton",
     "airlinePanel", "airlineSearchInput", "airlineList",
     "addAirlineInput", "addAirlineButton", "notifyEnabled", "notifyTime",
@@ -182,6 +183,12 @@ function makeEnv(fetchImpl, options) {
   elements.destinationCombo.appendChild(elements.destinationClearButton);
   elements.destinationCombo.appendChild(elements.destinationList);
   elements.destinationClearButton.hidden = true;
+  elements.limitAirlinesCheckbox.checked = false;
+  elements.airlineFilterSection.hidden = true;
+  elements.airlineFilterSection.appendChild(elements.airlineSelection);
+  elements.airlineFilterSection.appendChild(elements.airlineCombo);
+  elements.airlineFilterSection.appendChild(elements.addAirlineInput);
+  elements.airlineFilterSection.appendChild(elements.addAirlineButton);
   elements.airlineCombo.appendChild(elements.airlineDropdownButton);
   elements.airlineCombo.appendChild(elements.airlinePanel);
   elements.airlinePanel.appendChild(elements.airlineSearchInput);
@@ -1294,6 +1301,151 @@ class WebSettingsJsTests(unittest.TestCase):
   assert.strictEqual(tags(cards[1]).length, 1);
   assert.strictEqual(tags(cards[1])[0].textContent, "轉機 1 次");
   assert.match(cards[1].children[0].textContent, /中華航空/);
+  console.log("OK");
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
+
+    def test_AC4_AC5_limit_checkbox_shows_airline_section_and_validates(
+        self,
+    ) -> None:
+        self._run(r"""
+(async () => {
+  const calls = [];
+  const savedBodies = [];
+  const env = makeEnv(
+    bootstrapFetch(calls, savedBodies, {
+      getImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => settingsData({ airlines: null }),
+      }),
+    }),
+    { stored: "long-token" }
+  );
+  await env.fire();
+  const checkbox = env.elements.limitAirlinesCheckbox;
+  const section = env.elements.airlineFilterSection;
+  assert.strictEqual(checkbox.checked, false);
+  assert.strictEqual(section.hidden, true);
+  assert.strictEqual(calls.length, 1);
+
+  // Checking reveals the airline selector and stays draft-only.
+  checkbox.checked = true;
+  fireEvent(checkbox, "change");
+  assert.strictEqual(section.hidden, false);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(
+    env.elements.airlineSelection.children.filter(
+      (child) => child.className === "airline-chip"
+    ).length,
+    0
+  );
+
+  // Applying with no airline selected is rejected client-side.
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 0);
+  assert.match(env.elements.toastError.textContent, /至少需包含 1 家航空公司/);
+  assert.strictEqual(checkbox.checked, true);
+  assert.strictEqual(section.hidden, false);
+
+  // Selecting one airline applies a restricted list.
+  env.elements.airlineDropdownButton.click();
+  const br = findButton(env.elements.airlineList, "長榮航空（BR）");
+  assert.ok(br);
+  br.click();
+  assert.ok(env.elements.airlineSelection.children.some(
+    (chip) => chip.textContent.includes("BR")
+  ));
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 1);
+  assert.deepStrictEqual(savedBodies[0].airlines, ["BR"]);
+  assert.strictEqual(checkbox.checked, true);
+  assert.strictEqual(section.hidden, false);
+
+  // Removing the last airline is blocked immediately by the existing guard.
+  env.elements.airlineDropdownButton.click();
+  findButton(env.elements.airlineList, "✓").click();
+  assert.match(env.elements.toastError.textContent, /至少需保留 1 家航空公司/);
+  const chips = env.elements.airlineSelection.children.map((c) => c.textContent);
+  assert.ok(chips.some((text) => text.includes("BR")));
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 2);
+  assert.deepStrictEqual(savedBodies[1].airlines, ["BR"]);
+  assert.strictEqual(focusCalls, 0);
+  console.log("OK");
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
+    def test_AC6_uncheck_dirty_apply_null_visibility_and_revert(self) -> None:
+        self._run(r"""
+(async () => {
+  const calls = [];
+  const savedBodies = [];
+  const env = makeEnv(
+    bootstrapFetch(calls, savedBodies),
+    { stored: "long-token" }
+  );
+  await env.fire();
+  const checkbox = env.elements.limitAirlinesCheckbox;
+  const section = env.elements.airlineFilterSection;
+  assert.strictEqual(checkbox.checked, true);
+  assert.strictEqual(section.hidden, false);
+  assert.ok(env.elements.airlineSelection.children.some(
+    (chip) => chip.textContent.includes("CI")
+  ));
+
+  // Unchecking hides the selector and makes the form dirty.
+  checkbox.checked = false;
+  fireEvent(checkbox, "change");
+  assert.strictEqual(section.hidden, true);
+  assert.strictEqual(calls.length, 1);
+  env.elements.queryButton.click();
+  await flush(10);
+  assert.ok(!calls.some((call) => call.url === "/api/line-web/query"));
+  assert.match(env.elements.toastError.textContent, /尚未套用/);
+  env.runTimers();
+
+  // Revert restores the saved restriction, checkbox and selector.
+  env.elements.revertSettingsButton.click();
+  await flush(10);
+  assert.strictEqual(checkbox.checked, true);
+  assert.strictEqual(section.hidden, false);
+  assert.ok(env.elements.airlineSelection.children.some(
+    (chip) => chip.textContent.includes("CI")
+  ));
+  env.runTimers();
+
+  // Uncheck + apply sends airlines:null and hides the selector.
+  checkbox.checked = false;
+  fireEvent(checkbox, "change");
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 1);
+  assert.strictEqual(savedBodies[0].airlines, null);
+  assert.strictEqual(checkbox.checked, false);
+  assert.strictEqual(section.hidden, true);
+  env.runTimers();
+
+  // With unrestricted saved, checking, picking an airline and unchecking
+  // again is equivalent to the saved draft; query still runs.
+  checkbox.checked = true;
+  fireEvent(checkbox, "change");
+  env.elements.airlineDropdownButton.click();
+  findButton(env.elements.airlineList, "長榮航空（BR）").click();
+  checkbox.checked = false;
+  fireEvent(checkbox, "change");
+  assert.strictEqual(section.hidden, true);
+  env.elements.queryButton.click();
+  await flush(10);
+  assert.ok(calls.some(
+    (call) => call.url === "/api/line-web/query" && call.method === "POST"
+  ));
+  assert.strictEqual(env.elements.queryStatus.textContent, "共 1 筆結果");
+  assert.strictEqual(savedBodies.length, 1);
   console.log("OK");
 })().catch((error) => { console.error(error); process.exit(1); });
 """)

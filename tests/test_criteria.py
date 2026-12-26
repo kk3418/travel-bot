@@ -122,8 +122,26 @@ class CriteriaValidationTests(unittest.TestCase):
             ),
             today=date(2026, 12, 21),
         )
+        validate_criteria(
+            SearchCriteria(
+                origin="TPE",
+                destination="FUK",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 8),
+            ),
+            today=date(2026, 12, 21),
+        )
+        self.assertEqual(
+            SearchCriteria(
+                origin="TPE",
+                destination="FUK",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 8),
+            ).airlines,
+            (),
+        )
 
-    def test_rejects_reversed_past_empty_and_invalid_airlines(self) -> None:
+    def test_rejects_reversed_past_and_invalid_airlines(self) -> None:
         cases = (
             (
                 SearchCriteria(
@@ -141,14 +159,14 @@ class CriteriaValidationTests(unittest.TestCase):
             ),
             (
                 SearchCriteria(
-                    "TPE", "FUK", date(2027, 2, 8), date(2027, 2, 13), ()
+                    "TPE", "FUK", date(2027, 2, 8), date(2027, 2, 13), ("CAL",)
                 ),
                 None,
                 "airlines",
             ),
             (
                 SearchCriteria(
-                    "TPE", "FUK", date(2027, 2, 8), date(2027, 2, 13), ("CAL",)
+                    "TPE", "FUK", date(2027, 2, 8), date(2027, 2, 13), "CI"  # type: ignore[arg-type]
                 ),
                 None,
                 "airlines",
@@ -178,9 +196,7 @@ class ResolveCriteriaTests(unittest.TestCase):
         self.assertEqual(criteria.destination, "FUK")
         self.assertEqual(criteria.date_start, date(2026, 12, 22))
         self.assertEqual(criteria.date_end, date(2026, 12, 29))
-        self.assertEqual(
-            criteria.airlines, ("BR", "CI", "CX", "IT", "JL", "JX")
-        )
+        self.assertEqual(criteria.airlines, ())
 
     def test_applies_per_field_overrides_and_canonical_airlines(self) -> None:
         settings = make_settings(Path("/tmp"))
@@ -297,6 +313,25 @@ class RecoveryCriteriaTests(unittest.TestCase):
         self.assertEqual(criteria.date_start, date(2026, 12, 22))
         self.assertEqual(criteria.date_end, date(2026, 12, 29))
 
+    def test_invalid_airline_override_falls_back_to_unrestricted(self) -> None:
+        settings = make_settings(Path("/tmp"))
+        criteria = recover_effective_criteria(
+            settings,
+            UserSearchSettings(
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 15),
+                airlines=("BAD",),  # type: ignore[arg-type]
+            ),
+            today=date(2026, 12, 21),
+        )
+        self.assertEqual(criteria.airlines, ())
+        normalized, changed = normalize_stored_overrides(
+            UserSearchSettings(airlines=("BAD",)),  # type: ignore[arg-type]
+            today=date(2026, 12, 21),
+        )
+        self.assertTrue(changed)
+        self.assertIsNone(normalized.airlines)
+
     def test_preserves_long_explicit_dates_and_valid_airlines(self) -> None:
         settings = make_settings(Path("/tmp"))
         criteria = recover_effective_criteria(
@@ -389,9 +424,11 @@ class RecoveryCriteriaTests(unittest.TestCase):
         repaired = repair_user_settings(settings, expired, today=today)
         self.assertEqual(repaired.date_start, date(2026, 12, 22))
         self.assertEqual(repaired.date_end, date(2026, 12, 27))
+        self.assertIsNone(repaired.airlines)
         criteria = resolve_criteria(settings, repaired, today=today)
         self.assertEqual(criteria.date_start, date(2026, 12, 22))
         self.assertEqual(criteria.date_end, date(2026, 12, 27))
+        self.assertEqual(criteria.airlines, ())
 
 
 if __name__ == "__main__":

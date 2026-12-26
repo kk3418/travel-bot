@@ -62,41 +62,47 @@
 
         <fieldset class="field">
           <legend>航空公司</legend>
-          <div id="airlineSelection" class="selected-airlines" aria-live="polite"></div>
-          <div class="combo-field" id="airlineCombo">
-            <button
-              id="airlineDropdownButton"
-              type="button"
-              class="secondary combo-trigger"
-              aria-expanded="false"
-              aria-controls="airlinePanel"
-            >選擇航空公司</button>
-            <div id="airlinePanel" class="combo-panel" hidden>
-              <label class="sr-only" for="airlineSearchInput">搜尋航空公司</label>
+          <label class="checkbox-line" for="limitAirlinesCheckbox">
+            <input id="limitAirlinesCheckbox" type="checkbox">
+            <span>僅限特定航空</span>
+          </label>
+          <div id="airlineFilterSection" hidden>
+            <div id="airlineSelection" class="selected-airlines" aria-live="polite"></div>
+            <div class="combo-field" id="airlineCombo">
+              <button
+                id="airlineDropdownButton"
+                type="button"
+                class="secondary combo-trigger"
+                aria-expanded="false"
+                aria-controls="airlinePanel"
+              >選擇航空公司</button>
+              <div id="airlinePanel" class="combo-panel" hidden>
+                <label class="sr-only" for="airlineSearchInput">搜尋航空公司</label>
+                <input
+                  id="airlineSearchInput"
+                  type="text"
+                  autocomplete="off"
+                  role="combobox"
+                  aria-expanded="false"
+                  aria-controls="airlineList"
+                  aria-autocomplete="list"
+                  aria-multiselectable="true"
+                  placeholder="搜尋航空公司代碼、中文或英文名"
+                >
+                <ul id="airlineList" class="option-list" role="listbox" aria-multiselectable="true" hidden></ul>
+              </div>
+            </div>
+            <p class="hint">可搜尋並勾選多家航空公司（至少 1 家）；下方可新增 2 碼代碼，完成後按表單最下方「套用」。未勾選「僅限特定航空」時查詢全部航空公司。</p>
+            <div class="inline-controls add-airline">
+              <label class="sr-only" for="addAirlineInput">新增航空公司代碼</label>
               <input
-                id="airlineSearchInput"
+                id="addAirlineInput"
                 type="text"
                 autocomplete="off"
-                role="combobox"
-                aria-expanded="false"
-                aria-controls="airlineList"
-                aria-autocomplete="list"
-                aria-multiselectable="true"
-                placeholder="搜尋航空公司代碼、中文或英文名"
+                placeholder="新增 2 碼代碼"
               >
-              <ul id="airlineList" class="option-list" role="listbox" aria-multiselectable="true" hidden></ul>
+              <button id="addAirlineButton" type="button" class="secondary">新增</button>
             </div>
-          </div>
-          <p class="hint">可搜尋並勾選多家航空公司（至少 1 家）；下方可新增 2 碼代碼，完成後按表單最下方「套用」。</p>
-          <div class="inline-controls add-airline">
-            <label class="sr-only" for="addAirlineInput">新增航空公司代碼</label>
-            <input
-              id="addAirlineInput"
-              type="text"
-              autocomplete="off"
-              placeholder="新增 2 碼代碼"
-            >
-            <button id="addAirlineButton" type="button" class="secondary">新增</button>
           </div>
         </fieldset>
       </section>

@@ -38,12 +38,12 @@ PUBLIC_BASE_URL=https://<your-public-domain>
 - `PUBLIC_BASE_URL` 為必填全域設定（見 `configuration.md`）：必須是合法 `https://` 根網址（無 path／query／fragment，尾端斜線會正規化移除）；缺少或非法時服務啟動失敗。LINE「設定」按鈕、`/help` Flex 按鈕與 Telegram inline URL 按鈕的 URI 皆以它組出。
 - 任何個人 1:1 聊天來源（`source.type == "user"`）的使用者都能使用 `/result`、`/help` 並開啟設定網頁；群組／多人聊天仍靜默忽略。
 - 使用者登記：接受的文字訊息、`/result`、`/help`、follow 會把 `(line, userId)` 寫入 SQLite 登記名單（重複不重複、保留首次登記順序、重啟保留）；postback 不登記。`follow` 即使缺 `replyToken`（不送歡迎、記 warning）仍會登記。LINE `unfollow` 會靜默移除該 userId 的推播登記（不推播、不回覆、保留個人搜尋設定、航空公司 override 與每日推播設定）；重新 follow 會重新登記並排在名單末端，若每日推播仍開啟即恢復到點推播（仍不補推、每日最多一次）。
-- 所有使用者共用 `origin` 與 `config.airlines` 預設，但可透過共用設定網頁各自覆寫 `destination`／日期／航空公司清單／每日推播；LINE 與 Telegram 設定 key 為 `channel:user_id`，互不影響。
+- 所有使用者共用 config 的 `origin` 與 `destination` 預設；查詢**預設不限航空公司**，僅在共用設定網頁勾選「僅限特定航空」並選取清單時才限制航空公司（`config.json` 已無 `airlines`）。可透過共用設定網頁各自覆寫 `destination`／日期／航空公司限制／每日推播；LINE 與 Telegram 設定 key 為 `channel:user_id`，互不影響。
 - 每日推播對象為「每日推播已開啟且目前在登記名單內」的使用者；只登記未開啟或已 unfollow 者不推播；沒有符合者 `run_daily_search` 回 `no_due_users`、不搜尋。
 - LINE push 訊息額度以收件人數計；`/result` 需要爬蟲時多送結果 push（ACK 是 reply；結果可能 1～4 則訊息物件同批送出），也會計入 push 額度。使用者變多時請注意 LINE push 額度。
 
 ## 個人設定與 token 儲存
 
-- 個人設定（目的地、航空公司 override、出發／回程日期、每日推播設定）、每人每日已推播狀態、登記名單、短時搜尋事件與設定網頁 token 存在 SQLite（key 為 `channel:user_id`，例如 `line:Uxxx`、`telegram:<chat id>`），服務重啟後保留；schema 與資料表細節見 `configuration.md`。
+- 個人設定（目的地、航空公司限制 override（預設不限）、出發／回程日期、每日推播設定）、每人每日已推播狀態、登記名單、短時搜尋事件與設定網頁 token 存在 SQLite（key 為 `channel:user_id`，例如 `line:Uxxx`、`telegram:<chat id>`），服務重啟後保留；舊版個人航空公司清單於新版首次啟動一次性清除；schema 與資料表細節見 `configuration.md`。
 - 設定網頁 token 只存 SHA-256 雜湊：短效 token（10 分鐘、一次性、綁定 `line:<userId>` 或 `telegram:<chat id>`）與長效 token（每次簽發 1 天／24 小時、可重複、每次換發獨立新增；有效期為簽發後 24 小時）分別存於 `line_web_short_tokens`、`line_web_long_tokens`；詳細流程與安全限制見 `web-settings.md`。
 - 設定網頁提供「還原變更」：丟棄未套用草稿並重新載入 server 已存值；不提供清除回預設的 UI。

@@ -7,7 +7,6 @@
   "timezone": "Asia/Taipei",
   "origin": "TPE",
   "destination": "FUK",
-  "airlines": ["CI", "BR", "JL", "CX", "JX", "IT"],
   "daily_search_limit": 10,
   "rate_limit": {
     "max_queries": 10,
@@ -19,7 +18,7 @@
 
 - `timezone`：選填，預設 `Asia/Taipei`；需為有效 IANA 時區名稱（非法值會啟動失敗）。所有本地時間（每日推播到點、日期預設與順延、限流視窗歸零）以此時計。
 - `origin`／`destination`：IATA 3 碼，需不同；`destination` 是未設定個人 override 的預設值。
-- `airlines`：航空公司 2 碼英數 allowlist（非空、去重；loading 時保留 config 順序，查詢 criteria 會正規化排序）。LINE 與 Telegram 使用者都透過共用設定網頁的航空公司多選下拉（內建航空公司名稱對照表全部＋自訂代碼）個人增減或新增任意 2 碼。個人清單是 allowlist，只顯示清單內可見航空公司；多家航空公司聯營（`MULTI`）行程需所有列出航空公司都在 allowlist 才顯示（主航空公司取第一家對應者）；查詢先找直飛，allowlist 是上限，不保證每條航線都有直飛（無直飛結果時自動 fallback 查最多 1 次轉機）。航空公司代碼為 2 碼英數（IATA／英數代碼），機場為 3 碼 IATA；fast-flights 不提供名稱→代號查詢，名稱對照表與目的地機場清單（每筆含繁中 `country`）皆為 repo 內靜態資料（見 `web-settings.md`）。
+- 航空公司：查詢**預設不限航空公司**，不帶航空公司 filter 搜尋 Google Flights 全部結果，也不因航空公司不在 repo 對照表或 allowlist 而略過（`fast-flights` 回傳的結構合法航班皆可顯示）。要限制時由 LINE／Telegram 使用者在共用設定網頁勾選「僅限特定航空」並從航空公司多選下拉（內建 129 家對照表＋任意 2 碼自訂代碼）選取至少 1 家；此時查詢帶航空公司 filter，只接受所有可見航空公司都在所選清單內的行程（多家航空公司聯營 `MULTI` 需全部列出航空公司都可對應 metadata 且都在清單內；名稱無法對應者略過）。查詢先找直飛，無直飛結果時自動 fallback 查最多 1 次轉機。`config.json` 已無 `airlines` 欄位；舊 config 若殘留 `airlines`（任何值）會**忽略**、不影響啟動。航空公司代碼為 2 碼英數（IATA／英數代碼），機場為 3 碼 IATA；fast-flights 不提供名稱→代號查詢，名稱對照表與目的地機場清單（每筆含繁中 `country`）皆為 repo 內靜態資料、僅供設定頁勾選與顯示（見 `web-settings.md`）。
 - 日期：個人未設定時用當日動態預設（明天出發、+7 天回程）；設定固定日期跨日後若出發日早於今天，會自動順延至明天起並維持相同天數。設定網頁日期使用原生 datepicker，只限制出發日不早於今天、回程日不早於出發日，無區間上限；API 與 criteria 驗證規則相同。
 - `daily_search_limit`：每日實際呼叫 Google Flights 上限（1～1000，未設定預設 10）；全體使用者和 HTTP API 共用，排程也計次。次數存 SQLite、重啟不重置、跨日歸零；每次 provider 呼叫前 claim 1 次（provider 失敗仍計 1 次）。直飛查無結果時會再呼叫一次 provider 查轉機一次，第二次同樣各計 1 次每日額度與短時限流事件；若需要更高每日容量請調高本機 `config.json`（本專案部署已調高 `daily_search_limit` 與 `rate_limit.max_queries` 以吸收 fallback 的第二次呼叫）。
 - `rate_limit`：選填物件，含 `max_queries`（整數 1～1000，預設 10）與 `window_minutes`（整數 1～1440，預設 60）；省略或 `{}` 用預設，非物件／非整數／布林／`null`／超出範圍會啟動失敗。這是全體使用者與所有入口共用的全域**滑動視窗**上限：只計實際呼叫 provider 的搜尋（含 fallback 第二次；快取命中、未設定來源、無有效出發日、驗證失敗與被擋下的請求都不計）；provider 失敗或逾時在 claim 後仍計。事件時間戳存 SQLite、重啟不重置；恰在 `now - window_minutes` 的事件已過期。LINE／Telegram `/result`、LINE 設定網頁查詢與 HTTP `/explore-flights-price` 在需要實際搜尋前檢查視窗，達上限即擋下並回覆稍後再試訊息（LINE 設定網頁回 200 `status=rate_limited`）；每日排程／手動推播的搜尋仍會計入事件但不被短時限流阻擋（只受 `daily_search_limit` 限制）。`daily_search_limit` 與短時限流同時觸發時，每日額度用盡優先。
@@ -50,6 +49,7 @@ TRAVEL_BOT_CONFIG=config.json
 個人設定、每日推播設定與狀態、登記名單、短時搜尋事件與 LINE／Telegram 共用設定網頁 token 存於 SQLite（`state_file`）；schema 版本為 v3，版本不合時重建資料庫。
 
 - 資料表：`user_search_settings`、`user_airline_settings`、`user_notify_settings`、`user_daily_push_state`、`registered_recipients`、`webhook_events`、`source_budget_daily`、`search_events`、`app_metadata`、`telegram_poll_state`、`line_web_short_tokens`、`line_web_long_tokens`。
+- 升級遷移：新版首次開啟既有 v3 資料庫時，會一次性清除 `user_airline_settings` 的所有資料列（讓既有使用者改為預設不限航空），並在 `app_metadata` 寫入 `legacy_airline_allowlist_cleared_v1=1` 標記；之後使用者重新勾選「僅限特定航空」套用的清單會正常保留、重啟不再清除。不變更 schema version（維持 v3）、不 drop 其他資料表，recipients／目的地／日期／推播／token／額度與搜尋事件等資料皆保留。
 - `line_web_short_tokens(token_hash PK, user_key, expires_at_us, used_at_us, created_at_us)`：短效 token 只存 SHA-256 雜湊、綁定 `line:<userId>` 或 `telegram:<chat id>`、10 分鐘效期、一次性消費（`used_at_us`）；不存明文。
 - `line_web_long_tokens(token_hash PK, user_key, expires_at_us, created_at_us)`：長效 token 只存 SHA-256 雜湊、綁定 `line:<userId>` 或 `telegram:<chat id>`、簽發後 24 小時效期；有效上限為 `min(expires_at_us, created_at_us + 24 小時)`（查詢時檢查）；每次短效換發新增一列，不撤銷其他有效 token；不存明文。
 - 建立短效 token 時清理已過期列；清理只刪 token 表過期列，不碰個人設定或登記名單。

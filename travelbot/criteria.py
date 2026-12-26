@@ -148,9 +148,9 @@ def validate_criteria(
             "出發日不得早於今天。", field="date_start"
         )
     airlines = criteria.airlines
-    if not isinstance(airlines, (tuple, list)) or not airlines:
+    if not isinstance(airlines, (tuple, list)):
         raise SearchValidationError(
-            "航空公司清單至少需包含 1 家航空公司。", field="airlines"
+            "航空公司清單格式錯誤。", field="airlines"
         )
     for code in airlines:
         if not isinstance(code, str) or not _AIRLINE_PATTERN.fullmatch(code):
@@ -243,16 +243,16 @@ def resolve_criteria(
     if date_start is None or date_end is None:
         date_start, date_end = default_date_range(today)
     airlines = (
-        overrides.airlines
-        if overrides.airlines is not None
-        else settings.airlines
+        normalize_airlines(overrides.airlines)
+        if overrides.airlines
+        else ()
     )
     criteria = SearchCriteria(
         origin=settings.origin,
         destination=destination,
         date_start=date_start,
         date_end=date_end,
-        airlines=normalize_airlines(airlines),
+        airlines=airlines,
     )
     validate_criteria(criteria, today=today)
     return criteria
@@ -269,7 +269,7 @@ def recover_effective_criteria(
 
     - an invalid destination equal to the current origin falls back to config;
     - an invalid or expired date range falls back to the dynamic default;
-    - an invalid airline override falls back to config airlines;
+    - an invalid airline override falls back to unrestricted (empty tuple);
     - an expired, structurally valid date range is shifted forward preserving
       its inclusive length (see ADD-A2), or falls back to defaults if it
       cannot be represented.
@@ -297,11 +297,12 @@ def recover_effective_criteria(
 
     airlines = overrides.airlines
     if airlines is None:
-        airlines = settings.airlines
-    try:
-        normalized_airlines = normalize_airlines(airlines)
-    except SearchValidationError:
-        normalized_airlines = normalize_airlines(settings.airlines)
+        normalized_airlines: tuple[str, ...] = ()
+    else:
+        try:
+            normalized_airlines = normalize_airlines(airlines)
+        except SearchValidationError:
+            normalized_airlines = ()
 
     criteria = SearchCriteria(
         origin=settings.origin,
@@ -356,11 +357,6 @@ def repair_user_settings(
         and tuple(sorted(normalized.airlines)) == recovered.airlines
     ):
         airlines = normalized.airlines
-    elif (
-        normalized.airlines is None
-        and recovered.airlines != tuple(sorted(settings.airlines))
-    ):
-        airlines = recovered.airlines
     return UserSearchSettings(
         destination=destination,
         date_start=date_start,

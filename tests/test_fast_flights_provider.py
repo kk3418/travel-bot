@@ -28,6 +28,12 @@ CRITERIA = SearchCriteria(
     date_end=date(2027, 2, 13),
     airlines=("IT", "CI"),
 )
+UNRESTRICTED_CRITERIA = SearchCriteria(
+    origin="TPE",
+    destination="FUK",
+    date_start=date(2027, 2, 8),
+    date_end=date(2027, 2, 13),
+)
 FAKE_HTML = '<html><script class="ds:1"></script></html>'
 
 
@@ -677,6 +683,164 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         )
         results = await provider.search(CRITERIA, now=NOW)
         self.assertEqual(results[0].status, "no_results")
+
+    async def test_AC1_build_query_unrestricted_omits_airline_filter(self) -> None:
+        query = build_query(
+            UNRESTRICTED_CRITERIA, date(2027, 2, 8), date(2027, 2, 13)
+        )
+        info = Info.FromString(query.to_bytes())
+        self.assertEqual(len(info.data), 2)
+        for leg in info.data:
+            self.assertEqual(list(leg.airlines), [])
+            field_numbers = [field.number for field, _ in leg.ListFields()]
+            self.assertNotIn(6, field_numbers)
+        # The restricted query still carries the airline filter on both legs.
+        restricted = Info.FromString(
+            build_query(CRITERIA, date(2027, 2, 8), date(2027, 2, 13)).to_bytes()
+        )
+        for leg in restricted.data:
+            self.assertEqual(list(leg.airlines), ["IT", "CI"])
+
+    async def test_AC2_unrestricted_accepts_any_airline_and_multi_carriers(
+        self,
+    ) -> None:
+        parsed = make_result_list(
+            [
+                make_flights(code="ZZ", name="Zed Air", price=12000),
+                make_flights(
+                    code="multi",
+                    name="中華航空",
+                    price=13000,
+                    airlines=["中華航空", "長榮航空"],
+                ),
+                make_flights(code="IT", name="未知航空", price=11000),
+                make_flights(
+                    code="multi",
+                    name="神秘航空",
+                    price=14000,
+                    airlines=["神秘航空", "未知航空"],
+                ),
+                make_flights(
+                    code="multi",
+                    name="神秘航空",
+                    price=15000,
+                    airlines=["未知航空", "中華航空"],
+                ),
+            ]
+        )
+        provider = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=lambda _: parsed,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(UNRESTRICTED_CRITERIA, now=NOW)
+        self.assertEqual(results[0].status, "ok")
+        offers = results[0].offers
+        self.assertEqual(
+            [(offer.airline_code, offer.airline) for offer in offers],
+            [
+                ("IT", "台灣虎航"),
+                ("ZZ", "Zed Air"),
+                ("CI", "中華航空"),
+                ("", "神秘航空"),
+                ("CI", "中華航空"),
+            ],
+        )
+        self.assertEqual(
+            [offer.total_price_twd for offer in offers],
+            [11000, 12000, 13000, 14000, 15000],
+        )
+
+    async def test_AC2_unrestricted_uses_metadata_name_for_unknown_code(
+        self,
+    ) -> None:
+        parsed = make_result_list(
+            [make_flights(code="ZZ", name="Zed Air", price=12000)],
+            airlines=[("ZZ", "Zed Airways")],
+        )
+        provider = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=lambda _: parsed,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(UNRESTRICTED_CRITERIA, now=NOW)
+        offer = results[0].offers[0]
+        self.assertEqual(offer.airline_code, "ZZ")
+        self.assertEqual(offer.airline, "Zed Airways")
+
+    async def test_AC2_unrestricted_skips_itinerary_without_airline_identity(
+        self,
+    ) -> None:
+        for airlines in ([], "中華航空"):
+            with self.subTest(airlines=airlines):
+                parsed = make_result_list(
+                    [
+                        make_flights(
+                            code="multi",
+                            name="中華航空",
+                            airlines=airlines,  # type: ignore[arg-type]
+                        )
+                    ]
+                )
+                provider = FastFlightsProvider(
+                    fetch_html=lambda _: FAKE_HTML,
+                    parse_html=lambda _: parsed,
+                    request_interval_seconds=0,
+                    retry_delay_seconds=0,
+                )
+                results = await provider.search(
+                    UNRESTRICTED_CRITERIA, now=NOW
+                )
+                self.assertEqual(results[0].status, "no_results")
+        missing_metadata = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=lambda _: ResultList(),
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await missing_metadata.search(UNRESTRICTED_CRITERIA, now=NOW)
+        self.assertEqual(results[0].status, "no_results")
+
+    async def test_AC2_unrestricted_dedupes_empty_code_by_airline_name(
+        self,
+    ) -> None:
+        parsed = make_result_list(
+            [
+                make_flights(
+                    code="multi",
+                    name="神秘航空",
+                    price=14000,
+                    airlines=["神秘航空", "未知航空"],
+                ),
+                make_flights(
+                    code="multi",
+                    name="神秘航空",
+                    price=14000,
+                    airlines=["神秘航空", "未知航空"],
+                ),
+                make_flights(
+                    code="multi",
+                    name="未知航空",
+                    price=14000,
+                    airlines=["未知航空"],
+                ),
+            ]
+        )
+        provider = FastFlightsProvider(
+            fetch_html=lambda _: FAKE_HTML,
+            parse_html=lambda _: parsed,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(UNRESTRICTED_CRITERIA, now=NOW)
+        offers = results[0].offers
+        self.assertEqual(len(offers), 2)
+        self.assertEqual(
+            [offer.airline for offer in offers], ["未知航空", "神秘航空"]
+        )
+        self.assertTrue(all(offer.airline_code == "" for offer in offers))
 
 
 if __name__ == "__main__":

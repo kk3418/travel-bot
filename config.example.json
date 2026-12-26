@@ -2,7 +2,6 @@
   "timezone": "Asia/Taipei",
   "origin": "TPE",
   "destination": "FUK",
-  "airlines": ["CI", "BR", "JL", "CX", "JX", "IT"],
   "daily_search_limit": 10,
   "rate_limit": {
     "max_queries": 10,

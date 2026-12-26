@@ -59,9 +59,11 @@ class ScenarioProvider:
         self.direct_prices = direct_prices
         self.fallback_prices = fallback_prices
         self.calls: list[tuple[int, str]] = []
+        self.criteria: list[object] = []
 
     async def search(self, criteria, *, now, max_stops: int = 0):
         self.calls.append((max_stops, criteria.destination))
+        self.criteria.append(criteria)
         prices = (
             self.fallback_prices if max_stops == 1 else self.direct_prices
         )
@@ -213,6 +215,9 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page.status_code, 200)
         self.assertIn('id="airlineDropdownButton"', page.text)
         self.assertIn('id="airlinePanel"', page.text)
+        self.assertIn('id="limitAirlinesCheckbox"', page.text)
+        self.assertIn('id="airlineFilterSection" hidden', page.text)
+        self.assertIn("僅限特定航空", page.text)
         self.assertIn('id="destinationClearButton"', page.text)
         self.assertIn('aria-label="清除目的地"', page.text)
         self.assertIn(
@@ -226,6 +231,7 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
         settings = await client.get("/api/line-web/settings", headers=auth)
         self.assertEqual(settings.status_code, 200)
         payload = settings.json()
+        self.assertIsNone(payload["airlines"])
         airports = {entry["code"]: entry for entry in payload["airports"]}
         self.assertEqual(len(airports), 177)
         self.assertTrue(all(entry["country"].strip() for entry in airports.values()))
@@ -438,6 +444,77 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             app2.state.store.recent_search_count(NOW, 60), 1
         )
+
+
+    async def test_AC4_AC6_unrestricted_default_clear_restriction_and_query_criteria(
+        self,
+    ) -> None:
+        provider = ScenarioProvider(direct_prices=(16780,))
+        app, client = await self._launch(provider=provider)
+        token = await self._long_token(app, client)
+        auth = {"Authorization": f"Bearer {token}"}
+        settings = await client.get("/api/line-web/settings", headers=auth)
+        self.assertEqual(settings.status_code, 200)
+        self.assertIsNone(settings.json()["airlines"])
+
+        first = await client.post("/api/line-web/query", headers=auth)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.json()["status"], "results")
+        self.assertEqual(len(provider.criteria), 1)
+        self.assertEqual(provider.criteria[0].airlines, ())
+
+        restricted = await client.put(
+            "/api/line-web/settings",
+            headers=auth,
+            json={
+                "destination": "FUK",
+                "date_start": "2026-12-15",
+                "date_end": "2026-12-22",
+                "airlines": ["ci", "br"],
+                "notify": {"enabled": False},
+            },
+        )
+        self.assertEqual(restricted.status_code, 200, restricted.text)
+        self.assertEqual(restricted.json()["airlines"], ["BR", "CI"])
+        second = await client.post("/api/line-web/query", headers=auth)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.json()["status"], "results")
+        self.assertEqual(len(provider.criteria), 2)
+        self.assertEqual(provider.criteria[1].airlines, ("BR", "CI"))
+
+        cleared = await client.put(
+            "/api/line-web/settings",
+            headers=auth,
+            json={
+                "destination": "FUK",
+                "date_start": "2026-12-15",
+                "date_end": "2026-12-22",
+                "airlines": None,
+                "notify": {"enabled": False},
+            },
+        )
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertIsNone(cleared.json()["airlines"])
+        self.assertIsNone(
+            app.state.store.get_user_search_settings("line:U-a").airlines
+        )
+        # The unrestricted cache entry from the first query is reused.
+        third = await client.post("/api/line-web/query", headers=auth)
+        self.assertEqual(third.status_code, 200)
+        self.assertEqual(third.json(), first.json())
+        self.assertEqual(len(provider.criteria), 2)
+
+        old_client, server, task = self.servers.pop()
+        await old_client.aclose()
+        server.should_exit = True
+        await task
+        provider2 = ScenarioProvider(direct_prices=(16780,))
+        _app2, client2 = await self._launch(provider=provider2)
+        reloaded = await client2.get(
+            "/api/line-web/settings", headers=auth
+        )
+        self.assertEqual(reloaded.status_code, 200)
+        self.assertIsNone(reloaded.json()["airlines"])
 
 
 class LiveSmokeAssertionTests(unittest.TestCase):

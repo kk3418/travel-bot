@@ -1078,6 +1078,233 @@ class WebSettingsBundleStoreTests(unittest.TestCase):
         notify = self.store.get_notify_setting("line:U-1")
         self.assertEqual(notify.daily_time, "09:00")
 
+    def test_bundle_none_airlines_clears_personal_restriction(self) -> None:
+        now = self.now
+        self.store.save_web_settings_bundle(
+            "line:U-1",
+            destination="KIX",
+            date_start=date(2030, 1, 1),
+            date_end=date(2030, 1, 10),
+            airlines=("BR", "CI"),
+            notify_enabled=False,
+            notify_time=None,
+            notify_start_date=None,
+            now=now,
+        )
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-1").airlines,
+            ("BR", "CI"),
+        )
+        self.store.save_web_settings_bundle(
+            "line:U-1",
+            destination="NRT",
+            date_start=date(2030, 2, 1),
+            date_end=date(2030, 2, 5),
+            airlines=None,
+            notify_enabled=False,
+            notify_time=None,
+            notify_start_date=None,
+            now=now,
+        )
+        saved = self.store.get_user_search_settings("line:U-1")
+        self.assertEqual(saved.destination, "NRT")
+        self.assertIsNone(saved.airlines)
+        rows = self.store._connection.execute(
+            "SELECT COUNT(*) FROM user_airline_settings WHERE user_id = ?",
+            ("line:U-1",),
+        ).fetchone()[0]
+        self.assertEqual(rows, 0)
+
+    def test_bundle_rollback_keeps_old_restriction_when_clearing_fails(
+        self,
+    ) -> None:
+        now = self.now
+        self.store.save_user_search_settings(
+            "line:U-1",
+            UserSearchSettings(
+                destination="FUK",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 15),
+                airlines=("BR",),
+            ),
+            now,
+        )
+        self.store.save_notify_setting("line:U-1", "09:00", now.date(), now)
+        self.store._connection.execute(
+            """
+            CREATE TRIGGER fail_notify_insert
+            BEFORE INSERT ON user_notify_settings
+            BEGIN
+                SELECT RAISE(ABORT, 'forced failure');
+            END;
+            """
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.save_web_settings_bundle(
+                "line:U-1",
+                destination="KIX",
+                date_start=date(2030, 1, 1),
+                date_end=date(2030, 1, 10),
+                airlines=None,
+                notify_enabled=True,
+                notify_time="10:30",
+                notify_start_date=now.date(),
+                now=now,
+            )
+        saved = self.store.get_user_search_settings("line:U-1")
+        self.assertEqual(saved.destination, "FUK")
+        self.assertEqual(saved.airlines, ("BR",))
+
+
+class AirlineResetMigrationTests(unittest.TestCase):
+    KEY = "legacy_airline_allowlist_cleared_v1"
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp_dir.name) / "state.sqlite3"
+        self.now = datetime(2026, 12, 26, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def test_AC8_first_open_clears_legacy_airline_rows_only_once(self) -> None:
+        now = self.now
+        store = NotificationStore(self.path)
+        try:
+            store.register_recipient("line", "U-a", now)
+            store.register_recipient("telegram", "999", now)
+            store.import_legacy_recipients_once((), (), now)
+            store.save_user_search_settings(
+                "line:U-a",
+                UserSearchSettings(
+                    destination="KIX",
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 15),
+                    airlines=("BR", "CI"),
+                ),
+                now,
+            )
+            store.save_user_search_settings(
+                "telegram:999",
+                UserSearchSettings(destination="NRT", airlines=("JL",)),
+                now,
+            )
+            store.save_notify_setting("line:U-a", "10:30", now.date(), now)
+            store.record_daily_push_state(
+                "line:U-a", now.date(), "notified", now
+            )
+            store.claim_search(now.date(), now, daily_limit=10)
+            store.claim_webhook_event("evt-1", now)
+            store.save_telegram_offset(42, now)
+            store.create_web_long_token(
+                "long-hash", "line:U-a", now + timedelta(days=1), now
+            )
+            with store._lock:
+                store._connection.execute(
+                    "DELETE FROM app_metadata WHERE key = ?", (self.KEY,)
+                )
+        finally:
+            store.close()
+
+        with self.assertNoLogs("travelbot.store", level="WARNING"):
+            reopened = NotificationStore(self.path)
+        try:
+            self.assertEqual(
+                int(
+                    reopened._connection.execute(
+                        "PRAGMA user_version"
+                    ).fetchone()[0]
+                ),
+                3,
+            )
+            row = reopened._connection.execute(
+                "SELECT value FROM app_metadata WHERE key = ?", (self.KEY,)
+            ).fetchone()
+            self.assertEqual(row[0], "1")
+            self.assertEqual(
+                reopened.get_user_search_settings("line:U-a"),
+                UserSearchSettings(
+                    destination="KIX",
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 15),
+                ),
+            )
+            self.assertEqual(
+                reopened.get_user_search_settings("telegram:999"),
+                UserSearchSettings(destination="NRT"),
+            )
+            self.assertEqual(
+                reopened._connection.execute(
+                    "SELECT COUNT(*) FROM user_airline_settings"
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                reopened.list_recipients(),
+                (("line", "U-a"), ("telegram", "999")),
+            )
+            notify = reopened.get_notify_setting("line:U-a")
+            self.assertTrue(notify.enabled)
+            self.assertEqual(notify.daily_time, "10:30")
+            self.assertEqual(
+                reopened.get_daily_push_state("line:U-a", now.date()),
+                "notified",
+            )
+            self.assertEqual(reopened.search_count(now.date()), 1)
+            self.assertFalse(reopened.claim_webhook_event("evt-1", now))
+            self.assertEqual(reopened.get_telegram_offset(), 42)
+            self.assertEqual(
+                reopened.get_web_long_token_user("long-hash", now),
+                "line:U-a",
+            )
+            row = reopened._connection.execute(
+                "SELECT value FROM app_metadata WHERE key = ?",
+                ("legacy_allowlist_imported",),
+            ).fetchone()
+            self.assertIsNotNone(row)
+
+            reopened.save_user_search_settings(
+                "line:U-a",
+                UserSearchSettings(
+                    destination="KIX",
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 15),
+                    airlines=("JL", "BR"),
+                ),
+                now,
+            )
+        finally:
+            reopened.close()
+
+        reopened_again = NotificationStore(self.path)
+        try:
+            saved = reopened_again.get_user_search_settings("line:U-a")
+            self.assertEqual(saved.airlines, ("BR", "JL"))
+            self.assertEqual(
+                reopened_again._connection.execute(
+                    "SELECT COUNT(*) FROM user_airline_settings"
+                ).fetchone()[0],
+                1,
+            )
+        finally:
+            reopened_again.close()
+
+    def test_AC8_fresh_database_records_marker(self) -> None:
+        store = NotificationStore(self.path)
+        try:
+            row = store._connection.execute(
+                "SELECT value FROM app_metadata WHERE key = ?", (self.KEY,)
+            ).fetchone()
+            self.assertEqual(row[0], "1")
+            self.assertEqual(
+                store._connection.execute(
+                    "SELECT COUNT(*) FROM user_airline_settings"
+                ).fetchone()[0],
+                0,
+            )
+        finally:
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

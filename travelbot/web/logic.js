@@ -218,6 +218,10 @@
           )
         ).sort()
       : [];
+    const limitAirlines =
+      typeof source.limitAirlines === "boolean"
+        ? source.limitAirlines
+        : airlines.length > 0;
     const notifyEnabled = Boolean(source.notifyEnabled);
     const notifyTime =
       typeof source.notifyTime === "string" ? source.notifyTime.trim() : "";
@@ -228,6 +232,7 @@
       dateEnd:
         typeof source.dateEnd === "string" ? source.dateEnd.trim() : "",
       airlines,
+      limitAirlines,
       notifyEnabled,
       notifyTime,
     };
@@ -242,8 +247,12 @@
       a.dateEnd !== b.dateEnd ||
       a.notifyEnabled !== b.notifyEnabled ||
       a.notifyTime !== b.notifyTime ||
-      a.airlines.length !== b.airlines.length
+      a.limitAirlines !== b.limitAirlines
     ) {
+      return false;
+    }
+    if (!a.limitAirlines) return true;
+    if (a.airlines.length !== b.airlines.length) {
       return false;
     }
     return a.airlines.every((code, index) => code === b.airlines[index]);

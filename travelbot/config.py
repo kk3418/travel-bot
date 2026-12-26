@@ -14,7 +14,6 @@ logger = logging.getLogger(__name__)
 
 
 ROOT = Path(__file__).resolve().parent.parent
-AIRLINE_CODE_PATTERN = re.compile(r"^[A-Z0-9]{2}$")
 AIRPORT_CODE_PATTERN = re.compile(r"^[A-Z]{3}$")
 REMOVED_CONFIG_KEYS = (
     "destinations_file",
@@ -55,7 +54,6 @@ class Settings:
     timezone: ZoneInfo
     origin: str
     destination: str
-    airlines: tuple[str, ...]
     daily_search_limit: int
     state_path: Path
     line_channel_secret: str
@@ -117,9 +115,10 @@ def load_settings(
             + ", ".join(f"'{key}'" for key in removed_keys)
             + ". Remove them from config.json; the bot now searches a single "
             "round-trip date pair (departure date_start and return date_end) "
-            "configured by origin, destination and airlines, with dynamic "
-            "default dates computed from today, and daily push is configured "
-            "per user on the settings web page."
+            "configured by origin and destination, with dynamic default "
+            "dates computed from today; an optional per-user airline "
+            "restriction and daily push are configured on the settings web "
+            "page."
         )
 
     root = path.parent
@@ -135,7 +134,8 @@ def load_settings(
             "'origin' and 'destination' must be different airports."
         )
 
-    airlines = _airline_codes(raw.get("airlines"))
+    # The legacy ``airlines`` key is intentionally ignored: searches are
+    # unrestricted by default and per-user restrictions live in the store.
     daily_search_limit = _int_in_range(
         raw.get("daily_search_limit", 10),
         "daily_search_limit",
@@ -163,7 +163,6 @@ def load_settings(
         timezone=timezone,
         origin=origin,
         destination=destination,
-        airlines=airlines,
         daily_search_limit=daily_search_limit,
         state_path=state_path,
         line_channel_secret=env.get("LINE_CHANNEL_SECRET", ""),
@@ -255,28 +254,6 @@ def _airport_code(value: Any, field: str) -> str:
     if not AIRPORT_CODE_PATTERN.fullmatch(code):
         raise ConfigurationError(f"'{field}' must be a 3-letter IATA airport code.")
     return code
-
-
-def _airline_codes(value: Any) -> tuple[str, ...]:
-    if not isinstance(value, list) or not value:
-        raise ConfigurationError(
-            "'airlines' must be a non-empty list of 2-character IATA airline codes."
-        )
-    codes: list[str] = []
-    for item in value:
-        if not isinstance(item, str):
-            raise ConfigurationError(
-                "'airlines' must be a non-empty list of 2-character IATA airline codes."
-            )
-        code = item.strip().upper()
-        if not AIRLINE_CODE_PATTERN.fullmatch(code):
-            raise ConfigurationError(
-                "'airlines' must contain only 2-character IATA airline codes "
-                "(letters or digits)."
-            )
-        if code not in codes:
-            codes.append(code)
-    return tuple(codes)
 
 
 def _int_in_range(value: Any, field: str, *, minimum: int, maximum: int) -> int:

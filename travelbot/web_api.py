@@ -132,11 +132,15 @@ def register_line_web_routes(
             )
             end = parse_date_value(data.get("date_end"), field="date_end")
             raw_airlines = data.get("airlines")
-            if not isinstance(raw_airlines, list):
+            if raw_airlines is None:
+                airlines = None
+            elif not isinstance(raw_airlines, list):
                 return _invalid_field(
-                    "airlines", "航空公司清單需為至少 1 家的 2 碼英數代碼。"
+                    "airlines",
+                    "航空公司清單需為至少 1 家的 2 碼英數代碼，或 null 表示不限。",
                 )
-            airlines = normalize_airlines(raw_airlines)
+            else:
+                airlines = normalize_airlines(raw_airlines)
             raw_notify = data.get("notify")
             if not isinstance(raw_notify, dict):
                 return _invalid_field("notify", "推播設定格式錯誤。")
@@ -482,7 +486,7 @@ def _settings_payload(
         "destination": criteria.destination,
         "date_start": criteria.date_start.isoformat(),
         "date_end": criteria.date_end.isoformat(),
-        "airlines": list(criteria.airlines),
+        "airlines": list(criteria.airlines) if criteria.airlines else None,
         "notify": {
             "enabled": notify_setting.enabled,
             "time": notify_setting.daily_time
