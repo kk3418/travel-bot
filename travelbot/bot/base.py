@@ -37,11 +37,6 @@ class Recipient:
         return f"{self.channel}:{self.user_id}"
 
 
-def channel_key(channel: str, user_id: str) -> str:
-    """Channel-qualified storage key for a bare (channel, user_id) pair."""
-    return f"{channel}:{user_id}"
-
-
 @dataclass(frozen=True)
 class ReplyTarget:
     """Opaque handle for replying to the message that triggered an event.

@@ -93,7 +93,6 @@ class TravelBotService:
         self._clock = clock or (lambda: datetime.now(self.settings.timezone))
         self._search_lock = asyncio.Lock()
         self._cache: dict[tuple[object, ...], SearchOutcome] = {}
-        self._skip_log_dates: dict[str, date] = {}
         self._background_tasks: set[asyncio.Task[object]] = set()
         self._active_claims: dict[
             asyncio.Task[object], tuple[tuple[str, ...], date]
@@ -373,14 +372,6 @@ class TravelBotService:
         if not self.provider.configured:
             return SearchOutcome(status="unconfigured")
         return None
-
-    def _log_skip_once(
-        self, key: str, local_date: date, message: str, *args: object
-    ) -> None:
-        if self._skip_log_dates.get(key) == local_date:
-            return
-        logger.warning(message, *args)
-        self._skip_log_dates[key] = local_date
 
     def format_push_messages(
         self, channel: str, outcome: SearchOutcome
@@ -843,9 +834,3 @@ class TravelBotService:
             return False
         return True
 
-    def _recipient_registry(self) -> tuple[Recipient, ...]:
-        """All registered recipients across channels, in registration order."""
-        return tuple(
-            Recipient(channel, user_id)
-            for channel, user_id in self.store.list_recipients()
-        )

@@ -970,7 +970,10 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
                 clock=lambda: NOW,
             )
             self.assertEqual(
-                [r.key for r in restarted._recipient_registry()],
+                [
+                    f"{channel}:{user_id}"
+                    for channel, user_id in restarted.store.list_recipients()
+                ],
                 [
                     "line:U-a",
                     "line:U-b",

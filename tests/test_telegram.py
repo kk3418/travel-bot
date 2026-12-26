@@ -34,7 +34,6 @@ from travelbot.bot.base import (
     ReplyTarget,
     TELEGRAM_CHANNEL,
     TransportRouter,
-    channel_key,
 )
 from travelbot.bot.commands import RESULT_USAGE_MESSAGE
 from travelbot.bot.message import CarouselMessage, StatusMessage
@@ -123,9 +122,7 @@ class _HtmlStructureParser(HTMLParser):
 
 
 class RecipientAndKeyTests(unittest.TestCase):
-    def test_channel_key_qualifies_and_roundtrips(self) -> None:
-        self.assertEqual(channel_key("line", "U123"), "line:U123")
-        self.assertEqual(channel_key("telegram", "123"), "telegram:123")
+    def test_channel_qualified_keys_do_not_collide(self) -> None:
         self.assertEqual(Recipient("line", "123").key, "line:123")
         self.assertEqual(Recipient("telegram", "123").key, "telegram:123")
         self.assertNotEqual(
