@@ -1,15 +1,28 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
+from dataclasses import dataclass
 from datetime import date, datetime, time
 from typing import Any, Callable, Iterable
 
 import primp
 from fast_flights import FlightQuery, Passengers, Query, create_query
 from fast_flights.exceptions import FlightsNotFound
-from fast_flights.parser import parse as parse_fast_flights
+from fast_flights.model import (
+    Airline,
+    Airport,
+    Alliance,
+    CarbonEmission,
+    Flights,
+    JsMetadata,
+    SimpleDatetime,
+    SingleFlight,
+)
+from fast_flights.parser import ResultList
+from selectolax.lexbor import LexborHTMLParser
 
 from .codes import AIRLINE_PATTERN as _AIRLINE_CODE
 from .models import DateSearchResult, FlightOffer, SearchCriteria
@@ -21,6 +34,26 @@ SOURCE = "Google Flights（fast-flights）"
 
 HtmlFetcher = Callable[[Query], str]
 HtmlParser = Callable[[str], Any]
+
+
+@dataclass(frozen=True)
+class _Carrier:
+    code: str
+    name: str | None = None
+
+
+@dataclass(frozen=True)
+class _SegmentAirlineDetails:
+    marketing: tuple[_Carrier, ...]
+    operating: _Carrier | None
+    valid: bool
+
+
+@dataclass
+class _DetailedSingleFlight(SingleFlight):
+    # Marketing/operating carriers from the raw Google payload segment
+    # ([15] and [22]); fast-flights only exposes the operating carrier.
+    airline_details: _SegmentAirlineDetails | None = None
 
 
 class _RetryableSourceError(RuntimeError):
@@ -295,6 +328,9 @@ class FastFlightsProvider:
                         "departure_time": departure_time,
                         "arrival_time": arrival_time,
                         "duration": duration,
+                        "airline_details": getattr(
+                            segment, "airline_details", None
+                        ),
                     }
                 )
             if not valid or not segment_details:
@@ -308,30 +344,22 @@ class FastFlightsProvider:
             ):
                 continue
             if allowed:
-                visible_codes = self._visible_airline_codes(item, name_to_code)
-                if visible_codes is None:
+                identity = self._restricted_airline_identity(
+                    item,
+                    segment_details,
+                    allowed=allowed,
+                    name_to_code=name_to_code,
+                    code_to_name=code_to_name,
+                )
+                if identity is None:
                     logger.warning(
-                        "Dropping itinerary with unverifiable airlines for %s on %s: %s",
+                        "Dropping itinerary outside airline allowlist with unverifiable marketing airlines for %s on %s: %s",
                         criteria.origin,
                         departure_date,
                         getattr(item, "airlines", None),
                     )
                     continue
-                if not visible_codes or not visible_codes <= allowed:
-                    logger.warning(
-                        "Dropping itinerary outside airline allowlist for %s on %s: %s",
-                        criteria.origin,
-                        departure_date,
-                        sorted(visible_codes),
-                    )
-                    continue
-                airline_code = _primary_code(item, visible_codes, name_to_code)
-                airline = code_to_name.get(airline_code)
-                if not airline:
-                    names = getattr(item, "airlines", None)
-                    airline = (
-                        names[0] if isinstance(names, list) and names else airline_code
-                    )
+                airline_code, airline = identity
             else:
                 identity = _unrestricted_airline_identity(
                     item, name_to_code, code_to_name
@@ -375,6 +403,63 @@ class FastFlightsProvider:
             )
         )
         return tuple(offers)
+
+    def _restricted_airline_identity(
+        self,
+        item: Any,
+        segment_details: list[dict[str, object]],
+        *,
+        allowed: set[str],
+        name_to_code: dict[str, str],
+        code_to_name: dict[str, str],
+    ) -> tuple[str, str] | None:
+        raw_details = [entry.get("airline_details") for entry in segment_details]
+        if any(detail is not None for detail in raw_details):
+            if not all(
+                isinstance(detail, _SegmentAirlineDetails)
+                for detail in raw_details
+            ):
+                return None
+            marketing_lists: list[tuple[_Carrier, ...]] = []
+            shared_operators: list[_Carrier] = []
+            for detail in raw_details:
+                assert isinstance(detail, _SegmentAirlineDetails)
+                if not detail.valid or not detail.marketing or detail.operating is None:
+                    return None
+                codes = {carrier.code for carrier in detail.marketing}
+                if not codes <= allowed:
+                    return None
+                marketing_lists.append(detail.marketing)
+                if detail.operating.code not in codes:
+                    shared_operators.append(detail.operating)
+            if not marketing_lists:
+                return None
+            primary = marketing_lists[0][0]
+            primary_name = _carrier_display_name(primary, code_to_name)
+            if shared_operators:
+                operator_names: list[str] = []
+                for operating in shared_operators:
+                    name = _carrier_display_name(operating, code_to_name)
+                    if name not in operator_names:
+                        operator_names.append(name)
+                airline = f"{primary_name}（承攬：{'、'.join(operator_names)}）"
+            else:
+                airline = primary_name
+            return primary.code, airline
+
+        visible_codes = self._visible_airline_codes(item, name_to_code)
+        if visible_codes is None:
+            return None
+        if not visible_codes or not visible_codes <= allowed:
+            return None
+        airline_code = _primary_code(item, visible_codes, name_to_code)
+        airline = code_to_name.get(airline_code)
+        if not airline:
+            names = getattr(item, "airlines", None)
+            airline = (
+                names[0] if isinstance(names, list) and names else airline_code
+            )
+        return airline_code, airline
 
     @staticmethod
     def _visible_airline_codes(
@@ -523,6 +608,144 @@ def _time_from_tuple(value: Any) -> time | None:
         return time(hour, minute)
     except (TypeError, ValueError):
         return None
+
+
+def _carrier_display_name(carrier: _Carrier, code_to_name: dict[str, str]) -> str:
+    if carrier.name:
+        return carrier.name
+    return code_to_name.get(carrier.code) or carrier.code
+
+
+def _parse_raw_carrier(entry: Any) -> _Carrier | None:
+    if not isinstance(entry, (list, tuple)) or not entry:
+        return None
+    raw_code = entry[0]
+    if not isinstance(raw_code, str):
+        return None
+    code = raw_code.strip().upper()
+    if not _AIRLINE_CODE.fullmatch(code):
+        return None
+    raw_name = entry[3] if len(entry) > 3 else None
+    name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+    return _Carrier(code=code, name=name)
+
+
+def _parse_segment_airline_details(raw_segment: Any) -> _SegmentAirlineDetails:
+    if not isinstance(raw_segment, (list, tuple)):
+        return _SegmentAirlineDetails(marketing=(), operating=None, valid=False)
+    operating_raw = raw_segment[22] if len(raw_segment) > 22 else None
+    operating = _parse_raw_carrier(operating_raw)
+    marketing_raw = raw_segment[15] if len(raw_segment) > 15 else None
+    if marketing_raw is None or marketing_raw == []:
+        marketing = (operating,) if operating is not None else ()
+        return _SegmentAirlineDetails(
+            marketing=marketing,
+            operating=operating,
+            valid=operating is not None,
+        )
+    if not isinstance(marketing_raw, (list, tuple)):
+        return _SegmentAirlineDetails(
+            marketing=(), operating=operating, valid=False
+        )
+    marketing_carriers: list[_Carrier] = []
+    valid = operating is not None
+    for entry in marketing_raw:
+        carrier = _parse_raw_carrier(entry)
+        if carrier is None:
+            valid = False
+            break
+        marketing_carriers.append(carrier)
+    if not marketing_carriers:
+        valid = False
+    return _SegmentAirlineDetails(
+        marketing=tuple(marketing_carriers),
+        operating=operating,
+        valid=valid,
+    )
+
+
+def _parse_time(value: Any) -> tuple[int, int]:
+    padded = [*(value or []), None, None]
+    return (int(padded[0] or 0), int(padded[1] or 0))
+
+
+def parse_fast_flights(html: str) -> ResultList:
+    """Parse Google Flights HTML with marketing/operating carrier details.
+
+    fast_flights 3.1.0 only maps an itinerary's ``type``/``airlines`` to the
+    operating carrier. The raw payload also carries marketing flights per
+    segment (index 15) and operating flights (index 22); preserve both so the
+    airline restriction can match marketing carriers and display codeshares.
+    """
+    parser = LexborHTMLParser(html)
+    script = parser.css_first(r"script.ds\:1")
+    return _parse_js(script.text())
+
+
+def _parse_js(js: str) -> ResultList:
+    data = js.split("data:", 1)[1].rsplit(",", 1)[0]
+    if data.endswith("errorHasStatus: true"):
+        raise FlightsNotFound("no flights found; received error")
+    payload = json.loads(data)
+
+    alliances: list[Alliance] = []
+    metadata_airlines: list[Airline] = []
+    alliances_data, airlines_data = (
+        payload[7][1][0],
+        payload[7][1][1],
+    )
+    for code, name in alliances_data:
+        alliances.append(Alliance(code=code, name=name))
+    for code, name in airlines_data:
+        metadata_airlines.append(Airline(code=code, name=name))
+    meta = JsMetadata(alliances=alliances, airlines=metadata_airlines)
+
+    flights = ResultList()
+    if payload[3][0] is None:
+        return flights
+    for k in payload[3][0]:
+        flight = k[0]
+        price = k[1][0][1]
+        typ = flight[0]
+        airline_names = flight[1]
+        sg_flights: list[SingleFlight] = []
+        for single_flight in flight[2]:
+            from_airport = Airport(code=single_flight[3], name=single_flight[4])
+            to_airport = Airport(code=single_flight[6], name=single_flight[5])
+            departure = SimpleDatetime(
+                date=tuple(single_flight[20]),
+                time=_parse_time(single_flight[8]),
+            )
+            arrival = SimpleDatetime(
+                date=tuple(single_flight[21]),
+                time=_parse_time(single_flight[10]),
+            )
+            sg_flights.append(
+                _DetailedSingleFlight(
+                    from_airport=from_airport,
+                    to_airport=to_airport,
+                    departure=departure,
+                    arrival=arrival,
+                    duration=single_flight[11],
+                    plane_type=single_flight[17],
+                    airline_details=_parse_segment_airline_details(single_flight),
+                )
+            )
+        extras = flight[22]
+        flights.append(
+            Flights(
+                type=typ,
+                price=price,
+                airlines=airline_names,
+                flights=sg_flights,
+                carbon=CarbonEmission(
+                    typical_on_route=extras[8],
+                    emission=extras[7],
+                ),
+            )
+        )
+    flights.metadata = meta
+    return flights
 
 
 def _default_fetch_html(query: Query) -> str:
