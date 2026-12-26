@@ -11,23 +11,21 @@ test_explore_flights_price_api.py.
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
-import hmac
 import json
 import tempfile
 import unittest
-from datetime import datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import httpx
-import uvicorn
 
 from tests.helpers import (
+    NOW,
     FakeLineClient,
+    launch_uvicorn,
     make_date_result,
     make_offer,
+    seed_notify_setting,
+    sign_line_webhook,
 )
 from travelbot.api import create_app
 from travelbot.bot.message import CarouselMessage
@@ -37,7 +35,6 @@ from travelbot.service import RATE_LIMITED_MESSAGE
 from travelbot.store import NotificationStore
 
 
-NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 TOKEN = "behavior-query-token-0123456789abcdef"
 QUERY_PATH = "/explore-flights-price"
 BASE_CONFIG = {
@@ -84,24 +81,6 @@ def write_config(root: Path, **overrides: object) -> Path:
     return path
 
 
-async def _start_server(app):
-    config = uvicorn.Config(
-        app, host="127.0.0.1", port=0, log_level="warning", access_log=False
-    )
-    server = uvicorn.Server(config)
-    task = asyncio.create_task(server.serve())
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + 5.0
-    while not server.started:
-        if loop.time() > deadline:
-            server.should_exit = True
-            await task
-            raise AssertionError("uvicorn did not start within timeout")
-        await asyncio.sleep(0.01)
-    port = server.servers[0].sockets[0].getsockname()[1]
-    return server, task, port
-
-
 async def _stop_server(server, task) -> None:
     server.should_exit = True
     await task
@@ -126,20 +105,10 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
     async def _post_line_events(self, client, settings, events) -> int:
         body = json.dumps({"events": events}, ensure_ascii=False).encode("utf-8")
-        signature = base64.b64encode(
-            hmac.new(
-                settings.line_channel_secret.encode("utf-8"),
-                body,
-                hashlib.sha256,
-            ).digest()
-        ).decode()
         response = await client.post(
             "/webhook",
             content=body,
-            headers={
-                "x-line-signature": signature,
-                "content-type": "application/json",
-            },
+            headers=sign_line_webhook(body, settings.line_channel_secret),
         )
         return response.status_code
 
@@ -191,7 +160,7 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
             start_scheduler=False,
             clock=lambda: NOW,
         )
-        server, task, port = await _start_server(app)
+        server, task, port = await launch_uvicorn(app)
         try:
             async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
                 # A brand-new user can follow (welcome + registration).
@@ -393,7 +362,7 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
             start_scheduler=False,
             clock=lambda: NOW,
         )
-        server, task, port = await _start_server(app)
+        server, task, port = await launch_uvicorn(app)
         try:
             async with httpx.AsyncClient(
                 base_url=f"http://127.0.0.1:{port}"
@@ -538,8 +507,8 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                     app.state.store.get_notify_setting("line:U-c").enabled
                 )
                 for key in ("line:U-a", "line:U-c"):
-                    app.state.store.save_notify_setting(
-                        key, "09:00", NOW.date(), NOW
+                    seed_notify_setting(
+                        app.state.store, key, "09:00", NOW.date(), NOW
                     )
 
                 # Daily push is not blocked by the short limit but still

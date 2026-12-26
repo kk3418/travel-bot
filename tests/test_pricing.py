@@ -10,17 +10,37 @@ from tests.helpers import (
     make_offer,
 )
 from travelbot.bot.line import (
+    TRANSFER_TAG_TEXT,
+    _offer_detail_lines,
     build_offer_bubble,
     build_offer_carousel,
     carousel_alt_text,
     flex_payload_fits,
-    format_offer_text,
 )
 from travelbot.bot.telegram import compose_telegram
 from travelbot.bot.message import CarouselMessage
 from travelbot.criteria import SearchValidationError, validate_criteria
-from travelbot.models import SearchOutcome
+from travelbot.models import FlightOffer, SearchOutcome
 from travelbot.pricing import select_outcome
+
+
+def format_offer_text(offer: FlightOffer) -> str:
+    """Legacy text layout, kept as the parity reference for tests.
+
+    Imports the production detail lines and transfer tag from
+    travelbot.bot.line, so the parity assertions below compare against
+    the real rendering helpers instead of a local copy.
+    """
+    title = "✈️ 低價機票提醒："
+    if offer.stops == 1:
+        title = f"✈️ 低價機票提醒（{TRANSFER_TAG_TEXT}）："
+    return "\n".join(
+        (
+            title,
+            *_offer_detail_lines(offer),
+            f"查看 Google Flights：{offer.booking_url}",
+        )
+    )
 
 
 class CriteriaValidationTests(unittest.TestCase):

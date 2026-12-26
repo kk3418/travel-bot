@@ -10,6 +10,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from tests.helpers import (
+    NOW,
+    BlockingProvider,
     FakeFlightProvider,
     FakeLineClient,
     FakeTelegramClient,
@@ -22,6 +24,8 @@ from tests.helpers import (
     make_offer,
     make_settings,
     message_text_content,
+    clear_notify_and_today_push_state,
+    seed_notify_setting,
 )
 from travelbot.bot.base import (
     InboundEvent,
@@ -53,7 +57,6 @@ from travelbot.service import (
 from travelbot.store import NotificationStore
 
 
-NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 TAIPEI = ZoneInfo("Asia/Taipei")
 
 
@@ -63,8 +66,6 @@ def make_inbound_event(
     text: str = "",
     *,
     kind: str = "message",
-    postback_data: str = "",
-    postback_date: date | None = None,
 ) -> InboundEvent:
     target_key = user_id if channel == TELEGRAM_CHANNEL else f"reply-{user_id}"
     return InboundEvent(
@@ -72,8 +73,6 @@ def make_inbound_event(
         target=ReplyTarget(target_key, channel=channel),
         kind=kind,
         text=text,
-        postback_data=postback_data,
-        postback_date=postback_date,
     )
 
 
@@ -251,8 +250,8 @@ class ServiceTestsBase(unittest.IsolatedAsyncioTestCase):
         seed_now = now or NOW
         seed_start = start_date or seed_now.date()
         for key in keys:
-            self.store.save_notify_setting(
-                key, daily_time, seed_start, seed_now
+            seed_notify_setting(
+                self.store, key, daily_time, seed_start, seed_now
             )
 
     async def drain_background_tasks(
@@ -342,24 +341,6 @@ class FailOnceProvider:
             return self.results
         finally:
             self.active -= 1
-
-
-class BlockingProvider:
-    """Waits until released before returning, so tests can cross midnight."""
-
-    configured = True
-
-    def __init__(self, results: tuple) -> None:
-        self.results = results
-        self.calls = 0
-        self.started = asyncio.Event()
-        self.release = asyncio.Event()
-
-    async def search(self, criteria, *, now, max_stops: int = 0):
-        self.calls += 1
-        self.started.set()
-        await self.release.wait()
-        return self.results
 
 
 class SearchTests(ServiceTestsBase):
@@ -627,12 +608,13 @@ class SearchTests(ServiceTestsBase):
 
     async def test_search_rechecks_date_after_waiting_for_lock(self) -> None:
         provider = BlockingProvider(
-            (
+            lambda criteria: (
                 make_date_result(
                     date(2027, 2, 8),
                     offers=(make_offer(),),
                 ),
-            )
+            ),
+            block_on_call=None,
         )
         service, _, _ = self.make_service(
             provider,  # type: ignore[arg-type]
@@ -969,7 +951,10 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
                 clock=lambda: NOW,
             )
             self.assertEqual(
-                [r.key for r in restarted._recipient_registry()],
+                [
+                    f"{channel}:{user_id}"
+                    for channel, user_id in restarted.store.list_recipients()
+                ],
                 [
                     "line:U-a",
                     "line:U-b",
@@ -2148,9 +2133,16 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         self.assertEqual(len(line.push_requests), pushes_before)
         self.assertEqual(len(provider.plans), 2)
 
-        # Clearing overrides restores config/default criteria (web reset path).
-        self.store.clear_user_search_settings("line:U-a")
-        self.store.clear_notify_setting("line:U-a", NOW.date(), NOW)
+        # Clearing overrides restores config/default criteria.
+        self.store.save_user_search_settings(
+            "line:U-a", UserSearchSettings(), NOW
+        )
+        # Also clear the notify row: the original scenario reset both, and
+        # depending on "no notify was seeded" would silently break if this
+        # test later gains a notify seed.
+        clear_notify_and_today_push_state(
+            self.store, "line:U-a", NOW.date()
+        )
         criteria = service.effective_criteria(line_recipient("U-a"))
         self.assertEqual(criteria.destination, "FUK")
         self.assertEqual(criteria.date_start, date(2026, 12, 15))
@@ -2343,8 +2335,16 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
             ),
             NOW,
         )
-        self.store.clear_user_search_settings("line:U-a")
-        self.store.clear_notify_setting("line:U-a", NOW.date(), NOW)
+        # Clearing overrides restores the dynamic default dates.
+        self.store.save_user_search_settings(
+            "line:U-a", UserSearchSettings(), NOW
+        )
+        # Also clear the notify row: the original scenario reset both, and
+        # depending on "no notify was seeded" would silently break if this
+        # test later gains a notify seed.
+        clear_notify_and_today_push_state(
+            self.store, "line:U-a", NOW.date()
+        )
         criteria = service.effective_criteria(line_recipient("U-a"))
         self.assertEqual(criteria.date_start, date(2026, 12, 17))
         self.assertEqual(criteria.date_end, date(2026, 12, 24))
@@ -2385,8 +2385,16 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         criteria = service.effective_criteria(line_recipient("U-a"))
         self.assertEqual(criteria.date_start, date(2027, 2, 8))
         self.assertEqual(criteria.date_end, date(2027, 2, 21))
-        self.store.clear_user_search_settings("line:U-a")
-        self.store.clear_notify_setting("line:U-a", NOW.date(), NOW)
+        # Clearing overrides restores the dynamic default dates.
+        self.store.save_user_search_settings(
+            "line:U-a", UserSearchSettings(), NOW
+        )
+        # Also clear the notify row: the original scenario reset both, and
+        # depending on "no notify was seeded" would silently break if this
+        # test later gains a notify seed.
+        clear_notify_and_today_push_state(
+            self.store, "line:U-a", NOW.date()
+        )
         criteria = service.effective_criteria(line_recipient("U-a"))
         self.assertEqual(criteria.date_start, date(2027, 1, 3))
         self.assertEqual(criteria.date_end, date(2027, 1, 10))
@@ -2904,22 +2912,9 @@ class GroupedDailyRunTests(ServiceTestsBase):
     async def test_AC8_daily_group_uses_settings_snapshot_while_waiting_for_lock(
         self,
     ) -> None:
-        class BlockingProvider:
-            configured = True
-
-            def __init__(self) -> None:
-                self.plans = []
-                self.started = asyncio.Event()
-                self.release = asyncio.Event()
-
-            async def search(self, criteria, *, now, max_stops: int = 0):
-                self.plans.append(criteria)
-                if len(self.plans) == 1:
-                    self.started.set()
-                    await self.release.wait()
-                return results_for_plan(criteria)
-
-        provider = BlockingProvider()
+        # First call parks until released; later calls use the same
+        # per-criteria results immediately.
+        provider = BlockingProvider(results_for_plan)
         service, provider, line = self.make_service(
             provider,
             line_user_ids=("U-a", "U-b"),
@@ -2999,8 +2994,8 @@ class GroupedDailyRunTests(ServiceTestsBase):
             )
         ]
         service._clock = lambda: clock[0]
-        self.store.save_notify_setting(
-            "line:U-allowed", "23:59", date(2026, 12, 14), clock[0]
+        seed_notify_setting(
+            self.store, "line:U-allowed", "23:59", date(2026, 12, 14), clock[0]
         )
         first = asyncio.create_task(service.search(criteria=self.search_criteria))
         await asyncio.wait_for(provider.started.wait(), timeout=1)
@@ -3344,12 +3339,13 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         self,
     ) -> None:
         provider = BlockingProvider(
-            (
+            lambda criteria: (
                 make_date_result(
                     date(2027, 2, 8),
                     offers=(make_offer(),),
                 ),
-            )
+            ),
+            block_on_call=None,
         )
         service, _, line = self.make_service(
             provider,  # type: ignore[arg-type]
@@ -3755,8 +3751,8 @@ class DefaultCriteriaAndValidationTests(ServiceTestsBase):
             clock=clock[0],
         )
         service._clock = lambda: clock[0]
-        self.store.save_notify_setting(
-            "line:U-a", "23:59", date(2026, 12, 21), clock[0]
+        seed_notify_setting(
+            self.store, "line:U-a", "23:59", date(2026, 12, 21), clock[0]
         )
         self.store.save_user_search_settings(
             "line:U-a",

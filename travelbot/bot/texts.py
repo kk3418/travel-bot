@@ -1,5 +1,6 @@
 """Channel-neutral message templates used by the bot pipeline."""
 
+TRANSFER_TAG_TEXT = "轉機 1 次"
 SOURCE_UNCONFIGURED_MESSAGE = "目前尚未設定可用查價來源，無法查詢機票"
 QUERY_IN_PROGRESS_MESSAGE = "查詢中，完成後會再傳送結果。"
 NO_PUSH_CONTENT_MESSAGE = "今日無符合條件的推播內容。"

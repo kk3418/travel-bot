@@ -10,25 +10,24 @@ token, edits settings, queries, and verifies persistence after a restart.
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
-import hmac
 import json
 import tempfile
 import unittest
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import httpx
 import uvicorn
 
 from tests.helpers import (
+    NOW,
     FakeLineClient,
     FakeTelegramClient,
+    launch_uvicorn,
     make_date_result,
     make_offer,
     make_settings,
+    sign_line_webhook,
 )
 from travelbot.api import create_app
 from travelbot.bot.base import (
@@ -43,9 +42,6 @@ from travelbot.bot.line import verify_signature
 from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.store import NotificationStore
 from travelbot.web_auth import hash_token
-
-
-NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 
 
 class SearchSettingsProvider:
@@ -77,24 +73,6 @@ class SearchSettingsProvider:
                 ),
             ),
         )
-
-
-async def _start_server(app):
-    config = uvicorn.Config(
-        app, host="127.0.0.1", port=0, log_level="warning", access_log=False
-    )
-    server = uvicorn.Server(config)
-    task = asyncio.create_task(server.serve())
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + 5.0
-    while not server.started:
-        if loop.time() > deadline:
-            server.should_exit = True
-            await task
-            raise AssertionError("uvicorn did not start within timeout")
-        await asyncio.sleep(0.01)
-    port = server.servers[0].sockets[0].getsockname()[1]
-    return server, task, port
 
 
 class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
@@ -134,7 +112,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
             start_scheduler=False,
             clock=lambda: NOW,
         )
-        server, task, port = await _start_server(app)
+        server, task, port = await launch_uvicorn(app)
         client = httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}")
         self.servers.append((client, server, task))
         return app, client
@@ -164,17 +142,9 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 "follow": {"isUnblocked": False},
             }
         body = json.dumps({"events": [event]}, ensure_ascii=False).encode("utf-8")
-        signature = base64.b64encode(
-            hmac.new(
-                self.settings.line_channel_secret.encode("utf-8"),
-                body,
-                hashlib.sha256,
-            ).digest()
-        ).decode()
-        return body, {
-            "x-line-signature": signature,
-            "content-type": "application/json",
-        }
+        return body, sign_line_webhook(
+            body, self.settings.line_channel_secret
+        )
 
     async def test_web_settings_flow_real_http_help_exchange_query_and_restart(
         self,
@@ -360,21 +330,6 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tg_persisted.json()["destination"], "NRT")
         self.assertEqual(tg_persisted.json()["date_start"], "2027-03-01")
         self.assertEqual(tg_persisted.json()["airlines"], ["JL"])
-
-        # The settings page no longer calls reset, but the legacy endpoint is
-        # still authenticated and isolated per user.
-        reset = await client2.post("/api/line-web/reset", headers=auth)
-        self.assertEqual(reset.status_code, 200)
-        self.assertEqual(reset.json()["destination"], "FUK")
-        self.assertEqual(reset.json()["notify"], {"enabled": False, "time": None})
-        self.assertEqual(
-            app2.state.store.get_user_search_settings("line:U-a").destination,
-            None,
-        )
-        tg_after_line_reset = await client2.get(
-            "/api/line-web/settings", headers=tg_auth
-        )
-        self.assertEqual(tg_after_line_reset.json()["destination"], "NRT")
         self.assertEqual(verify_signature(b"{}", "", "secret"), False)
 
 
@@ -443,8 +398,6 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 target=ReplyTarget("456", channel=TELEGRAM_CHANNEL),
                 kind="callback",
                 callback_query_id="cb-old",
-                callback_message_id=50,
-                callback_data="tgd:d:2027-02-08",
             )
         )
         self.assertEqual(telegram.callback_answers, ["cb-old"])

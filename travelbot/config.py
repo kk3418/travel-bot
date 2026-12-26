@@ -3,18 +3,18 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .codes import AIRPORT_PATTERN as AIRPORT_CODE_PATTERN
+
 logger = logging.getLogger(__name__)
 
 
 ROOT = Path(__file__).resolve().parent.parent
-AIRPORT_CODE_PATTERN = re.compile(r"^[A-Z]{3}$")
 REMOVED_CONFIG_KEYS = (
     "destinations_file",
     "origin_airports",

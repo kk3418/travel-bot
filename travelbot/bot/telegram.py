@@ -17,8 +17,15 @@ from .base import (
     TransportError,
 )
 from .commands import TELEGRAM_COMMAND_MENU
-from .compose import paginate_with_tail_degradation
+from .compose import (
+    MAX_COMPOSE_MESSAGES as TELEGRAM_MAX_MESSAGES,
+    OFFERS_PER_MESSAGE as TELEGRAM_OFFERS_PER_MESSAGE,
+    _format_duration,
+    _format_time,
+    paginate_with_tail_degradation,
+)
 from .message import CarouselMessage, Message, StatusMessage
+from .texts import TRANSFER_TAG_TEXT
 
 if TYPE_CHECKING:
     from ..config import Settings
@@ -29,9 +36,8 @@ logger = logging.getLogger(__name__)
 
 # Telegram Bot API limits.
 TELEGRAM_MAX_TEXT_CHARS = 4096
-# One search result is split into at most 4 messages of at most 5 offers each.
-TELEGRAM_OFFERS_PER_MESSAGE = 5
-TELEGRAM_MAX_MESSAGES = 4
+# Derived from the shared composition cap (see bot.compose); Telegram
+# renders at most 4 messages of at most 5 offers each (20 offers total).
 TELEGRAM_MAX_OFFERS = TELEGRAM_OFFERS_PER_MESSAGE * TELEGRAM_MAX_MESSAGES
 TELEGRAM_OVERSIZED_WARNING = (
     "{count} 筆機票因訊息超過 Telegram 字數限制，已略過。"
@@ -60,19 +66,6 @@ class TelegramApiError(TransportError):
 # --- Rendering neutral messages to Telegram payloads ---
 
 
-def _format_time(value: object) -> str:
-    return value.strftime("%H:%M")  # type: ignore[union-attr]
-
-
-def _format_duration(minutes: int) -> str:
-    hours, remainder = divmod(minutes, 60)
-    if hours and remainder:
-        return f"{hours} 小時 {remainder} 分"
-    if hours:
-        return f"{hours} 小時"
-    return f"{remainder} 分"
-
-
 def _escape(value: object) -> str:
     """Escape dynamic text for Telegram's HTML parse mode."""
     return html.escape(str(value), quote=True)
@@ -86,7 +79,7 @@ def offer_text(offer: FlightOffer) -> str:
     )
     title = "✈️ 低價機票提醒"
     if offer.stops == 1:
-        title += " <code>轉機 1 次</code>"
+        title += f" <code>{TRANSFER_TAG_TEXT}</code>"
     details = "\n".join(
         (
             f"{_escape(offer.origin)} ⇄ {_escape(offer.destination)}",
@@ -346,8 +339,6 @@ def normalize_update(
             target=ReplyTarget(user_id, channel=TELEGRAM_CHANNEL),
             kind="callback",
             callback_query_id=callback_id.strip(),
-            callback_message_id=message_id,
-            callback_data=data,
         )
     message = update.get("message")
     if not isinstance(message, dict):

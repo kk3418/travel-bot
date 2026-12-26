@@ -25,6 +25,26 @@ def build_settings_url(public_base_url: str, token: str) -> str:
     return f"{public_base_url}/line/settings#token={token}"
 
 
+def parse_bearer_token(header: str | None) -> str | None:
+    """Return the token from an ``Authorization: Bearer <token>`` header.
+
+    Mirrors the shape the /explore-flights-price and settings-web handlers
+    previously inlined: split on the first space, require a case-insensitive
+    Bearer scheme, and trim the remainder. Extra internal whitespace and
+    trailing spaces are tolerated; a missing header, a non-Bearer scheme or
+    an empty token returns None.
+    """
+    if not header:
+        return None
+    scheme, _, value = header.partition(" ")
+    if scheme.lower() != "bearer":
+        return None
+    token = value.strip()
+    if not token:
+        return None
+    return token
+
+
 class LineWebAuth:
     """Short-lived one-time chat entry tokens exchanged for reusable long tokens.
 

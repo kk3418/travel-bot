@@ -1,19 +1,17 @@
 from __future__ import annotations
 
-import base64
-import hashlib
-import hmac
 import json
 import tempfile
 import unittest
 import asyncio
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import httpx
 
 from tests.helpers import (
+    NOW,
+    BlockingProvider,
     FakeFlightProvider,
     FakeLineClient,
     expected_line_quick_reply_items,
@@ -21,7 +19,10 @@ from tests.helpers import (
     make_offer,
     make_settings,
     message_text_content,
+    remove_notify_setting,
     render_line_message,
+    seed_notify_setting,
+    sign_line_webhook,
 )
 from travelbot.api import _handle_event, create_app
 from travelbot.config import load_settings
@@ -32,9 +33,6 @@ from travelbot.models import UserSearchSettings
 from travelbot.provider import UnconfiguredFlightProvider
 from travelbot.service import SOURCE_UNCONFIGURED_MESSAGE
 from travelbot.store import NotificationStore
-
-
-NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 
 
 class TrackingStore(NotificationStore):
@@ -143,13 +141,10 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             },
             ensure_ascii=False,
         ).encode("utf-8")
-        signature = base64.b64encode(
-            hmac.new(secret.encode(), body, hashlib.sha256).digest()
-        ).decode()
         response = await self.client.post(
             "/webhook",
             content=body,
-            headers={"x-line-signature": signature, "content-type": "application/json"},
+            headers=sign_line_webhook(body, secret),
         )
         self.assertEqual(response.status_code, 200)
         await self.line.reply_event.wait()
@@ -210,20 +205,12 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                     },
                     ensure_ascii=False,
                 ).encode("utf-8")
-                signature = base64.b64encode(
-                    hmac.new(
-                        settings.line_channel_secret.encode(),
-                        body,
-                        hashlib.sha256,
-                    ).digest()
-                ).decode()
                 response = await client.post(
                     "/webhook",
                     content=body,
-                    headers={
-                        "x-line-signature": signature,
-                        "content-type": "application/json",
-                    },
+                    headers=sign_line_webhook(
+                        body, settings.line_channel_secret
+                    ),
                 )
             self.assertEqual(response.status_code, 200)
             await asyncio.wait_for(line.push_event.wait(), timeout=2)
@@ -254,13 +241,10 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                 ]
             }
         ).encode()
-        signature = base64.b64encode(
-            hmac.new(secret.encode(), body, hashlib.sha256).digest()
-        ).decode()
         response = await self.client.post(
             "/webhook",
             content=body,
-            headers={"x-line-signature": signature, "content-type": "application/json"},
+            headers=sign_line_webhook(body, secret),
         )
         self.assertEqual(response.status_code, 200)
         await asyncio.wait_for(self.line.reply_event.wait(), timeout=1)
@@ -333,13 +317,10 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             },
             ensure_ascii=False,
         ).encode()
-        signature = base64.b64encode(
-            hmac.new(secret.encode(), body, hashlib.sha256).digest()
-        ).decode()
         response = await self.client.post(
             "/webhook",
             content=body,
-            headers={"x-line-signature": signature, "content-type": "application/json"},
+            headers=sign_line_webhook(body, secret),
         )
         self.assertEqual(response.status_code, 200)
         await asyncio.wait_for(self.store.event_processed.wait(), timeout=1)
@@ -608,16 +589,10 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
     async def _post_signed_events(self, events: list[dict]) -> httpx.Response:
         secret = self.settings.line_channel_secret
         body = json.dumps({"events": events}, ensure_ascii=False).encode()
-        signature = base64.b64encode(
-            hmac.new(secret.encode(), body, hashlib.sha256).digest()
-        ).decode()
         return await self.client.post(
             "/webhook",
             content=body,
-            headers={
-                "x-line-signature": signature,
-                "content-type": "application/json",
-            },
+            headers=sign_line_webhook(body, secret),
         )
 
     async def _wait_for_replies(self, count: int) -> None:
@@ -706,8 +681,8 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             NOW,
         )
         baseline = self.store.get_user_search_settings("line:U-allowed")
-        self.store.save_notify_setting(
-            "line:U-allowed", "21:30", date(2026, 12, 22), NOW
+        seed_notify_setting(
+            self.store, "line:U-allowed", "21:30", date(2026, 12, 22), NOW
         )
         notify_baseline = self.store.get_notify_setting("line:U-allowed")
         await self._send_command("invalid-query", "U-allowed", "/result abc")
@@ -866,13 +841,10 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             },
             ensure_ascii=False,
         ).encode()
-        signature = base64.b64encode(
-            hmac.new(secret.encode(), body, hashlib.sha256).digest()
-        ).decode()
         response = await self.client.post(
             "/webhook",
             content=body,
-            headers={"x-line-signature": signature, "content-type": "application/json"},
+            headers=sign_line_webhook(body, secret),
         )
         self.assertEqual(response.status_code, 200)
         await self.line.reply_event.wait()
@@ -897,8 +869,8 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.app.state.service.provider = provider
-        self.store.save_notify_setting(
-            "line:U-allowed", "09:00", NOW.date(), NOW
+        seed_notify_setting(
+            self.store, "line:U-allowed", "09:00", NOW.date(), NOW
         )
         await self._send_command("query-notify-on", "U-allowed", "/result")
         self.assertEqual(
@@ -912,7 +884,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(provider.plans), 1)
         self.assertEqual(self.store.search_count(NOW.date()), 1)
 
-        self.store.disable_notify("line:U-allowed", NOW)
+        remove_notify_setting(self.store, "line:U-allowed")
         await self._send_command("query-notify-off", "U-allowed", "/result")
         self.assertEqual(len(self.line.reply_requests), 2)
         self.assertIsInstance(
@@ -928,21 +900,9 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_shutdown_cancels_inflight_notify_delivery_task(
         self,
     ) -> None:
-        class BlockingProvider:
-            configured = True
-
-            def __init__(self) -> None:
-                self.started = asyncio.Event()
-                self.cancelled = asyncio.Event()
-                self._never = asyncio.Event()
-
-            async def search(self, criteria, *, now, max_stops: int = 0):
-                self.started.set()
-                try:
-                    await self._never.wait()
-                except asyncio.CancelledError:
-                    self.cancelled.set()
-                    raise
+        # Default shape: the first (and only) call parks on the release
+        # event, which this test never sets, so shutdown must cancel it.
+        provider = BlockingProvider()
 
         root = Path(self.temp_dir.name) / "shutdown"
         root.mkdir()
@@ -957,8 +917,8 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             clock=lambda: NOW,
         )
         app.state.store.register_recipient("line", "U-a", NOW)
-        app.state.store.save_notify_setting(
-            "line:U-a", "09:00", NOW.date(), NOW
+        seed_notify_setting(
+            app.state.store, "line:U-a", "09:00", NOW.date(), NOW
         )
         async with app.router.lifespan_context(app):
             result = await app.state.service.tick_due_notifications(NOW)

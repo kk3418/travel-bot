@@ -177,8 +177,21 @@ async def run_daily_live() -> bool:
             clock=lambda: NOW,
         )
         try:
-            store.save_notify_setting("line:U-a", "09:00", NOW.date(), NOW)
-            store.save_notify_setting("line:U-b", "09:00", NOW.date(), NOW)
+            # Seed through the same bundle API the settings page uses, with
+            # config-equal values, so the run keeps using the default criteria.
+            bundle_start, bundle_end = default_date_range(NOW.date())
+            for user in ("U-a", "U-b"):
+                store.save_web_settings_bundle(
+                    f"line:{user}",
+                    destination=settings.destination,
+                    date_start=bundle_start,
+                    date_end=bundle_end,
+                    airlines=None,
+                    notify_enabled=True,
+                    notify_time="09:00",
+                    notify_start_date=NOW.date(),
+                    now=NOW,
+                )
             result = await service.run_daily_search(NOW)
         finally:
             store.close()
@@ -354,8 +367,19 @@ async def run_past_dates_live() -> bool:
             clock=lambda: NOW,
         )
         try:
-            store.save_notify_setting(
-                "line:U-test", "09:00", NOW.date(), NOW
+            # Enable notify through the bundle API, echoing the stored past
+            # date range (plus config-equal destination/airlines) so the
+            # effective criteria stay exactly what the stored overrides give.
+            store.save_web_settings_bundle(
+                "line:U-test",
+                destination=settings.destination,
+                date_start=date(2020, 1, 1),
+                date_end=date(2020, 1, 14),
+                airlines=None,
+                notify_enabled=True,
+                notify_time="09:00",
+                notify_start_date=NOW.date(),
+                now=NOW,
             )
             result = await service.run_daily_search(NOW)
             stored = store.get_user_search_settings("line:U-test")

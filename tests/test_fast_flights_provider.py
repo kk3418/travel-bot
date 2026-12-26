@@ -1,9 +1,10 @@
+"""Unit tests for the fast-flights provider adapter."""
+
 from __future__ import annotations
 
 import unittest
-from datetime import date, datetime, time
+from datetime import date, time
 from unittest.mock import patch
-from zoneinfo import ZoneInfo
 
 from fast_flights.model import (
     Airline,
@@ -17,10 +18,10 @@ from fast_flights.model import (
 from fast_flights.parser import ResultList
 from fast_flights.pb.flights_pb2 import Info, Passenger, Seat
 
+from tests.helpers import NOW
 from travelbot.fast_flights_provider import FastFlightsProvider, build_query
 from travelbot.models import SearchCriteria
 
-NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 CRITERIA = SearchCriteria(
     origin="TPE",
     destination="FUK",

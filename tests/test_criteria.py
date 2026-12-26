@@ -16,7 +16,6 @@ from travelbot.criteria import (
     parse_airlines_value,
     parse_date_value,
     recover_effective_criteria,
-    repair_user_settings,
     resolve_criteria,
     shift_expired_date_range,
     validate_criteria,
@@ -404,51 +403,6 @@ class RecoveryCriteriaTests(unittest.TestCase):
         )
         self.assertEqual(invalid.date_start, date(2026, 12, 22))
         self.assertEqual(invalid.date_end, date(2026, 12, 29))
-
-    def test_repair_user_settings_returns_strictly_resolvable_baseline(
-        self,
-    ) -> None:
-        today = date(2026, 12, 21)
-        valid = UserSearchSettings(
-            destination="KIX",
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 15),
-            airlines=("CI", "JL"),
-        )
-        settings = make_settings(Path("/tmp"))
-        self.assertEqual(
-            repair_user_settings(settings, valid, today=today), valid
-        )
-
-        conflict_origin = make_settings(
-            Path("/tmp"), origin="KIX", destination="FUK"
-        )
-        repaired = repair_user_settings(
-            conflict_origin,
-            UserSearchSettings(destination="KIX"),
-            today=today,
-        )
-        self.assertIsNone(repaired.destination)
-        self.assertEqual(
-            resolve_criteria(
-                conflict_origin, repaired, today=today
-            ).destination,
-            "FUK",
-        )
-
-        expired = UserSearchSettings(
-            destination="KIX",
-            date_start=date(2026, 11, 20),
-            date_end=date(2026, 11, 25),
-        )
-        repaired = repair_user_settings(settings, expired, today=today)
-        self.assertEqual(repaired.date_start, date(2026, 12, 22))
-        self.assertEqual(repaired.date_end, date(2026, 12, 27))
-        self.assertIsNone(repaired.airlines)
-        criteria = resolve_criteria(settings, repaired, today=today)
-        self.assertEqual(criteria.date_start, date(2026, 12, 22))
-        self.assertEqual(criteria.date_end, date(2026, 12, 27))
-        self.assertEqual(criteria.airlines, ())
 
 
 if __name__ == "__main__":

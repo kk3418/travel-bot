@@ -493,7 +493,7 @@
 
   function validateDraft(draft) {
     const normalized = Logic.normalizeDraft(draft, state.airports);
-    if (!/^[A-Z]{3}$/.test(normalized.destination)) {
+    if (!Logic.isValidAirportCode(normalized.destination)) {
       return "目的地需為 3 碼 IATA 機場代碼。";
     }
     if (normalized.destination === state.origin) {
@@ -610,7 +610,7 @@
 
   function renderOffers(offers) {
     elements.resultsList.replaceChildren();
-    offers.slice(0, 20).forEach(function (offer) {
+    offers.slice(0, Logic.MAX_RESULT_OFFERS).forEach(function (offer) {
       const item = document.createElement("li");
       item.className = "offer-card";
 
@@ -624,7 +624,7 @@
       if (offer && offer.stops === 1) {
         const tag = document.createElement("span");
         tag.className = "offer-tag";
-        tag.textContent = "轉機 1 次";
+        tag.textContent = Logic.TRANSFER_TAG_TEXT;
         item.appendChild(tag);
       }
       appendTextLine(

@@ -1,14 +1,22 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
-import re
 import sqlite3
 import threading
+from collections.abc import Iterator
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, Literal
 
+from .codes import (
+    AIRLINE_PATTERN as _AIRLINE_PATTERN,
+    AIRPORT_PATTERN as _AIRPORT_PATTERN,
+    DATE_PATTERN as _DATE_PATTERN,
+    NOTIFY_TIME_PATTERN,
+)
+from .criteria import normalize_airlines
 from .models import UserNotifySettings, UserSearchSettings
 
 logger = logging.getLogger(__name__)
@@ -120,12 +128,6 @@ CREATE TABLE IF NOT EXISTS line_web_long_tokens (
 CREATE INDEX IF NOT EXISTS idx_line_web_long_tokens_expires
     ON line_web_long_tokens(expires_at_us);
 """
-_AIRPORT_PATTERN = re.compile(r"^[A-Z]{3}$")
-_AIRLINE_PATTERN = re.compile(r"^[A-Z0-9]{2}$")
-_DATE_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
-# Shared HH:MM validation (24-hour, strict two-digit) used by command
-# parsing, service-level checks and store persistence.
-NOTIFY_TIME_PATTERN = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
 _TELEGRAM_OFFSET_KEY = "offset"
 _LEGACY_IMPORT_KEY = "legacy_allowlist_imported"
 _LEGACY_AIRLINE_RESET_KEY = "legacy_airline_allowlist_cleared_v1"
@@ -134,6 +136,49 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 # `manual_queries` is a historical column name. It now stores the shared
 # number of searches that actually reached the provider today (scheduled and
 # manual), because the daily limit is shared by every registered user.
+
+
+class _Transaction:
+    """Explicit-commit handle for ``_immediate_transaction``.
+
+    ``commit``/``rollback`` mark the transaction finished so the context
+    manager never issues a second ending statement.
+    """
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._connection = connection
+        self.finished = False
+
+    def commit(self) -> None:
+        self._connection.execute("COMMIT")
+        self.finished = True
+
+    def rollback(self) -> None:
+        self._connection.execute("ROLLBACK")
+        self.finished = True
+
+
+@contextlib.contextmanager
+def _immediate_transaction(
+    connection: sqlite3.Connection,
+) -> Iterator[_Transaction]:
+    """``BEGIN IMMEDIATE`` write transaction with an explicit commit.
+
+    Yields a transaction handle; the caller must call ``commit()`` to
+    persist. Leaving the block without committing — an early return or an
+    exception — rolls back, and an exception always propagates after the
+    rollback. Callers keep holding the store lock around the whole block.
+    """
+    connection.execute("BEGIN IMMEDIATE")
+    transaction = _Transaction(connection)
+    try:
+        yield transaction
+    except BaseException:
+        if not transaction.finished:
+            connection.execute("ROLLBACK")
+        raise
+    if not transaction.finished:
+        connection.execute("ROLLBACK")
 
 
 class NotificationStore:
@@ -164,14 +209,12 @@ class NotificationStore:
         the first open by the new code. The marker in app_metadata keeps
         later user-chosen restrictions intact across restarts.
         """
-        self._connection.execute("BEGIN IMMEDIATE")
-        try:
+        with _immediate_transaction(self._connection) as txn:
             existing = self._connection.execute(
                 "SELECT value FROM app_metadata WHERE key = ?",
                 (_LEGACY_AIRLINE_RESET_KEY,),
             ).fetchone()
             if existing is not None:
-                self._connection.execute("ROLLBACK")
                 return
             cursor = self._connection.execute(
                 "DELETE FROM user_airline_settings"
@@ -185,10 +228,7 @@ class NotificationStore:
                 "INSERT INTO app_metadata(key, value) VALUES (?, ?)",
                 (_LEGACY_AIRLINE_RESET_KEY, "1"),
             )
-            self._connection.execute("COMMIT")
-        except Exception:
-            self._connection.execute("ROLLBACK")
-            raise
+            txn.commit()
 
     def _reset_if_needed(self) -> None:
         version = int(self._connection.execute("PRAGMA user_version").fetchone()[0])
@@ -234,15 +274,14 @@ class NotificationStore:
         now_us = _to_epoch_us(now)
         cutoff_us = now_us - window_minutes * 60 * 1_000_000
         with self._lock:
-            self._connection.execute("BEGIN IMMEDIATE")
-            try:
+            with _immediate_transaction(self._connection) as txn:
                 self._ensure_budget_row(local_date, now)
                 row = self._connection.execute(
                     "SELECT manual_queries FROM source_budget_daily WHERE local_date = ?",
                     (local_date.isoformat(),),
                 ).fetchone()
                 if int(row["manual_queries"]) >= daily_limit:
-                    self._connection.execute("ROLLBACK")
+                    txn.rollback()
                     return "quota_exhausted"
                 if max_queries is not None:
                     recent = self._connection.execute(
@@ -253,7 +292,7 @@ class NotificationStore:
                         (cutoff_us,),
                     ).fetchone()[0]
                     if int(recent) >= max_queries:
-                        self._connection.execute("ROLLBACK")
+                        txn.rollback()
                         return "rate_limited"
                 self._connection.execute(
                     """
@@ -271,11 +310,8 @@ class NotificationStore:
                     "INSERT INTO search_events(occurred_at_us) VALUES (?)",
                     (now_us,),
                 )
-                self._connection.execute("COMMIT")
+                txn.commit()
                 return "claimed"
-            except Exception:
-                self._connection.execute("ROLLBACK")
-                raise
 
     def recent_search_count(
         self, now: datetime, window_minutes: int
@@ -336,14 +372,13 @@ class NotificationStore:
         one-time import and False when it had already happened.
         """
         with self._lock:
-            self._connection.execute("BEGIN IMMEDIATE")
-            try:
+            with _immediate_transaction(self._connection) as txn:
                 existing = self._connection.execute(
                     "SELECT value FROM app_metadata WHERE key = ?",
                     (_LEGACY_IMPORT_KEY,),
                 ).fetchone()
                 if existing is not None:
-                    self._connection.execute("ROLLBACK")
+                    txn.rollback()
                     return False
                 for user_id in line_user_ids:
                     if not user_id:
@@ -371,11 +406,8 @@ class NotificationStore:
                     "INSERT INTO app_metadata(key, value) VALUES (?, ?)",
                     (_LEGACY_IMPORT_KEY, "1"),
                 )
-                self._connection.execute("COMMIT")
+                txn.commit()
                 return True
-            except Exception:
-                self._connection.execute("ROLLBACK")
-                raise
 
     def search_count(self, local_date: date) -> int:
         """Number of shared provider searches already counted for the day."""
@@ -460,8 +492,7 @@ class NotificationStore:
                 raise ValueError("date_start must not be after date_end.")
         airlines = _normalize_stored_airlines(settings.airlines)
         with self._lock:
-            self._connection.execute("BEGIN IMMEDIATE")
-            try:
+            with _immediate_transaction(self._connection) as txn:
                 self._connection.execute(
                     """
                     INSERT INTO user_search_settings(
@@ -498,10 +529,7 @@ class NotificationStore:
                         "DELETE FROM user_airline_settings WHERE user_id = ?",
                         (user_id,),
                     )
-                self._connection.execute("COMMIT")
-            except Exception:
-                self._connection.execute("ROLLBACK")
-                raise
+                txn.commit()
 
     def save_web_settings_bundle(
         self,
@@ -521,7 +549,7 @@ class NotificationStore:
         The web API validates the full candidate first; this guard still
         rejects invalid values before opening the write transaction so callers
         cannot leave a partially applied bundle. Disabling notify deletes the
-        notify row (keeping today's daily-push state), matching ``disable_notify``.
+        notify row while keeping today's daily-push state.
         """
         if (
             not isinstance(destination, str)
@@ -544,8 +572,7 @@ class NotificationStore:
             if not isinstance(notify_start_date, date):
                 raise ValueError("start_date must be a date.")
         with self._lock:
-            self._connection.execute("BEGIN IMMEDIATE")
-            try:
+            with _immediate_transaction(self._connection) as txn:
                 self._connection.execute(
                     """
                     INSERT INTO user_search_settings(
@@ -611,27 +638,7 @@ class NotificationStore:
                         "DELETE FROM user_notify_settings WHERE user_id = ?",
                         (user_id,),
                     )
-                self._connection.execute("COMMIT")
-            except Exception:
-                self._connection.execute("ROLLBACK")
-                raise
-
-    def clear_user_search_settings(self, user_id: str) -> None:
-        with self._lock:
-            self._connection.execute("BEGIN IMMEDIATE")
-            try:
-                self._connection.execute(
-                    "DELETE FROM user_search_settings WHERE user_id = ?",
-                    (user_id,),
-                )
-                self._connection.execute(
-                    "DELETE FROM user_airline_settings WHERE user_id = ?",
-                    (user_id,),
-                )
-                self._connection.execute("COMMIT")
-            except Exception:
-                self._connection.execute("ROLLBACK")
-                raise
+                txn.commit()
 
     def get_notify_setting(self, user_id: str) -> UserNotifySettings:
         """Return a validated per-user daily push setting (default disabled)."""
@@ -688,75 +695,6 @@ class NotificationStore:
             start_date=start_date,
         )
 
-    def save_notify_setting(
-        self,
-        user_id: str,
-        daily_time: str,
-        start_date: date,
-        now: datetime,
-    ) -> None:
-        if not isinstance(daily_time, str) or not NOTIFY_TIME_PATTERN.fullmatch(
-            daily_time
-        ):
-            raise ValueError("daily_time must use strict HH:MM (24-hour).")
-        if not isinstance(start_date, date):
-            raise ValueError("start_date must be a date.")
-        with self._lock:
-            self._connection.execute(
-                """
-                INSERT INTO user_notify_settings(
-                    user_id, enabled, daily_time, start_date, updated_at
-                ) VALUES (?, 1, ?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    enabled = 1,
-                    daily_time = excluded.daily_time,
-                    start_date = excluded.start_date,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    user_id,
-                    daily_time,
-                    start_date.isoformat(),
-                    now.isoformat(),
-                ),
-            )
-
-    def disable_notify(
-        self, user_id: str, now: datetime | None = None
-    ) -> None:
-        """Turn off daily push and clear its time; keeps today's push state."""
-        with self._lock:
-            self._connection.execute(
-                "DELETE FROM user_notify_settings WHERE user_id = ?",
-                (user_id,),
-            )
-
-    def clear_notify_setting(
-        self,
-        user_id: str,
-        local_date: date,
-        now: datetime | None = None,
-    ) -> None:
-        """/reset: clear notify setting and today's daily push state."""
-        with self._lock:
-            self._connection.execute("BEGIN IMMEDIATE")
-            try:
-                self._connection.execute(
-                    "DELETE FROM user_notify_settings WHERE user_id = ?",
-                    (user_id,),
-                )
-                self._connection.execute(
-                    """
-                    DELETE FROM user_daily_push_state
-                    WHERE user_id = ? AND local_date = ?
-                    """,
-                    (user_id, local_date.isoformat()),
-                )
-                self._connection.execute("COMMIT")
-            except Exception:
-                self._connection.execute("ROLLBACK")
-                raise
-
     def claim_due_notify_users(
         self,
         local_date: date,
@@ -786,8 +724,7 @@ class NotificationStore:
             channel_filter = f" AND r.channel IN ({placeholders})"
             params.extend(channels)
         with self._lock:
-            self._connection.execute("BEGIN IMMEDIATE")
-            try:
+            with _immediate_transaction(self._connection) as txn:
                 rows = self._connection.execute(
                     f"""
                     SELECT n.user_id
@@ -820,11 +757,8 @@ class NotificationStore:
                     )
                     if cursor.rowcount == 1:
                         claimed.append(key)
-                self._connection.execute("COMMIT")
+                txn.commit()
                 return tuple(claimed)
-            except Exception:
-                self._connection.execute("ROLLBACK")
-                raise
 
     def get_daily_push_state(
         self, user_id: str, local_date: date
@@ -950,8 +884,7 @@ class NotificationStore:
         now_us = _to_epoch_us(now)
         expires_us = _to_epoch_us(expires_at)
         with self._lock:
-            self._connection.execute("BEGIN IMMEDIATE")
-            try:
+            with _immediate_transaction(self._connection) as txn:
                 self._connection.execute(
                     "DELETE FROM line_web_short_tokens WHERE expires_at_us <= ?",
                     (now_us,),
@@ -969,10 +902,7 @@ class NotificationStore:
                     """,
                     (token_hash, user_key, expires_us, now_us),
                 )
-                self._connection.execute("COMMIT")
-            except Exception:
-                self._connection.execute("ROLLBACK")
-                raise
+                txn.commit()
 
     def consume_web_short_token(
         self, token_hash: str, now: datetime
@@ -980,8 +910,7 @@ class NotificationStore:
         """Atomically mark a live short token used; return its bound user key."""
         now_us = _to_epoch_us(now)
         with self._lock:
-            self._connection.execute("BEGIN IMMEDIATE")
-            try:
+            with _immediate_transaction(self._connection) as txn:
                 cursor = self._connection.execute(
                     """
                     UPDATE line_web_short_tokens
@@ -993,17 +922,14 @@ class NotificationStore:
                     (now_us, token_hash, now_us),
                 )
                 if cursor.rowcount != 1:
-                    self._connection.execute("ROLLBACK")
+                    txn.rollback()
                     return None
                 row = self._connection.execute(
                     "SELECT user_key FROM line_web_short_tokens WHERE token_hash = ?",
                     (token_hash,),
                 ).fetchone()
-                self._connection.execute("COMMIT")
+                txn.commit()
                 return None if row is None else str(row["user_key"])
-            except Exception:
-                self._connection.execute("ROLLBACK")
-                raise
 
     def create_web_long_token(
         self,
@@ -1117,22 +1043,18 @@ def _parse_stored_date_range(
 def _normalize_stored_airlines(
     value: tuple[str, ...] | list[str] | None,
 ) -> tuple[str, ...] | None:
+    """Validate and canonicalize an airline list before persistence.
+
+    Delegates to ``criteria.normalize_airlines`` so the command, web and
+    store paths share one normalizer. The raised exception stays a
+    ``ValueError`` (``SearchValidationError`` subclasses it); only the
+    message text differs from the former store-local errors. Delegation
+    also accepts lowercase input (e.g. ``"ci"``), which live callers never
+    send because they normalize before persisting.
+    """
     if value is None:
         return None
-    if not isinstance(value, (tuple, list)):
-        raise ValueError(
-            "airlines must be a non-empty list of 2-character IATA airline codes."
-        )
-    codes: set[str] = set()
-    for item in value:
-        if not isinstance(item, str) or not _AIRLINE_PATTERN.fullmatch(item):
-            raise ValueError(
-                "airlines must contain only 2-character uppercase airline codes."
-            )
-        codes.add(item)
-    if not codes:
-        raise ValueError("airlines must contain at least one airline.")
-    return tuple(sorted(codes))
+    return normalize_airlines(value)
 
 
 def _parse_stored_airlines(

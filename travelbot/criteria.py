@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-import re
 from datetime import date, timedelta
 
+from .codes import (
+    AIRLINE_PATTERN as _AIRLINE_PATTERN,
+    AIRPORT_PATTERN as _AIRPORT_PATTERN,
+    DATE_PATTERN as _DATE_PATTERN,
+)
 from .config import Settings
 from .models import SearchCriteria, UserSearchSettings
 
 DEFAULT_RETURN_OFFSET_DAYS = 7
-_AIRPORT_PATTERN = re.compile(r"^[A-Z]{3}$")
-_AIRLINE_PATTERN = re.compile(r"^[A-Z0-9]{2}$")
-_DATE_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 
 class SearchValidationError(ValueError):
@@ -316,50 +317,3 @@ def recover_effective_criteria(
     except SearchValidationError:
         return default_criteria(settings, today=today)
     return criteria
-
-
-def repair_user_settings(
-    settings: Settings, overrides: UserSearchSettings, *, today: date
-) -> UserSearchSettings:
-    """Return a strictly resolvable baseline matching recovered criteria.
-
-    Used by setting commands after a config/date change made stored overrides
-    conflict with the new config: display the recovered values and let a
-    setting command persist a repaired baseline plus its new field.
-    """
-    normalized, _ = normalize_stored_overrides(overrides, today=today)
-    try:
-        resolve_criteria(settings, normalized, today=today)
-        return normalized
-    except SearchValidationError:
-        pass
-    recovered = recover_effective_criteria(
-        settings, normalized, today=today
-    )
-    destination = (
-        normalized.destination
-        if normalized.destination is not None
-        and normalized.destination == recovered.destination
-        else None
-    )
-    if (
-        normalized.date_start is not None
-        and normalized.date_end is not None
-        and normalized.date_start == recovered.date_start
-        and normalized.date_end == recovered.date_end
-    ):
-        date_start, date_end = normalized.date_start, normalized.date_end
-    else:
-        date_start = date_end = None
-    airlines: tuple[str, ...] | None = None
-    if (
-        normalized.airlines is not None
-        and tuple(sorted(normalized.airlines)) == recovered.airlines
-    ):
-        airlines = normalized.airlines
-    return UserSearchSettings(
-        destination=destination,
-        date_start=date_start,
-        date_end=date_end,
-        airlines=airlines,
-    )

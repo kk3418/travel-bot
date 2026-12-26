@@ -11,20 +11,24 @@ import httpx
 
 from travelbot.bot.base import ReplyTarget
 from tests.helpers import (
+    NOW,
+    BlockingProvider,
     FakeFlightProvider,
     FakeLineClient,
     line_recipient,
     make_date_result,
     make_offer,
     make_settings,
+    remove_notify_setting,
+    seed_notify_setting,
 )
 from travelbot.api import (
-    QUERY_NO_RESULTS_MESSAGE,
     QUERY_TOKEN_UNCONFIGURED_MESSAGE,
     _authorized,
     _serialize_outcome,
     create_app,
 )
+from travelbot.serialization import QUERY_NO_RESULTS_MESSAGE
 from travelbot.models import SearchOutcome, UserSearchSettings
 from travelbot.service import (
     GLOBAL_ERROR_MESSAGE,
@@ -35,7 +39,6 @@ from travelbot.service import (
 from travelbot.store import NotificationStore
 
 
-NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 TOKEN = "test-query-token-0123456789abcdef"
 QUERY_PATH = "/explore-flights-price"
 DEFAULT_START = date(2026, 12, 15)
@@ -1013,8 +1016,8 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
             airlines=("9C",),
         )
         self.store.save_user_search_settings("line:U-allowed", saved, NOW)
-        self.store.save_notify_setting(
-            "line:U-allowed", "09:00", NOW.date(), NOW
+        seed_notify_setting(
+            self.store, "line:U-allowed", "09:00", NOW.date(), NOW
         )
         response = await self.client.get(QUERY_PATH, headers=self._auth_headers())
         self.assertEqual(response.status_code, 200)
@@ -1037,8 +1040,8 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_notify_settings_do_not_change_api_contract_or_push(
         self,
     ) -> None:
-        self.store.save_notify_setting(
-            "line:U-allowed", "09:00", date(2026, 12, 14), NOW
+        seed_notify_setting(
+            self.store, "line:U-allowed", "09:00", date(2026, 12, 14), NOW
         )
         response = await self.client.get(
             QUERY_PATH, headers=self._auth_headers()
@@ -1058,7 +1061,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.line.replies, [])
         self.assertEqual(len(self.provider.plans), 1)
 
-        self.store.disable_notify("line:U-allowed", NOW)
+        remove_notify_setting(self.store, "line:U-allowed")
         second = await self.client.get(
             QUERY_PATH,
             headers=self._auth_headers(),
@@ -1116,20 +1119,13 @@ class ExploreFlightsPriceCrossMidnightTests(unittest.IsolatedAsyncioTestCase):
     async def test_ac6_default_dates_are_recomputed_after_lock_wait_crosses_midnight(
         self,
     ) -> None:
-        class BlockingProvider:
-            configured = True
-
-            def __init__(self) -> None:
-                self.plans = []
-                self.started = asyncio.Event()
-                self.release = asyncio.Event()
-
-            async def search(self, criteria, *, now, max_stops: int = 0):
-                self.plans.append(criteria)
-                if len(self.plans) == 1:
-                    self.started.set()
-                    await self.release.wait()
-                return (make_date_result(criteria.date_start, status="no_results"),)
+        # First call parks until released and returns no-results; the
+        # retried call after midnight returns immediately.
+        provider = BlockingProvider(
+            lambda criteria: (
+                make_date_result(criteria.date_start, status="no_results"),
+            )
+        )
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

@@ -3,10 +3,10 @@ from __future__ import annotations
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
+from tests.helpers import NOW_LATER as NOW
 from travelbot.store import NotificationStore
 from travelbot.web_auth import (
     LONG_TOKEN_TTL,
@@ -15,8 +15,6 @@ from travelbot.web_auth import (
     build_settings_url,
     hash_token,
 )
-
-NOW = datetime(2026, 12, 23, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 
 
 class LineWebAuthTests(unittest.TestCase):

@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-import re
 from datetime import date, datetime, time
 from typing import Any, Callable, Iterable
 
@@ -12,13 +11,13 @@ from fast_flights import FlightQuery, Passengers, Query, create_query
 from fast_flights.exceptions import FlightsNotFound
 from fast_flights.parser import parse as parse_fast_flights
 
+from .codes import AIRLINE_PATTERN as _AIRLINE_CODE
 from .models import DateSearchResult, FlightOffer, SearchCriteria
 
 logger = logging.getLogger(__name__)
 
 GOOGLE_FLIGHTS_URL = "https://www.google.com/travel/flights"
 SOURCE = "Google Flights（fast-flights）"
-_AIRLINE_CODE = re.compile(r"^[A-Z0-9]{2}$")
 
 HtmlFetcher = Callable[[Query], str]
 HtmlParser = Callable[[str], Any]

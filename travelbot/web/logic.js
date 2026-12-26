@@ -10,6 +10,13 @@
   const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
   const NOTIFY_TIME = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
   const AIRLINE_CODE = /^[A-Z0-9]{2}$/;
+  const AIRPORT_CODE = /^[A-Z]{3}$/;
+  // Mirrors the server's single-source composition cap
+  // (bot.compose.MAX_COMPOSED_OFFERS) and transfer tag
+  // (bot.texts.TRANSFER_TAG_TEXT); tests/test_web_contract.py locks the
+  // two sides to equivalent behavior.
+  const MAX_RESULT_OFFERS = 20;
+  const TRANSFER_TAG_TEXT = "轉機 1 次";
 
   function parseIsoDate(value) {
     if (typeof value !== "string" || !ISO_DATE.test(value)) return null;
@@ -36,24 +43,6 @@
     const month = String(date.getUTCMonth() + 1).padStart(2, "0");
     const day = String(date.getUTCDate()).padStart(2, "0");
     return `${year}-${month}-${day}`;
-  }
-
-  function addDays(isoDate, days) {
-    const ms = parseIsoDate(isoDate);
-    if (ms === null || !Number.isInteger(days)) return null;
-    return formatIsoDate(ms + days * 86400000);
-  }
-
-  function buildDateOptions(startIso, endIso) {
-    const start = parseIsoDate(startIso);
-    const end = parseIsoDate(endIso);
-    if (start === null || end === null || start > end) return [];
-    const options = [];
-    for (let cursor = start; cursor <= end; cursor += 86400000) {
-      options.push(formatIsoDate(cursor));
-      if (options.length > 10000) break;
-    }
-    return options;
   }
 
   function adjustReturnDate(startIso, previousEndIso) {
@@ -188,6 +177,10 @@
     return typeof value === "string" && AIRLINE_CODE.test(value);
   }
 
+  function isValidAirportCode(value) {
+    return typeof value === "string" && AIRPORT_CODE.test(value);
+  }
+
   function resolveAirlineName(entry) {
     if (!entry || typeof entry !== "object") return "";
     if (typeof entry.zh === "string" && entry.zh.trim()) return entry.zh.trim();
@@ -317,8 +310,6 @@
   return {
     parseIsoDate,
     formatIsoDate,
-    addDays,
-    buildDateOptions,
     adjustReturnDate,
     filterAirports,
     formatAirportLabel,
@@ -328,6 +319,7 @@
     airlineEntries,
     normalizeAirlineCodeInput,
     isValidAirlineCode,
+    isValidAirportCode,
     resolveAirlineName,
     formatAirlineLabel,
     normalizeDraft,
@@ -337,5 +329,7 @@
     formatPriceTwd,
     safeHttpUrl,
     offerAirlineLabel,
+    MAX_RESULT_OFFERS,
+    TRANSFER_TAG_TEXT,
   };
 });

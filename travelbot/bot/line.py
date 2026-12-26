@@ -12,12 +12,19 @@ import httpx
 
 from ..models import FlightOffer, SearchOutcome
 from .base import ReplyTarget, TransportError
-from .compose import paginate_with_tail_degradation
+from .compose import (
+    MAX_COMPOSE_MESSAGES as CAROUSEL_MAX_MESSAGES,
+    OFFERS_PER_MESSAGE as CAROUSEL_OFFERS_PER_MESSAGE,
+    _format_duration,
+    _format_time,
+    paginate_with_tail_degradation,
+)
 from .message import (
     CarouselMessage,
     Message,
     StatusMessage,
 )
+from .texts import TRANSFER_TAG_TEXT
 
 logger = logging.getLogger(__name__)
 
@@ -33,13 +40,10 @@ LINE_ACTION_LABEL_MAX_UNITS = 20
 LINE_QUERY_BUTTON_LABEL = "立即查詢"
 LINE_SETTINGS_BUTTON_LABEL = "設定"
 LINE_HELP_BUTTON_LABEL = "開啟設定"
-# One search result is split into at most this many LINE flex messages, each
-# with at most this many offer bubbles (5 * 4 = 20 offers total).
-CAROUSEL_OFFERS_PER_MESSAGE = 5
-CAROUSEL_MAX_MESSAGES = 4
+# Derived from the shared composition cap (see bot.compose); the product
+# definition keeps the invariant below easy to check.
 CAROUSEL_MAX_OFFERS = CAROUSEL_OFFERS_PER_MESSAGE * CAROUSEL_MAX_MESSAGES
 
-TRANSFER_TAG_TEXT = "轉機 1 次"
 OVERSIZED_OFFER_WARNING = (
     "{count} 筆機票因訂票連結超過 LINE 長度限制，已略過。"
 )
@@ -149,19 +153,6 @@ def flex_payload_fits(contents: dict[str, object]) -> bool:
 # --- Flex rendering (moved from pricing.py) ---
 
 
-def _format_time(value: object) -> str:
-    return value.strftime("%H:%M")  # type: ignore[union-attr]
-
-
-def _format_duration(minutes: int) -> str:
-    hours, remainder = divmod(minutes, 60)
-    if hours and remainder:
-        return f"{hours} 小時 {remainder} 分"
-    if hours:
-        return f"{hours} 小時"
-    return f"{remainder} 分"
-
-
 def _offer_detail_lines(offer: FlightOffer) -> tuple[str, ...]:
     return (
         f"{offer.origin} ⇄ {offer.destination}｜{offer.airline}",
@@ -174,20 +165,6 @@ def _offer_detail_lines(offer: FlightOffer) -> tuple[str, ...]:
         f"來回總價 NT${offer.total_price_twd:,}",
         "來回總價含稅／費，回程航班明細以 Google Flights 為準",
         f"來源：{offer.source}｜查詢：{offer.queried_at.isoformat()}",
-    )
-
-
-def format_offer_text(offer: FlightOffer) -> str:
-    """Legacy text layout, kept as the parity reference for tests."""
-    title = "✈️ 低價機票提醒："
-    if offer.stops == 1:
-        title = f"✈️ 低價機票提醒（{TRANSFER_TAG_TEXT}）："
-    return "\n".join(
-        (
-            title,
-            *_offer_detail_lines(offer),
-            f"查看 Google Flights：{offer.booking_url}",
-        )
     )
 
 
