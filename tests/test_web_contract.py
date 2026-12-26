@@ -1,0 +1,142 @@
+"""JS↔Python contract tests for knowledge mirrored in the settings web app.
+
+The web app keeps a client-side mirror of server-side rules: the
+airport/airline/date/HH:MM validation patterns, the 20-offer display cap,
+the transfer tag text and the duration formatter. Each rule now has one
+Python single source (travelbot.codes, bot.compose, bot.texts); these
+tests evaluate the JS mirror with Node and lock behavioral equivalence on
+sample matrices, rather than duplicating the values or the regex source
+text. Both sides stay free to change representation as long as the
+observable behavior on the samples agrees.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+from travelbot.bot.compose import MAX_COMPOSED_OFFERS, _format_duration
+from travelbot.bot.texts import TRANSFER_TAG_TEXT
+from travelbot.codes import (
+    AIRLINE_PATTERN,
+    AIRPORT_PATTERN,
+    DATE_PATTERN,
+    NOTIFY_TIME_PATTERN,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+LOGIC_JS = ROOT / "travelbot" / "web" / "logic.js"
+
+# Samples stay inside the domain both sides actually serve: non-negative
+# integer minutes for durations, and calendar-valid dates for the shape
+# comparison (the JS parser additionally rejects impossible dates such as
+# 2026-02-30, which the Python shape pattern intentionally does not).
+DURATION_SAMPLES = (0, 1, 30, 45, 59, 60, 61, 90, 119, 120, 210, 359, 600, 1440, 1441)
+AIRPORT_SAMPLES = ("TPE", "FUK", "KIX", "NRT", "", "tpe", "Tp", "TPEE", "T1", "123", "TPE ", "T-P")
+AIRLINE_SAMPLES = ("CI", "BR", "JX", "5X", "", "ci", "C", "CIX", "C!", "一二")
+DATE_SAMPLES = (
+    "2027-02-08",
+    "2026-12-31",
+    "2027-02-13",
+    "2026-02-28",
+    "2027-2-8",
+    "27-02-08",
+    "2027/02/08",
+    "2027-02-08x",
+    "2027-02-08 ",
+    "",
+)
+NOTIFY_TIME_SAMPLES = (
+    "00:00",
+    "09:30",
+    "23:59",
+    "9:30",
+    "09:5",
+    "24:00",
+    "23:60",
+    "09:30:00",
+    "0930",
+    "",
+)
+
+# Behavior-equivalence checks run in Node against the real logic.js
+# module; the Python single-source values are injected as expectations.
+CONTRACT_JS = r"""
+assert.strictEqual(L.MAX_RESULT_OFFERS, expected.maxOffers,
+  "offer cap mirror");
+assert.strictEqual(L.TRANSFER_TAG_TEXT, expected.transferTag,
+  "transfer tag mirror");
+for (const [minutes, text] of Object.entries(expected.durations)) {
+  assert.strictEqual(L.formatDuration(Number(minutes)), text,
+    `formatDuration(${minutes})`);
+}
+for (const [sample, valid] of Object.entries(expected.airports)) {
+  assert.strictEqual(L.isValidAirportCode(sample), valid,
+    `airport code ${JSON.stringify(sample)}`);
+}
+for (const [sample, valid] of Object.entries(expected.airlines)) {
+  assert.strictEqual(L.isValidAirlineCode(sample), valid,
+    `airline code ${JSON.stringify(sample)}`);
+}
+for (const [sample, valid] of Object.entries(expected.dates)) {
+  assert.strictEqual(L.parseIsoDate(sample) !== null, valid,
+    `date ${JSON.stringify(sample)}`);
+}
+for (const [sample, valid] of Object.entries(expected.notifyTimes)) {
+  assert.strictEqual(L.isValidNotifyTime(sample), valid,
+    `notify time ${JSON.stringify(sample)}`);
+}
+console.log("OK");
+"""
+
+
+class WebContractTests(unittest.TestCase):
+    def test_js_mirror_matches_python_single_sources(self) -> None:
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is required for JS contract tests")
+        expectations = {
+            "maxOffers": MAX_COMPOSED_OFFERS,
+            "transferTag": TRANSFER_TAG_TEXT,
+            "durations": {
+                str(minutes): _format_duration(minutes)
+                for minutes in DURATION_SAMPLES
+            },
+            "airports": {
+                sample: bool(AIRPORT_PATTERN.fullmatch(sample))
+                for sample in AIRPORT_SAMPLES
+            },
+            "airlines": {
+                sample: bool(AIRLINE_PATTERN.fullmatch(sample))
+                for sample in AIRLINE_SAMPLES
+            },
+            "dates": {
+                sample: bool(DATE_PATTERN.fullmatch(sample))
+                for sample in DATE_SAMPLES
+            },
+            "notifyTimes": {
+                sample: bool(NOTIFY_TIME_PATTERN.fullmatch(sample))
+                for sample in NOTIFY_TIME_SAMPLES
+            },
+        }
+        script = (
+            "const assert = require('assert');\n"
+            "const L = require(process.argv[1]);\n"
+            f"const expected = {json.dumps(expectations, ensure_ascii=False)};\n"
+            + CONTRACT_JS
+        )
+        result = subprocess.run(
+            [node, "-e", script, str(LOGIC_JS)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("OK", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
