@@ -2,7 +2,7 @@
 
 ## 訊息與查詢行為
 
-- 查詢結果為 **1～4 則 Flex carousel**（每則最多 5 個 offer bubble，最多 20 筆），依總價由低到高排序後依序分包（例如 20 筆→5/5/5/5、12 筆→5/5/2、7 筆→5/2、≤5 筆→1 則）；每頁 bubble 含航線、航空公司、去程日期／時間、回程日期、來回總價（TWD）、來源、查詢時間與「查看 Google Flights」按鈕。先查直飛，直飛無結果才 fallback 查轉機一次；`stops=1` 的 bubble 標題旁顯示「轉機 1 次」小標籤，`stops=0` 直飛不顯示；每日推播與立即查詢共用相同 compose。價格為 Google Flights 來回總價（含稅／費），回程明細以 Google Flights 為準。輪播 altText 為「`TPE ⇄ FUK 低價機票提醒：N 筆，最低 NT$…`」。
+- 查詢結果為 **1～4 則 Flex carousel**（每則最多 5 個 offer bubble，最多 20 筆），依總價由低到高排序後依序分包（例如 20 筆→5/5/5/5、12 筆→5/5/2、7 筆→5/2、≤5 筆→1 則）；每頁 bubble 含航線、航空公司、去程日期／時間、回程日期、來回總價（TWD）、來源、查詢時間與「查看 Google Flights」按鈕。先查直飛，直飛無結果才 fallback 查轉機一次；`stops=1` 的 bubble 標題旁顯示「轉機 1 次」小標籤，`stops=0` 直飛不顯示；共享班號在航空公司行銷名稱外另顯示「承攬：承攬名稱」tag（可與轉機 tag 同時出現；空間不足時該頁先降級為精簡 tag「承攬」重組，仍超限才依既有規則略過尾端）；每日推播與立即查詢共用相同 compose。價格為 Google Flights 來回總價（含稅／費），回程明細以 Google Flights 為準。輪播 altText 為「`TPE ⇄ FUK 低價機票提醒：N 筆，最低 NT$…`」。
 - 每則 LINE bot 訊息（歡迎、文字狀態／錯誤、`/result` ACK／結果、每日推播、Flex／carousel、`/help`）的 quick reply 恰為 **2 顆按鈕**，依序：
   1. **立即查詢**：message action，送出 `/result`。
   2. **設定**：URI action `https://`，開啟 `{PUBLIC_BASE_URL}/line/settings#token=<短效 token>`；每則訊息各自簽發一顆綁定該收件 LINE 使用者的新短效 token（10 分鐘、一次性）。
