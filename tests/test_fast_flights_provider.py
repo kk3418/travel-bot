@@ -1331,6 +1331,88 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             unrestricted[0].offers[0].airline_code, "BR"
         )
 
+    async def test_AC5_shared_operator_dedupes_by_code_across_segments(self) -> None:
+        first = make_raw_segment(
+            to_code="ICN",
+            departure_time=(8, 30),
+            arrival_time=(11, 30),
+            duration=180,
+            marketing=[("NH", "全日空航空")],
+            operating=("BR", "長榮航空"),
+        )
+        second = make_raw_segment(
+            from_code="ICN",
+            departure_time=(14, 0),
+            arrival_time=(16, 0),
+            duration=120,
+            marketing=[("NH", "全日空航空")],
+            operating=("BR", None),
+        )
+        flight = make_raw_flight(
+            [first, second],
+            type_code="multi",
+            airline_names=("長榮航空",),
+        )
+        provider = make_detailed_provider(
+            make_detailed_html(
+                [(flight, 49000)],
+                metadata_airlines=(("NH", "全日空航空"),),
+            )
+        )
+        plan = SearchCriteria(
+            origin="TPE",
+            destination="FUK",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            airlines=("NH",),
+        )
+        offers = (await provider.search(plan, now=NOW, max_stops=1))[0].offers
+        self.assertEqual(len(offers), 1)
+        self.assertEqual(offers[0].airline_code, "NH")
+        self.assertEqual(offers[0].airline, "全日空航空（承攬：長榮航空）")
+
+    async def test_AC4_restricted_drop_logs_reason_for_allowlist_and_malformed(
+        self,
+    ) -> None:
+        plain_br = make_raw_flight(
+            [
+                make_raw_segment(
+                    marketing=None,
+                    operating=("BR", "長榮航空"),
+                )
+            ],
+            type_code="BR",
+            airline_names=("長榮航空",),
+        )
+        missing_operating = make_raw_flight(
+            [
+                make_raw_segment(
+                    marketing=[("NH", "全日空航空")],
+                    operating=None,
+                )
+            ],
+            type_code="BR",
+            airline_names=("長榮航空",),
+        )
+        provider = make_detailed_provider(
+            make_detailed_html([(plain_br, 52000), (missing_operating, 53000)])
+        )
+        plan = SearchCriteria(
+            origin="TPE",
+            destination="FUK",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            airlines=("NH",),
+        )
+        with self.assertLogs(
+            "travelbot.fast_flights_provider", level="WARNING"
+        ) as logs:
+            results = await provider.search(plan, now=NOW)
+        self.assertEqual(results[0].status, "no_results")
+        joined = "\n".join(logs.output)
+        self.assertIn("marketing carriers outside allowlist ['BR']", joined)
+        self.assertIn("unverifiable marketing/operating carrier data", joined)
+
     async def test_AC4_unrestricted_display_stays_on_operating_carrier(self) -> None:
         html = make_detailed_html(
             [

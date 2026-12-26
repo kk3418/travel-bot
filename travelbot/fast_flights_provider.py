@@ -344,7 +344,7 @@ class FastFlightsProvider:
             ):
                 continue
             if allowed:
-                identity = self._restricted_airline_identity(
+                identity, drop_reason = self._restricted_airline_identity(
                     item,
                     segment_details,
                     allowed=allowed,
@@ -353,7 +353,8 @@ class FastFlightsProvider:
                 )
                 if identity is None:
                     logger.warning(
-                        "Dropping itinerary outside airline allowlist with unverifiable marketing airlines for %s on %s: %s",
+                        "Dropping itinerary (%s) for %s on %s: item_airlines=%s",
+                        drop_reason,
                         criteria.origin,
                         departure_date,
                         getattr(item, "airlines", None),
@@ -412,46 +413,54 @@ class FastFlightsProvider:
         allowed: set[str],
         name_to_code: dict[str, str],
         code_to_name: dict[str, str],
-    ) -> tuple[str, str] | None:
+    ) -> tuple[tuple[str, str] | None, str]:
         raw_details = [entry.get("airline_details") for entry in segment_details]
         if any(detail is not None for detail in raw_details):
             if not all(
                 isinstance(detail, _SegmentAirlineDetails)
                 for detail in raw_details
             ):
-                return None
+                return None, "unverifiable marketing/operating carrier data"
             marketing_lists: list[tuple[_Carrier, ...]] = []
             shared_operators: list[_Carrier] = []
             for detail in raw_details:
                 assert isinstance(detail, _SegmentAirlineDetails)
                 if not detail.valid or not detail.marketing or detail.operating is None:
-                    return None
+                    return None, "unverifiable marketing/operating carrier data"
                 codes = {carrier.code for carrier in detail.marketing}
-                if not codes <= allowed:
-                    return None
+                missing = sorted(codes - allowed)
+                if missing:
+                    return None, f"marketing carriers outside allowlist {missing}"
                 marketing_lists.append(detail.marketing)
                 if detail.operating.code not in codes:
                     shared_operators.append(detail.operating)
             if not marketing_lists:
-                return None
+                return None, "no marketing carriers"
             primary = marketing_lists[0][0]
             primary_name = _carrier_display_name(primary, code_to_name)
             if shared_operators:
                 operator_names: list[str] = []
+                seen_operator_codes: set[str] = set()
                 for operating in shared_operators:
-                    name = _carrier_display_name(operating, code_to_name)
-                    if name not in operator_names:
-                        operator_names.append(name)
+                    if operating.code in seen_operator_codes:
+                        continue
+                    seen_operator_codes.add(operating.code)
+                    operator_names.append(
+                        _carrier_display_name(operating, code_to_name)
+                    )
                 airline = f"{primary_name}（承攬：{'、'.join(operator_names)}）"
             else:
                 airline = primary_name
-            return primary.code, airline
+            return (primary.code, airline), ""
 
         visible_codes = self._visible_airline_codes(item, name_to_code)
         if visible_codes is None:
-            return None
-        if not visible_codes or not visible_codes <= allowed:
-            return None
+            return None, "unverifiable airlines"
+        if not visible_codes:
+            return None, "no visible airlines"
+        outside = sorted(visible_codes - allowed)
+        if outside:
+            return None, f"airlines outside allowlist {outside}"
         airline_code = _primary_code(item, visible_codes, name_to_code)
         airline = code_to_name.get(airline_code)
         if not airline:
@@ -459,7 +468,7 @@ class FastFlightsProvider:
             airline = (
                 names[0] if isinstance(names, list) and names else airline_code
             )
-        return airline_code, airline
+        return (airline_code, airline), ""
 
     @staticmethod
     def _visible_airline_codes(
