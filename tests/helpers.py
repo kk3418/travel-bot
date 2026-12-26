@@ -206,6 +206,7 @@ def make_offer(
     source: str = "Google Flights（fast-flights）",
     queried_at: datetime | None = None,
     stops: int = 0,
+    airline_tag: str = "",
 ) -> FlightOffer:
     return FlightOffer(
         origin=origin,
@@ -214,6 +215,7 @@ def make_offer(
         return_date=return_date,
         airline=airline,
         airline_code=airline_code,
+        airline_tag=airline_tag,
         departure_time=departure_time,
         arrival_time=arrival_time,
         duration_minutes=duration_minutes,

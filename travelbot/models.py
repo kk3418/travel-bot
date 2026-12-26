@@ -68,6 +68,8 @@ class FlightOffer:
     source: str
     queried_at: datetime
     stops: int = 0
+    # Full shared-flight tag ("承攬：…") or "" when no segment is shared.
+    airline_tag: str = ""
 
 
 @dataclass(frozen=True)
