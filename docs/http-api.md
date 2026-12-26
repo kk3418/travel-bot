@@ -26,7 +26,7 @@
 
 - 成功／其他狀態的 `status` 為 `results`／`quota_exhausted`／`unconfigured`／`no_results`／`error`；非 `results` 附可讀 `message`（`error` 另附 `error_message`）。
 - `results` 的 `offers` 最多 20 筆（依總價排序取最便宜），欄位含 `origin`／`destination`／`departure_date`／`return_date`／`airline`／`airline_code`／`airline_tag`／`departure_time`／`arrival_time`／`duration_minutes`／`total_price_twd`／`stops`／`booking_url`／`source`／`queried_at`。`stops` 為 additive 整數欄位：`0`＝直飛、`1`＝轉機一次（fallback 查詢結果）；`airline_tag` 為 additive 字串欄位；既有欄位型別與狀態碼不變。
-- `airline`／`airline_code`／`airline_tag`：限制與不限模式皆以主要行銷航空為主（第一段第一個有效行銷條目），`airline_code` 為行銷代碼、`airline` 為行銷名稱（不再包含「（承攬：…）」後綴）；行程有共享段（行銷航空 A、承攬航空 B 且 B 不在該段行銷集合內）時 `airline_tag` 為 `承攬：承攬名稱`（只列共享段，依航段順序以承攬代碼去重、以「、」分隔；名稱缺時取該段→metadata→代碼），無共享段或 fallback 為 `""`。例如 NH 行銷／長榮承攬時 `airline_code="NH"`、`airline="全日空航空"`、`airline_tag="承攬：長榮航空"`（`airlines=NH` 或 `airlines=BR` 均可查到）；LINE／Telegram 與設定頁空間不足時只影響呈現（可顯示精簡 tag「承攬」），API 一律回完整 tag。其餘欄位與狀態碼不變。
+- `airline`／`airline_code`／`airline_tag`：限制與不限模式皆以主要行銷航空為主（第一段第一個有效行銷條目），`airline_code` 為行銷代碼、`airline` 為行銷名稱（不再包含「（承攬：…）」後綴）；行程有共享段（行銷航空 A、承攬航空 B 且 B 不在該段行銷集合內）時 `airline_tag` 為 `承攬：承攬名稱`（只列共享段，依航段順序以承攬代碼去重、以「、」分隔；名稱缺時取該段→metadata→代碼），無共享段，或 raw 行銷／承攬資料不可得／malformed 而沿用最佳可得名稱時為 `""`；轉機 fallback（`stops=1`）若為共享班號仍會帶完整 tag。例如 NH 行銷／長榮承攬時 `airline_code="NH"`、`airline="全日空航空"`、`airline_tag="承攬：長榮航空"`（`airlines=NH` 或 `airlines=BR` 均可查到）；LINE／Telegram 與設定頁空間不足時只影響呈現（可顯示精簡 tag「承攬」），API 一律回完整 tag。其餘欄位與狀態碼不變。
 - `failed_dates` 為查價失敗的日期（ISO 字串），不在 `offers` 也不在 `failed_dates` 代表查價完成但無符合航班。
 - 查詢只讀結果，不送聊天訊息；同日同條件（含 airlines；不限航空與各限制清單為不同快取鍵）快取直接回傳、不計額度也不受限流影響；HTTP 搜尋與聊天查詢、設定網頁查詢共用同一個全域短時限流與每日額度。
 

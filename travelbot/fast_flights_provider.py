@@ -381,7 +381,13 @@ class FastFlightsProvider:
                     )
                     continue
                 airline_code, airline, airline_tag = identity
-            key = (airline_code or airline, departure_time, arrival_time, price)
+            key = (
+                airline_code or airline,
+                departure_time,
+                arrival_time,
+                price,
+                airline_tag,
+            )
             if key in seen:
                 continue
             seen.add(key)
@@ -472,7 +478,7 @@ class FastFlightsProvider:
             return None
         if normalized_type == "MULTI":
             # Every named airline must be resolved to a metadata code; the
-            # caller then checks that all codes are in the user allowlist.
+            # caller accepts when any visible code intersects the allowlist.
             if not names:
                 return None
             codes: set[str] = set()

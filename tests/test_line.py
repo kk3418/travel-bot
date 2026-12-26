@@ -522,6 +522,21 @@ class LineResultCompositionTests(unittest.TestCase):
         self.assertIn("承攬：長榮航空", rendered)
         self.assertNotIn("（承攬：", rendered)
 
+        transfer_only = make_offer(stops=1, total_price_twd=14980)
+        transfer_header = build_offer_bubble(transfer_only)["header"]
+        assert isinstance(transfer_header, dict)
+        transfer_contents = transfer_header["contents"]
+        assert isinstance(transfer_contents, list)
+        # Existing transfer-only layout stays title + tag on one row.
+        self.assertEqual(len(transfer_contents), 1)
+        first_row = transfer_contents[0]
+        assert isinstance(first_row, dict)
+        self.assertEqual(first_row["layout"], "horizontal")
+        row_contents = first_row["contents"]
+        assert isinstance(row_contents, list)
+        self.assertEqual(len(row_contents), 2)
+        self.assertEqual(row_contents[1]["contents"][0]["text"], "轉機 1 次")
+
         both = make_offer(
             airline="法國航空",
             airline_code="AF",
@@ -529,9 +544,24 @@ class LineResultCompositionTests(unittest.TestCase):
             stops=1,
             total_price_twd=14980,
         )
-        both_bubble = json.dumps(build_offer_bubble(both), ensure_ascii=False)
+        both_bubble_obj = build_offer_bubble(both)
+        both_bubble = json.dumps(both_bubble_obj, ensure_ascii=False)
         self.assertIn("轉機 1 次", both_bubble)
         self.assertIn("承攬：中華航空", both_bubble)
+        both_header = both_bubble_obj["header"]
+        assert isinstance(both_header, dict)
+        both_contents = both_header["contents"]
+        assert isinstance(both_contents, list)
+        self.assertEqual(len(both_contents), 2)
+        self.assertEqual(both_contents[0]["layout"], "horizontal")
+        self.assertEqual(
+            both_contents[0]["contents"][1]["contents"][0]["text"],
+            "轉機 1 次",
+        )
+        self.assertEqual(
+            both_contents[1]["contents"][0]["contents"][0]["text"],
+            "承攬：中華航空",
+        )
 
         # Real 50 KB boundary: full tags overflow by a few bytes while the
         # compact "承攬" tag fits, so all five offers must be kept.

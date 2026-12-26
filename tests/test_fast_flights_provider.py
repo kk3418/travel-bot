@@ -1586,6 +1586,42 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(offer.airline, "全日空航空")
         self.assertEqual(offer.airline_tag, "承攬：長榮航空")
 
+    async def test_AC3_dedupe_keeps_same_primary_time_price_with_different_tags(
+        self,
+    ) -> None:
+        shared_flight = make_raw_flight(
+            [
+                make_raw_segment(
+                    marketing=[("NH", "全日空航空")],
+                    operating=("BR", "長榮航空"),
+                )
+            ],
+            type_code="BR",
+            airline_names=("長榮航空",),
+        )
+        self_operated = make_raw_flight(
+            [
+                make_raw_segment(
+                    marketing=[("NH", "全日空航空")],
+                    operating=("NH", "全日空航空"),
+                )
+            ],
+            type_code="NH",
+            airline_names=("全日空航空",),
+        )
+        provider = make_detailed_provider(
+            make_detailed_html(
+                [(shared_flight, 52596), (self_operated, 52596)]
+            )
+        )
+        results = await provider.search(UNRESTRICTED_CRITERIA, now=NOW)
+        self.assertEqual(results[0].status, "ok")
+        self.assertEqual(len(results[0].offers), 2)
+        self.assertEqual(
+            {offer.airline_tag for offer in results[0].offers},
+            {"承攬：長榮航空", ""},
+        )
+
     async def test_AC3_unrestricted_rejects_never_but_falls_back_on_partial_raw(
         self,
     ) -> None:
