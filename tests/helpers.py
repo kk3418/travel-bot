@@ -45,7 +45,6 @@ def make_settings(
     *,
     origin: str = "TPE",
     destination: str = "FUK",
-    airlines: tuple[str, ...] = ("CI", "BR", "JL", "CX", "JX", "IT"),
     daily_search_limit: int = 10,
     telegram_bot_token: str = "",
     query_token: str = "",
@@ -60,7 +59,6 @@ def make_settings(
         timezone=ZoneInfo("Asia/Taipei"),
         origin=origin,
         destination=destination,
-        airlines=airlines,
         daily_search_limit=daily_search_limit,
         state_path=root / "state.sqlite3",
         line_channel_secret="test-channel-secret",
@@ -181,7 +179,7 @@ def make_criteria(
     destination: str = "FUK",
     date_start: date = date(2027, 2, 8),
     date_end: date = date(2027, 2, 13),
-    airlines: tuple[str, ...] = ("BR", "CI", "CX", "IT", "JL", "JX"),
+    airlines: tuple[str, ...] = (),
 ) -> SearchCriteria:
     return SearchCriteria(
         origin=origin,

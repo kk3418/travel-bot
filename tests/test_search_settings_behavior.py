@@ -52,7 +52,7 @@ class SearchSettingsProvider:
 
     async def search(self, criteria, *, now, max_stops: int = 0):
         self.plans.append(criteria)
-        code = criteria.airlines[0]
+        code = criteria.airlines[0] if criteria.airlines else "IT"
         return (
             make_date_result(
                 criteria.date_start,
@@ -170,6 +170,9 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         page = await client.get("/line/settings")
         self.assertEqual(page.status_code, 200)
         self.assertEqual(page.headers["referrer-policy"], "no-referrer")
+        self.assertIn('id="limitAirlinesCheckbox"', page.text)
+        self.assertIn('id="airlineFilterSection" hidden', page.text)
+        self.assertIn("僅限特定航空", page.text)
         unauthorized = await client.get("/api/line-web/settings")
         self.assertEqual(unauthorized.status_code, 401)
 
@@ -191,6 +194,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         settings = await client.get("/api/line-web/settings", headers=auth)
         self.assertEqual(settings.status_code, 200)
         self.assertEqual(settings.json()["destination"], "FUK")
+        self.assertIsNone(settings.json()["airlines"])
         self.assertIn("FUK", [a["code"] for a in settings.json()["airports"]])
 
         invalid = await client.put(

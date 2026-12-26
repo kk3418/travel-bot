@@ -15,7 +15,6 @@ from .config import Settings
 from .criteria import (
     SearchValidationError,
     default_date_range,
-    normalize_airlines,
     normalize_destination,
     parse_airlines_value,
     parse_date_value,
@@ -288,7 +287,7 @@ def _parse_api_criteria(
         else normalize_destination(destination, origin=settings.origin)
     )
     merged_airlines = (
-        normalize_airlines(settings.airlines)
+        ()
         if airlines is None
         else parse_airlines_value(airlines)
     )

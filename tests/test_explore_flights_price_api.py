@@ -123,7 +123,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan.date_start, DEFAULT_START)
         self.assertEqual(plan.date_end, DEFAULT_END)
         self.assertEqual(plan.destination, "FUK")
-        self.assertEqual(sorted(plan.airlines), sorted(self.settings.airlines))
+        self.assertEqual(plan.airlines, ())
         self.assertFalse(hasattr(plan, "trip_days"))
 
     async def test_ac1_results_status_has_no_message_field(self) -> None:
@@ -166,10 +166,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan.date_end, explicit_end)
         self.assertEqual(plan.airlines, ("BR", "CI", "JL"))
         self.assertEqual(self.settings.destination, "FUK")
-        self.assertEqual(
-            self.settings.airlines,
-            ("CI", "BR", "JL", "CX", "JX", "IT"),
-        )
+        self.assertFalse(hasattr(self.settings, "airlines"))
 
         second = await self.client.get(
             QUERY_PATH,
@@ -189,6 +186,36 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(default_response.status_code, 200)
         self.assertEqual(len(self.provider.plans), 2)
+        self.assertEqual(self.provider.plans[1].airlines, ())
+
+    async def test_AC10_unrestricted_and_restricted_cache_keys_are_distinct(
+        self,
+    ) -> None:
+        unrestricted = await self.client.get(
+            QUERY_PATH, headers=self._auth_headers()
+        )
+        restricted = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={"airlines": "BR,CI"},
+        )
+        self.assertEqual(unrestricted.status_code, 200)
+        self.assertEqual(restricted.status_code, 200)
+        self.assertEqual(len(self.provider.plans), 2)
+        self.assertEqual(self.provider.plans[0].airlines, ())
+        self.assertEqual(self.provider.plans[1].airlines, ("BR", "CI"))
+        again_unrestricted = await self.client.get(
+            QUERY_PATH, headers=self._auth_headers()
+        )
+        again_restricted = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={"airlines": "ci,br,CI"},
+        )
+        self.assertEqual(again_unrestricted.content, unrestricted.content)
+        self.assertEqual(again_restricted.content, restricted.content)
+        self.assertEqual(len(self.provider.plans), 2)
+        self.assertEqual(self.store.search_count(NOW.date()), 2)
 
     async def test_ac9_partial_parameters_fallback_independently(self) -> None:
         response = await self.client.get(
@@ -202,7 +229,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan.destination, "KIX")
         self.assertEqual(plan.date_start, DEFAULT_START)
         self.assertEqual(plan.date_end, DEFAULT_END)
-        self.assertEqual(sorted(plan.airlines), sorted(self.settings.airlines))
+        self.assertEqual(plan.airlines, ())
 
         response = await self.client.get(
             QUERY_PATH,
@@ -230,6 +257,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan.destination, "FUK")
         self.assertEqual(plan.date_start, DEFAULT_START)
         self.assertEqual(plan.date_end, explicit_end)
+        self.assertEqual(plan.airlines, ())
 
     async def test_ac10_partial_date_params_fallback_then_validate(self) -> None:
         for params in (
@@ -418,10 +446,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.store.get_user_search_settings("line:U-1"), saved
         )
-        self.assertEqual(
-            self.settings.airlines,
-            ("CI", "BR", "JL", "CX", "JX", "IT"),
-        )
+        self.assertFalse(hasattr(self.settings, "airlines"))
 
         second = await self.client.get(
             QUERY_PATH,
@@ -1001,7 +1026,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan.destination, "FUK")
         self.assertEqual(plan.date_start, DEFAULT_START)
         self.assertEqual(plan.date_end, DEFAULT_END)
-        self.assertEqual(sorted(plan.airlines), sorted(self.settings.airlines))
+        self.assertEqual(plan.airlines, ())
         self.assertNotIn("9C", plan.airlines)
         self.assertEqual(self.line.replies, [])
         self.assertEqual(self.line.pushes, [])

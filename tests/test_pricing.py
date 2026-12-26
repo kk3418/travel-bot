@@ -59,7 +59,7 @@ class CriteriaValidationTests(unittest.TestCase):
         validate_criteria(criteria, today=date(2027, 2, 1))
         self.assertEqual(criteria.origin, "TPE")
         self.assertEqual(criteria.destination, "FUK")
-        self.assertEqual(criteria.airlines, ("BR", "CI", "CX", "IT", "JL", "JX"))
+        self.assertEqual(criteria.airlines, ())
         self.assertEqual(criteria.date_start, date(2027, 2, 8))
         self.assertEqual(criteria.date_end, date(2027, 3, 1))
 

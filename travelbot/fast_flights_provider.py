@@ -307,29 +307,45 @@ class FastFlightsProvider:
                 arrival_time, time
             ):
                 continue
-            visible_codes = self._visible_airline_codes(item, name_to_code)
-            if visible_codes is None:
-                logger.warning(
-                    "Dropping itinerary with unverifiable airlines for %s on %s: %s",
-                    criteria.origin,
-                    departure_date,
-                    getattr(item, "airlines", None),
+            if allowed:
+                visible_codes = self._visible_airline_codes(item, name_to_code)
+                if visible_codes is None:
+                    logger.warning(
+                        "Dropping itinerary with unverifiable airlines for %s on %s: %s",
+                        criteria.origin,
+                        departure_date,
+                        getattr(item, "airlines", None),
+                    )
+                    continue
+                if not visible_codes or not visible_codes <= allowed:
+                    logger.warning(
+                        "Dropping itinerary outside airline allowlist for %s on %s: %s",
+                        criteria.origin,
+                        departure_date,
+                        sorted(visible_codes),
+                    )
+                    continue
+                airline_code = _primary_code(item, visible_codes, name_to_code)
+                airline = code_to_name.get(airline_code)
+                if not airline:
+                    names = getattr(item, "airlines", None)
+                    airline = (
+                        names[0] if isinstance(names, list) and names else airline_code
+                    )
+            else:
+                identity = _unrestricted_airline_identity(
+                    item, name_to_code, code_to_name
                 )
-                continue
-            if not visible_codes or not visible_codes <= allowed:
-                logger.warning(
-                    "Dropping itinerary outside airline allowlist for %s on %s: %s",
-                    criteria.origin,
-                    departure_date,
-                    sorted(visible_codes),
-                )
-                continue
-            airline_code = _primary_code(item, visible_codes, name_to_code)
-            airline = code_to_name.get(airline_code)
-            if not airline:
-                names = getattr(item, "airlines", None)
-                airline = names[0] if isinstance(names, list) and names else airline_code
-            key = (airline_code, departure_time, arrival_time, price)
+                if identity is None:
+                    logger.warning(
+                        "Dropping itinerary without any airline identity for %s on %s: %s",
+                        criteria.origin,
+                        departure_date,
+                        getattr(item, "airlines", None),
+                    )
+                    continue
+                airline_code, airline = identity
+            key = (airline_code or airline, departure_time, arrival_time, price)
             if key in seen:
                 continue
             seen.add(key)
@@ -403,6 +419,7 @@ def build_query(
 ) -> Query:
     if max_stops not in (0, 1):
         raise ValueError("max_stops must be 0 (direct) or 1 (one stop).")
+    airlines = list(criteria.airlines) if criteria.airlines else None
     return create_query(
         flights=[
             FlightQuery(
@@ -410,14 +427,14 @@ def build_query(
                 from_airport=criteria.origin,
                 to_airport=criteria.destination,
                 max_stops=max_stops,
-                airlines=list(criteria.airlines),
+                airlines=airlines,
             ),
             FlightQuery(
                 date=return_date.isoformat(),
                 from_airport=criteria.destination,
                 to_airport=criteria.origin,
                 max_stops=max_stops,
-                airlines=list(criteria.airlines),
+                airlines=airlines,
             ),
         ],
         seat="economy",
@@ -427,6 +444,45 @@ def build_query(
         currency="TWD",
         max_stops=max_stops,
     )
+
+
+def _unrestricted_airline_identity(
+    item: Any,
+    name_to_code: dict[str, str],
+    code_to_name: dict[str, str],
+) -> tuple[str, str] | None:
+    """Best-effort (airline_code, airline_name) for unrestricted searches.
+
+    Accepts airlines outside the repository catalog and multi-carrier
+    itineraries whose names cannot all be mapped to metadata codes. Returns
+    None only when no airline identity is available at all.
+    """
+    item_type = getattr(item, "type", None)
+    normalized_type = item_type.strip().upper() if isinstance(item_type, str) else ""
+    raw_names = getattr(item, "airlines", None)
+    names: list[str] = []
+    if isinstance(raw_names, list):
+        for raw_name in raw_names:
+            text = str(raw_name).strip()
+            if text:
+                names.append(text)
+    code = ""
+    if _AIRLINE_CODE.fullmatch(normalized_type):
+        code = normalized_type
+    else:
+        for name in names:
+            mapped = name_to_code.get(name)
+            if mapped:
+                code = mapped
+                break
+    airline = code_to_name.get(code, "") if code else ""
+    if not airline and names:
+        airline = names[0]
+    if not airline:
+        airline = code
+    if not code and not airline:
+        return None
+    return code, airline
 
 
 def _primary_code(

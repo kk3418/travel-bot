@@ -55,7 +55,6 @@ BASE_CONFIG = {
     "timezone": "Asia/Taipei",
     "origin": "TPE",
     "destination": "FUK",
-    "airlines": ["CI", "BR", "JL", "CX", "JX", "IT"],
     "state_file": "data/behavior-check.sqlite3",
 }
 
@@ -187,7 +186,7 @@ async def run_daily_live() -> bool:
                     destination=settings.destination,
                     date_start=bundle_start,
                     date_end=bundle_end,
-                    airlines=settings.airlines,
+                    airlines=None,
                     notify_enabled=True,
                     notify_time="09:00",
                     notify_start_date=NOW.date(),
@@ -229,7 +228,10 @@ async def run_daily_live() -> bool:
     assert {
         (offer.departure_date, offer.return_date) for offer in all_offers
     } == {(default_start, default_end)}
-    assert all(offer.airline_code in plan.airlines for offer in all_offers)
+    assert all(
+        not plan.airlines or offer.airline_code in plan.airlines
+        for offer in all_offers
+    )
     prices = [offer.total_price_twd for offer in all_offers]
     assert prices == sorted(prices)
     for message in messages:
@@ -373,7 +375,7 @@ async def run_past_dates_live() -> bool:
                 destination=settings.destination,
                 date_start=date(2020, 1, 1),
                 date_end=date(2020, 1, 14),
-                airlines=settings.airlines,
+                airlines=None,
                 notify_enabled=True,
                 notify_time="09:00",
                 notify_start_date=NOW.date(),
@@ -407,8 +409,6 @@ def run_invalid_config() -> bool:
             {"trip_days": 6},
             {"schedule": {"daily_at": "09:00"}},
             {"daily_at": "09:00"},
-            {"airlines": ["CI", "CAL"]},
-            {"airlines": []},
             {"daily_search_limit": 0},
             {"date_start": "2027-02-08", "date_end": "2027-02-22"},
         ):
@@ -567,7 +567,7 @@ async def run_query_live() -> bool:
         assert offer["departure_date"] == default_start.isoformat()
         assert offer["return_date"] == default_end.isoformat()
         assert isinstance(offer["total_price_twd"], int)
-        assert offer["airline_code"]
+        assert offer["airline_code"] or offer["airline"]
     print(
         f"query-live: status={status} offers={len(offers)} "
         f"failed_dates={len(payload['failed_dates'])} "

@@ -9,7 +9,7 @@ TELEGRAM_BOT_TOKEN=123456:ABC-DEF...
 - `TELEGRAM_BOT_TOKEN` 空白＝Telegram 停用（不 poll、不推播、不回覆，LINE 與 HTTP 照常運作）。
 - 只接受私人聊天（`chat.type == "private"`）的任何 chat id；群組／supergroup／頻道／缺少 `chat.type` 的 update 靜默忽略。`/start` 或首次私人訊息會登記 `(telegram, chat id)` 供每日推播，重複不重複、重啟保留。
 - Telegram 沒有 unfollow 事件；封鎖 bot 不會自動移除登記，推播失敗只記 log、不影響其他人。
-- 個人設定（目的地、出發／回程日期、航空公司清單、每日推播開關與時間）透過**共用設定網頁**編輯（見 `web-settings.md`），資料 key 為 `telegram:<chat id>`，與 LINE 的 `line:<userId>` 完全隔離；個人設定（含套用、還原、立即查詢）存 SQLite、重啟保留。
+- 個人設定（目的地、出發／回程日期、航空公司限制（預設不限，勾選「僅限特定航空」才有限制清單）、每日推播開關與時間）透過**共用設定網頁**編輯（見 `web-settings.md`），資料 key 為 `telegram:<chat id>`，與 LINE 的 `line:<userId>` 完全隔離；個人設定（含套用、還原、立即查詢）存 SQLite、重啟保留。
 
 ## 指令與設定入口
 

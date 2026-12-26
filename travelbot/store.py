@@ -130,6 +130,7 @@ CREATE INDEX IF NOT EXISTS idx_line_web_long_tokens_expires
 """
 _TELEGRAM_OFFSET_KEY = "offset"
 _LEGACY_IMPORT_KEY = "legacy_allowlist_imported"
+_LEGACY_AIRLINE_RESET_KEY = "legacy_airline_allowlist_cleared_v1"
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 # `manual_queries` is a historical column name. It now stores the shared
@@ -198,6 +199,36 @@ class NotificationStore:
             self._reset_if_needed()
             self._connection.executescript(_SCHEMA)
             self._connection.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+            self._clear_legacy_airline_settings_once()
+
+    def _clear_legacy_airline_settings_once(self) -> None:
+        """Clear pre-upgrade personal airline lists once (idempotent).
+
+        Searches now default to all airlines; existing per-user allowlists
+        were created under the old config-default model and are cleared on
+        the first open by the new code. The marker in app_metadata keeps
+        later user-chosen restrictions intact across restarts.
+        """
+        with _immediate_transaction(self._connection) as txn:
+            existing = self._connection.execute(
+                "SELECT value FROM app_metadata WHERE key = ?",
+                (_LEGACY_AIRLINE_RESET_KEY,),
+            ).fetchone()
+            if existing is not None:
+                return
+            cursor = self._connection.execute(
+                "DELETE FROM user_airline_settings"
+            )
+            if cursor.rowcount:
+                logger.info(
+                    "Cleared %s legacy personal airline restriction row(s).",
+                    cursor.rowcount,
+                )
+            self._connection.execute(
+                "INSERT INTO app_metadata(key, value) VALUES (?, ?)",
+                (_LEGACY_AIRLINE_RESET_KEY, "1"),
+            )
+            txn.commit()
 
     def _reset_if_needed(self) -> None:
         version = int(self._connection.execute("PRAGMA user_version").fetchone()[0])
@@ -507,7 +538,7 @@ class NotificationStore:
         destination: str,
         date_start: date,
         date_end: date,
-        airlines: tuple[str, ...],
+        airlines: tuple[str, ...] | None,
         notify_enabled: bool,
         notify_time: str | None,
         notify_start_date: date | None,
@@ -530,8 +561,6 @@ class NotificationStore:
         if date_start > date_end:
             raise ValueError("date_start must not be after date_end.")
         normalized_airlines = _normalize_stored_airlines(airlines)
-        if normalized_airlines is None:
-            raise ValueError("airlines must contain at least one airline.")
         if not isinstance(notify_enabled, bool):
             raise ValueError("notify_enabled must be a boolean.")
         if notify_enabled:
@@ -563,21 +592,27 @@ class NotificationStore:
                         now.isoformat(),
                     ),
                 )
-                self._connection.execute(
-                    """
-                    INSERT INTO user_airline_settings(
-                        user_id, airlines, updated_at
-                    ) VALUES (?, ?, ?)
-                    ON CONFLICT(user_id) DO UPDATE SET
-                        airlines = excluded.airlines,
-                        updated_at = excluded.updated_at
-                    """,
-                    (
-                        user_id,
-                        json.dumps(list(normalized_airlines)),
-                        now.isoformat(),
-                    ),
-                )
+                if normalized_airlines is not None:
+                    self._connection.execute(
+                        """
+                        INSERT INTO user_airline_settings(
+                            user_id, airlines, updated_at
+                        ) VALUES (?, ?, ?)
+                        ON CONFLICT(user_id) DO UPDATE SET
+                            airlines = excluded.airlines,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            user_id,
+                            json.dumps(list(normalized_airlines)),
+                            now.isoformat(),
+                        ),
+                    )
+                else:
+                    self._connection.execute(
+                        "DELETE FROM user_airline_settings WHERE user_id = ?",
+                        (user_id,),
+                    )
                 if notify_enabled:
                     assert notify_time is not None and notify_start_date is not None
                     self._connection.execute(

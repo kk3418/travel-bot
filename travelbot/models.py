@@ -13,7 +13,9 @@ class SearchCriteria:
     destination: str
     date_start: date
     date_end: date
-    airlines: tuple[str, ...]
+    # Empty tuple means no airline restriction (search all airlines);
+    # a non-empty sorted tuple restricts results to those airlines.
+    airlines: tuple[str, ...] = ()
 
     def as_key(self) -> tuple[object, ...]:
         return (

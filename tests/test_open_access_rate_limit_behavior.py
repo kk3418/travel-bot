@@ -41,7 +41,6 @@ BASE_CONFIG = {
     "timezone": "Asia/Taipei",
     "origin": "TPE",
     "destination": "FUK",
-    "airlines": ["CI", "BR", "JL", "CX", "JX", "IT"],
     "daily_search_limit": 10,
     "state_file": "data/travelbot.sqlite3",
 }
@@ -55,7 +54,7 @@ class BehaviorProvider:
 
     async def search(self, criteria, *, now, max_stops: int = 0):
         self.plans.append(criteria)
-        code = criteria.airlines[0]
+        code = criteria.airlines[0] if criteria.airlines else "IT"
         return (
             make_date_result(
                 criteria.date_start,

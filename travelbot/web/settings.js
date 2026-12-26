@@ -19,6 +19,7 @@
   let applyInFlight = false;
   let revertInFlight = false;
   let draftAirlines = [];
+  let draftLimitAirlines = false;
   let airlineSearchQuery = "";
   const toastTimers = { success: null, error: null };
 
@@ -44,6 +45,8 @@
       "destinationList",
       "startDate",
       "endDate",
+      "limitAirlinesCheckbox",
+      "airlineFilterSection",
       "airlineSelection",
       "airlineCombo",
       "airlineDropdownButton",
@@ -206,14 +209,16 @@
     const bounds = data && data.date_bounds ? data.date_bounds : {};
     const notify = data && data.notify ? data.notify : {};
     const enabled = notify.enabled === true;
+    const limitedAirlines = Array.isArray(data.airlines)
+      ? data.airlines.map(String)
+      : null;
     return {
       origin: String(data.origin || ""),
       destination: String(data.destination || ""),
       dateStart: String(data.date_start || ""),
       dateEnd: String(data.date_end || ""),
-      airlines: Array.isArray(data.airlines)
-        ? data.airlines.map(String)
-        : [],
+      airlines: limitedAirlines,
+      limitAirlines: limitedAirlines !== null,
       notifyEnabled: enabled,
       notifyTime:
         enabled && typeof notify.time === "string" ? notify.time : "",
@@ -228,7 +233,8 @@
 
   function applySettings(data) {
     state = normalizeSettings(data);
-    draftAirlines = state.airlines.slice().sort();
+    draftAirlines = (state.airlines || []).slice().sort();
+    draftLimitAirlines = state.limitAirlines;
     airlineSearchQuery = "";
     elements.airlineSearchInput.value = "";
     hideDestinationOptions();
@@ -246,8 +252,17 @@
     elements.destinationInput.value = destinationLabel;
     syncDestinationClearButton();
     renderDates();
-    renderAirlineSelection();
+    renderAirlineFilter();
     renderNotify();
+  }
+
+  function renderAirlineFilter() {
+    elements.limitAirlinesCheckbox.checked = draftLimitAirlines;
+    elements.airlineFilterSection.hidden = !draftLimitAirlines;
+    if (!draftLimitAirlines) {
+      hideAirlineOptions();
+    }
+    renderAirlineSelection();
   }
 
   function renderDates() {
@@ -329,7 +344,7 @@
   function selectableAirlineEntries() {
     return Logic.airlineEntries(
       state.airlineCatalog,
-      state.airlines.concat(draftAirlines)
+      (state.airlines || []).concat(draftAirlines)
     );
   }
 
@@ -453,6 +468,7 @@
       dateStart: elements.startDate.value,
       dateEnd: elements.endDate.value,
       airlines: draftAirlines.slice(),
+      limitAirlines: draftLimitAirlines,
       notifyEnabled: elements.notifyEnabled.checked,
       notifyTime: elements.notifyTime.value,
     };
@@ -463,7 +479,8 @@
       destination: state.destination,
       dateStart: state.dateStart,
       dateEnd: state.dateEnd,
-      airlines: state.airlines,
+      airlines: (state.airlines || []).slice(),
+      limitAirlines: state.limitAirlines,
       notifyEnabled: state.notifyEnabled,
       notifyTime: state.notifyTime,
     };
@@ -495,12 +512,14 @@
     if (today && normalized.dateStart < today) {
       return "出發日不得早於今天。";
     }
-    if (!normalized.airlines.length) {
-      return "航空公司清單至少需包含 1 家航空公司。";
-    }
-    for (let index = 0; index < normalized.airlines.length; index += 1) {
-      if (!Logic.isValidAirlineCode(normalized.airlines[index])) {
-        return "航空公司代碼需為 2 碼英數。";
+    if (normalized.limitAirlines) {
+      if (!normalized.airlines.length) {
+        return "航空公司清單至少需包含 1 家航空公司。";
+      }
+      for (let index = 0; index < normalized.airlines.length; index += 1) {
+        if (!Logic.isValidAirlineCode(normalized.airlines[index])) {
+          return "航空公司代碼需為 2 碼英數。";
+        }
       }
     }
     if (
@@ -530,7 +549,7 @@
       destination: normalized.destination,
       date_start: normalized.dateStart,
       date_end: normalized.dateEnd,
-      airlines: normalized.airlines,
+      airlines: normalized.limitAirlines ? normalized.airlines : null,
       notify: normalized.notifyEnabled
         ? { enabled: true, time: normalized.notifyTime }
         : { enabled: false },
@@ -746,6 +765,11 @@
 
     elements.startDate.addEventListener("change", onStartDateChange);
     elements.endDate.addEventListener("change", syncDateConstraints);
+
+    elements.limitAirlinesCheckbox.addEventListener("change", function () {
+      draftLimitAirlines = elements.limitAirlinesCheckbox.checked;
+      renderAirlineFilter();
+    });
 
     elements.airlineDropdownButton.addEventListener(
       "click",

@@ -31,7 +31,7 @@ TRAVEL_BOT_CONFIG=config.json nohup .venv/bin/python -m travelbot >> travelbot.l
 ```
 
 - 測試一律使用 fake transport／mock HTTP，不送真 LINE／Telegram 訊息、不呼叫真 Google Flights。
-- `tests/test_web_logic.py` 與 `tests/test_web_settings_js.py` 會用 `node` 執行 `travelbot/web/logic.js` 的純函式檢查與 `settings.js` 的 DOM-stub 行為測試（草稿／整表套用／還原／toast／查詢防護／航空公司多選／datepicker／推播鍵盤，Node 僅測試用，未安裝時該些項 skip）；其餘 Python 測試不需 Node。
+- `tests/test_web_logic.py` 與 `tests/test_web_settings_js.py` 會用 `node` 執行 `travelbot/web/logic.js` 的純函式檢查與 `settings.js` 的 DOM-stub 行為測試（草稿／整表套用／還原／toast／查詢防護／「僅限特定航空」checkbox 與航空公司多選／datepicker／推播鍵盤，Node 僅測試用，未安裝時該些項 skip）；其餘 Python 測試不需 Node。`tests/test_store.py` 另驗證舊 v3 DB 首次開啟時一次性清除 `user_airline_settings`、其他資料與 schema version 不變、重啟不重清。
 - fast-flights 真實網路呼叫不在 unit test；需要時另跑 live smoke test（腳本內暫存設定的 `PUBLIC_BASE_URL` 已自帶，不需正式 `.env`）：
 
 ```sh
@@ -40,7 +40,7 @@ TRAVEL_BOT_CONFIG=config.json nohup .venv/bin/python -m travelbot >> travelbot.l
 
 此腳本建立暫存 config 與 SQLite、以動態預設日期跑一次每日搜尋、檢查記錄的 LINE payload（最多 4 則、每則最多 5 筆、最多 20 筆；quick reply 2 顆）與同日快取（不送真 LINE 訊息），並以真 HTTP socket 驗證 `GET /explore-flights-price`。
 
-多航空公司聯營（`MULTI`）allowlist 接受邏輯可用獨立的真 fast-flights 腳本驗證（需連網，涵蓋 FCO／MXP／CDG／JFK／LAX 案例）：
+多航空公司聯營（`MULTI`）在限制航空公司模式下的 allowlist 接受邏輯可用獨立的真 fast-flights 腳本驗證（需連網，涵蓋 FCO／MXP／CDG／JFK／LAX 案例；不帶航空公司 filter 的不限模式由 unit tests／`scripts/live_behavior_check.py` 覆蓋）：
 
 ```sh
 PYTHONPATH=. .venv/bin/python scripts/live_fast_flights_multi_check.py

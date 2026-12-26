@@ -148,7 +148,7 @@ class AirlineFilteringProvider:
                 total_price_twd=price,
             )
             for code, airline, price in self.candidates
-            if code in criteria.airlines
+            if not criteria.airlines or code in criteria.airlines
         )
         return (
             make_date_result(
@@ -208,7 +208,7 @@ class ServiceTestsBase(unittest.IsolatedAsyncioTestCase):
                 destination=settings.destination,
                 date_start=start,
                 date_end=end,
-                airlines=tuple(sorted(settings.airlines)),
+                airlines=(),
             )
             for user_id in (
                 "U-allowed",
@@ -396,7 +396,7 @@ class SearchTests(ServiceTestsBase):
         self.assertEqual(plan.date_end, return_date)
         self.assertFalse(hasattr(plan, "trip_days"))
         self.assertEqual(
-            plan.airlines, ("BR", "CI", "CX", "IT", "JL", "JX")
+            plan.airlines, ()
         )
 
     async def test_omitted_requested_date_becomes_error_and_other_dates_ignored(
@@ -2112,7 +2112,7 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
                     "FUK",
                     date(2027, 2, 8),
                     date(2027, 2, 21),
-                    ("BR", "CI", "CX", "IT", "JL", "JX"),
+                    (),
                 ),
             ],
         )
@@ -2148,7 +2148,7 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         self.assertEqual(criteria.date_start, date(2026, 12, 15))
         self.assertEqual(criteria.date_end, date(2026, 12, 22))
         self.assertEqual(
-            criteria.airlines, ("BR", "CI", "CX", "IT", "JL", "JX")
+            criteria.airlines, ()
         )
         self.assertEqual(provider.plans[0].date_end, date(2027, 2, 15))
         self.assertEqual(provider.plans[1].date_end, date(2027, 2, 21))
@@ -2293,19 +2293,19 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
                     "FUK",
                     date(2026, 12, 15),
                     date(2026, 12, 22),
-                    ("BR", "CI", "CX", "IT", "JL", "JX"),
+                    (),
                 ),
                 (
                     "KIX",
                     date(2026, 12, 15),
                     date(2026, 12, 22),
-                    ("BR", "CI", "CX", "IT", "JL", "JX"),
+                    (),
                 ),
                 (
                     "KIX",
                     date(2027, 2, 8),
                     date(2027, 2, 21),
-                    ("BR", "CI", "CX", "IT", "JL", "JX"),
+                    (),
                 ),
                 (
                     "KIX",
@@ -2408,7 +2408,6 @@ class GroupedDailyRunTests(ServiceTestsBase):
         service, provider, line = self.make_service(
             provider,  # type: ignore[arg-type]
             line_user_ids=("U-a", "U-b", "U-c"),
-            airlines=("BR", "CI", "JL"),
         )
         self.seed_notify("line:U-a", "line:U-b", "line:U-c")
         self.store.save_user_search_settings(
@@ -2487,7 +2486,6 @@ class GroupedDailyRunTests(ServiceTestsBase):
         service, provider, line = self.make_service(
             provider,  # type: ignore[arg-type]
             line_user_ids=("U-a", "U-b", "U-c"),
-            airlines=("BR", "CI", "JL"),
         )
         self.seed_notify("line:U-a", "line:U-b", "line:U-c")
         for recipient, airlines in (
@@ -3328,7 +3326,7 @@ class ImmediateQueryAckTests(ServiceTestsBase):
             [plan.airlines for plan in provider.plans],
             [
                 ("BR", "CX", "IT", "JL", "JX"),
-                ("BR", "CI", "CX", "IT", "JL", "JX"),
+                (),
             ],
         )
         self.assertEqual(self.store.search_count(NOW.date()), 2)
@@ -3415,7 +3413,7 @@ class DefaultCriteriaAndValidationTests(ServiceTestsBase):
         self.assertEqual(plan.date_start, date(2026, 12, 22))
         self.assertEqual(plan.date_end, date(2026, 12, 29))
         self.assertEqual(
-            plan.airlines, ("BR", "CI", "CX", "IT", "JL", "JX")
+            plan.airlines, ()
         )
         self.assertEqual(len(line.push_requests), 1)
         messages = line.push_requests[0][1]
@@ -4188,7 +4186,6 @@ class CompatibilityAndCacheTests(ServiceTestsBase):
         service, provider, line = self.make_service(
             provider,  # type: ignore[arg-type]
             line_user_ids=("U-a", "U-b", "U-c"),
-            airlines=("BR", "CI", "JL"),
             clock=self.CLOCK,
         )
         for user_id, airlines in (
@@ -4294,9 +4291,7 @@ class CompatibilityAndCacheTests(ServiceTestsBase):
             )
         connection.close()
 
-        settings = make_settings(
-            self.root, airlines=("BR", "CI", "JL")
-        )
+        settings = make_settings(self.root)
         provider = AirlineFilteringProvider(
             (
                 ("BR", "長榮航空", 13000),
@@ -4340,7 +4335,7 @@ class CompatibilityAndCacheTests(ServiceTestsBase):
             self.assertEqual(criteria.destination, "KIX")
             self.assertEqual(criteria.date_start, date(2027, 2, 8))
             self.assertEqual(criteria.date_end, date(2027, 2, 21))
-            self.assertEqual(criteria.airlines, ("BR", "CI", "JL"))
+            self.assertEqual(criteria.airlines, ())
 
             await service.handle_immediate_query(
                 ReplyTarget("q1"), line_recipient("U-legacy")
@@ -4348,7 +4343,7 @@ class CompatibilityAndCacheTests(ServiceTestsBase):
             self.assertEqual(provider.plans[0].destination, "KIX")
             self.assertEqual(provider.plans[0].date_start, date(2027, 2, 8))
             self.assertEqual(provider.plans[0].date_end, date(2027, 2, 21))
-            self.assertEqual(provider.plans[0].airlines, ("BR", "CI", "JL"))
+            self.assertEqual(provider.plans[0].airlines, ())
             self.assertIn(
                 "回程 2027-02-21",
                 message_text_content(line.push_requests[0][1][0]),

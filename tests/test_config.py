@@ -19,7 +19,6 @@ BASE_CONFIG = {
     "timezone": "Asia/Taipei",
     "origin": "TPE",
     "destination": "FUK",
-    "airlines": ["CI", "BR", "JL", "CX", "JX", "IT"],
     "state_file": "data/travelbot.sqlite3",
 }
 ENV = {"PUBLIC_BASE_URL": "https://line-settings.example.test"}
@@ -41,13 +40,12 @@ class SettingsTests(unittest.TestCase):
         self.assertNotIn("trip_days", raw)
         self.assertNotIn("schedule", raw)
         self.assertNotIn("daily_at", raw)
+        self.assertNotIn("airlines", raw)
         settings = load_settings(ROOT / "config.example.json", environ=ENV)
         self.assertEqual(settings.origin, "TPE")
         self.assertEqual(settings.destination, "FUK")
         self.assertFalse(hasattr(settings, "trip_days"))
-        self.assertEqual(
-            settings.airlines, ("CI", "BR", "JL", "CX", "JX", "IT")
-        )
+        self.assertFalse(hasattr(settings, "airlines"))
         self.assertEqual(settings.timezone, ZoneInfo("Asia/Taipei"))
         self.assertFalse(hasattr(settings, "daily_at"))
         self.assertEqual(settings.daily_search_limit, 10)
@@ -63,21 +61,15 @@ class SettingsTests(unittest.TestCase):
         self.assertFalse(hasattr(settings, "date_start"))
         self.assertFalse(hasattr(settings, "date_end"))
 
-    def test_normalizes_airport_and_airline_codes(self) -> None:
+    def test_normalizes_airport_codes(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             config = dict(BASE_CONFIG)
-            config.update(
-                {
-                    "origin": " tpe ",
-                    "destination": "fuk",
-                    "airlines": ["ci", "BR", "ci", "J9"],
-                }
-            )
+            config.update({"origin": " tpe ", "destination": "fuk"})
             settings = load_settings(write_config(root, config), environ=ENV)
             self.assertEqual(settings.origin, "TPE")
             self.assertEqual(settings.destination, "FUK")
-            self.assertEqual(settings.airlines, ("CI", "BR", "J9"))
+            self.assertFalse(hasattr(settings, "airlines"))
 
     def test_missing_configuration_file_fails(self) -> None:
         with self.assertRaises(ConfigurationError):
@@ -106,6 +98,7 @@ class SettingsTests(unittest.TestCase):
                         load_settings(write_config(root, config), environ=ENV)
                     self.assertIn(legacy, str(raised.exception))
                     self.assertIn("round-trip date pair", str(raised.exception))
+                    self.assertNotIn("airlines", str(raised.exception))
 
     def test_rejects_invalid_airports(self) -> None:
         cases = (
@@ -147,16 +140,31 @@ class SettingsTests(unittest.TestCase):
                 20,
             )
 
-    def test_rejects_invalid_airlines(self) -> None:
-        for value in ([], ["C"], ["CAL"], ["C1X"], ["CI", 123], "CI"):
-            with self.subTest(value=value):
-                with tempfile.TemporaryDirectory() as temp_dir:
+    def test_ignores_legacy_airlines_key_with_any_value(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            baseline = load_settings(
+                write_config(root, BASE_CONFIG), environ=ENV
+            )
+            for value in (
+                [],
+                ["C"],
+                ["CAL"],
+                ["C1X"],
+                ["CI", 123],
+                ["ci", "BR", "ci", "J9"],
+                "CI",
+                123,
+                None,
+            ):
+                with self.subTest(value=value):
                     config = dict(BASE_CONFIG)
                     config["airlines"] = value
-                    with self.assertRaises(ConfigurationError):
-                        load_settings(
-                            write_config(Path(temp_dir), config), environ=ENV
-                        )
+                    settings = load_settings(
+                        write_config(root, config), environ=ENV
+                    )
+                    self.assertEqual(settings, baseline)
+                    self.assertFalse(hasattr(settings, "airlines"))
 
     def test_rejects_removed_schedule_and_daily_at_config(self) -> None:
         for extra in (
