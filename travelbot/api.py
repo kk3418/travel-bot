@@ -20,7 +20,7 @@ from .criteria import (
     parse_date_value,
     validate_criteria,
 )
-from .fast_flights_provider import FastFlightsProvider
+from .google_flights_provider import GoogleFlightsProvider
 from .bot.base import (
     ChatTransport,
     InboundEvent,
@@ -60,7 +60,7 @@ def create_app(
     notification_store = store or NotificationStore(settings.state_path)
     web_auth = LineWebAuth(notification_store)
     if provider is None:
-        flight_provider: FlightProvider = FastFlightsProvider()
+        flight_provider: FlightProvider = GoogleFlightsProvider()
     else:
         flight_provider = provider
 

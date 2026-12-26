@@ -1,6 +1,6 @@
 """Static airport and airline catalogs for the LINE settings page.
 
-fast-flights only accepts IATA codes and has no lookup endpoint, so these
+Google Flights accepts IATA codes and has no lookup endpoint, so these
 curated lists are maintained in the repository. Airport coverage targets
 major international airports in Japan, South Korea, Thailand, China
 (including Hong Kong and Macau), Singapore, Vietnam, Italy, Germany,
