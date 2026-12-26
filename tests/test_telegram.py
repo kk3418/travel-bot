@@ -249,6 +249,97 @@ class TelegramRenderTests(unittest.TestCase):
         self.assertIn("<code>轉機 1 次</code>", payload["text"])
         self.assertNotIn("reply_markup", payload)
 
+    def test_AC5_telegram_codeshare_tag_and_compact_fallback(self) -> None:
+        shared = make_offer(
+            airline="全日空航空",
+            airline_code="NH",
+            airline_tag="承攬：長榮航空",
+        )
+        text = offer_text(shared)
+        self.assertIn("<code>承攬：長榮航空</code>", text)
+        self.assertIn("全日空航空", text)
+        self.assertNotIn("（承攬：", text)
+
+        escaped = offer_text(
+            make_offer(airline_tag="承攬：A&B <Air>")
+        )
+        self.assertIn("<code>承攬：A&amp;B &lt;Air&gt;</code>", escaped)
+
+        from travelbot.bot.compose import compact_offer_airline_tag
+        from travelbot.bot.telegram import carousel_text
+
+        base = make_offer(
+            airline="",
+            airline_code="NH",
+            airline_tag="承攬：長榮航空",
+        )
+        compact_base = compact_offer_airline_tag(base)
+        padding = TELEGRAM_MAX_TEXT_CHARS - len(offer_text(compact_base))
+        self.assertGreater(padding, 0)
+        offer = make_offer(
+            airline="航" * padding,
+            airline_code="NH",
+            airline_tag="承攬：長榮航空",
+        )
+        self.assertGreater(len(offer_text(offer)), TELEGRAM_MAX_TEXT_CHARS)
+        self.assertLessEqual(
+            len(offer_text(compact_offer_airline_tag(offer))),
+            TELEGRAM_MAX_TEXT_CHARS,
+        )
+        messages = compose_telegram(make_outcome((offer,)))
+        self.assertEqual(len(messages), 1)
+        self.assertIsInstance(messages[0], CarouselMessage)
+        payload = message_payloads(messages)[0]
+        self.assertLessEqual(len(payload["text"]), TELEGRAM_MAX_TEXT_CHARS)
+        self.assertIn("<code>承攬</code>", payload["text"])
+        self.assertNotIn("承攬：長榮航空", payload["text"])
+
+        # Page-level overflow also compacts tags before dropping offers.
+        page_padding = (
+            TELEGRAM_MAX_TEXT_CHARS
+            - len(
+                carousel_text(
+                    CarouselMessage(offers=(compact_base, compact_base))
+                )
+            )
+        ) // 2
+        self.assertGreater(page_padding, 0)
+        page_offers = tuple(
+            make_offer(
+                airline="航" * page_padding,
+                airline_tag="承攬：長榮航空",
+                total_price_twd=15000 + index,
+            )
+            for index in range(2)
+        )
+        compact_page = tuple(
+            compact_offer_airline_tag(offer) for offer in page_offers
+        )
+        self.assertLessEqual(
+            len(
+                carousel_text(
+                    CarouselMessage(offers=compact_page)
+                )
+            ),
+            TELEGRAM_MAX_TEXT_CHARS,
+        )
+        self.assertGreater(
+            len(carousel_text(CarouselMessage(offers=page_offers))),
+            TELEGRAM_MAX_TEXT_CHARS,
+        )
+        page_messages = compose_telegram(make_outcome(page_offers))
+        self.assertEqual(len(page_messages), 1)
+        self.assertEqual(len(page_messages[0].offers), 2)
+        self.assertEqual(
+            [offer.airline_tag for offer in page_messages[0].offers],
+            ["承攬", "承攬"],
+        )
+        page_payload = message_payloads(page_messages)[0]
+        self.assertLessEqual(
+            len(page_payload["text"]), TELEGRAM_MAX_TEXT_CHARS
+        )
+        self.assertNotIn("承攬：長榮航空", page_payload["text"])
+
     def test_AC6_twenty_transfer_offers_fit_telegram_limits(self) -> None:
         offers = tuple(
             make_offer(total_price_twd=15000 + index, stops=1)

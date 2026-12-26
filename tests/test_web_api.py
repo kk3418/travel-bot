@@ -1029,6 +1029,25 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
 
 
 class LineWebQueryTests(LineWebApiTestBase):
+    async def test_AC4_line_web_query_includes_codeshare_tag(self) -> None:
+        offer = make_offer(
+            departure_date=DEFAULT_START,
+            return_date=DEFAULT_END,
+            airline="全日空航空",
+            airline_code="NH",
+            airline_tag="承攬：長榮航空",
+        )
+        self.provider.results = default_results(offers=(offer,))
+        token = await self.long_token()
+        response = await self.client.post(
+            "/api/line-web/query", headers=self.bearer(token)
+        )
+        self.assertEqual(response.status_code, 200)
+        first = response.json()["offers"][0]
+        self.assertEqual(first["airline"], "全日空航空")
+        self.assertEqual(first["airline_code"], "NH")
+        self.assertEqual(first["airline_tag"], "承攬：長榮航空")
+
     async def test_AC7_query_results_sorted_fields_cache_and_no_line_messages(self) -> None:
         offers = (
             make_offer(
@@ -1067,6 +1086,7 @@ class LineWebQueryTests(LineWebApiTestBase):
             "return_date",
             "airline",
             "airline_code",
+            "airline_tag",
             "departure_time",
             "arrival_time",
             "duration_minutes",
@@ -1077,6 +1097,7 @@ class LineWebQueryTests(LineWebApiTestBase):
         ):
             self.assertIn(field, first)
         self.assertEqual(first["airline_code"], "CI")
+        self.assertEqual(first["airline_tag"], "")
         self.assertNotIn("error_message", data)
         self.assertNotIn("message", data)
         self.assertEqual(len(self.provider.plans), 1)

@@ -40,7 +40,7 @@ TRAVEL_BOT_CONFIG=config.json nohup .venv/bin/python -m travelbot >> travelbot.l
 
 此腳本建立暫存 config 與 SQLite、以動態預設日期跑一次每日搜尋、檢查記錄的 LINE payload（最多 4 則、每則最多 5 筆、最多 20 筆；quick reply 2 顆）與同日快取（不送真 LINE 訊息），並以真 HTTP socket 驗證 `GET /explore-flights-price`。
 
-多航空公司聯營（`MULTI`）與共享班號（行銷／承攬）在限制航空公司模式下的行銷航空 allowlist 接受與顯示，可用獨立的真 fast-flights 腳本驗證（需連網，涵蓋 FCO／MXP／CDG／JFK／LAX 與 NH 行銷／BR 承攬案例；不帶航空公司 filter 的不限模式由 unit tests／`scripts/live_behavior_check.py` 覆蓋）：
+多航空公司聯營（`MULTI`）與共享班號（行銷／承攬）在限制與不限模式下的顯示，以及「查詢不帶 Google airline filter、本地以任一段行銷或承攬任一符合篩選」規則，可用獨立的真 fast-flights 腳本驗證（需連網，涵蓋 FCO／MXP／CDG／JFK／LAX、NH 行銷／BR 承攬案例、只選承攬 BR 仍接受 NH 行銷／BR 承攬、只選無關 ZZ 全部拒絕與 `airline_tag` 檢查；不帶航空公司 filter 的不限模式另由 unit tests／`scripts/live_behavior_check.py` 覆蓋）：
 
 ```sh
 PYTHONPATH=. .venv/bin/python scripts/live_fast_flights_multi_check.py

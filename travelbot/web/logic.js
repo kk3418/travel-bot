@@ -17,6 +17,8 @@
   // two sides to equivalent behavior.
   const MAX_RESULT_OFFERS = 20;
   const TRANSFER_TAG_TEXT = "轉機 1 次";
+  const CODESHARE_COMPACT_TAG_TEXT = "承攬";
+  const AIRLINE_TAG_SEPARATOR = "：";
 
   function parseIsoDate(value) {
     if (typeof value !== "string" || !ISO_DATE.test(value)) return null;
@@ -307,6 +309,17 @@
     return name || code;
   }
 
+  function airlineTagParts(value) {
+    const text = typeof value === "string" ? value.trim() : "";
+    if (!text) return null;
+    const index = text.indexOf(AIRLINE_TAG_SEPARATOR);
+    if (index === -1) return { prefix: text, detail: "" };
+    return {
+      prefix: text.slice(0, index),
+      detail: text.slice(index),
+    };
+  }
+
   return {
     parseIsoDate,
     formatIsoDate,
@@ -329,7 +342,9 @@
     formatPriceTwd,
     safeHttpUrl,
     offerAirlineLabel,
+    airlineTagParts,
     MAX_RESULT_OFFERS,
     TRANSFER_TAG_TEXT,
+    CODESHARE_COMPACT_TAG_TEXT,
   };
 });

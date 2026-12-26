@@ -608,6 +608,24 @@
     parent.appendChild(line);
   }
 
+  function appendCodeshareTag(parent, value) {
+    const parts = Logic.airlineTagParts(value);
+    if (!parts) return;
+    const tag = document.createElement("span");
+    tag.className = "offer-tag offer-tag-codeshare";
+    const prefix = document.createElement("span");
+    prefix.className = "offer-tag-prefix";
+    prefix.textContent = parts.prefix;
+    tag.appendChild(prefix);
+    if (parts.detail) {
+      const detail = document.createElement("span");
+      detail.className = "offer-tag-detail";
+      detail.textContent = parts.detail;
+      tag.appendChild(detail);
+    }
+    parent.appendChild(tag);
+  }
+
   function renderOffers(offers) {
     elements.resultsList.replaceChildren();
     offers.slice(0, Logic.MAX_RESULT_OFFERS).forEach(function (offer) {
@@ -626,6 +644,9 @@
         tag.className = "offer-tag";
         tag.textContent = Logic.TRANSFER_TAG_TEXT;
         item.appendChild(tag);
+      }
+      if (offer) {
+        appendCodeshareTag(item, offer.airline_tag);
       }
       appendTextLine(
         item,

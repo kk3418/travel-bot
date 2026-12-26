@@ -110,6 +110,37 @@ class PaginateTailDegradationTests(unittest.TestCase):
         flattened = [item for page in pages for item in page]
         self.assertEqual(flattened, list(items[: len(flattened)]))
 
+    def test_degrade_item_keeps_all_items_when_degraded_page_fits(self) -> None:
+        # Full items weigh 2 each; degraded items weigh 1 each.
+        def full_fits(page: tuple[str, ...]) -> bool:
+            return sum(len(item) for item in page) <= 6
+
+        pages, dropped = paginate_with_tail_degradation(
+            ("aa", "aa", "aa", "aa"),
+            per_page=5,
+            max_pages=4,
+            page_fits=full_fits,
+            degrade_item=lambda item: item[0],
+        )
+        self.assertEqual(pages, [("a", "a", "a", "a")])
+        self.assertEqual(dropped, 0)
+
+    def test_degrade_item_falls_back_to_tail_drop_when_still_overflowing(
+        self,
+    ) -> None:
+        def fits(page: tuple[str, ...]) -> bool:
+            return sum(len(item) for item in page) <= 2
+
+        pages, dropped = paginate_with_tail_degradation(
+            ("aaaa", "bbbb", "cccc"),
+            per_page=3,
+            max_pages=4,
+            page_fits=fits,
+            degrade_item=lambda item: item[:1],
+        )
+        self.assertEqual(pages, [("a", "b")])
+        self.assertEqual(dropped, 1)
+
     def test_exact_fit_boundary_is_a_full_page(self) -> None:
         # A page that fits exactly at the limit stays intact.
         pages, dropped = paginate_with_tail_degradation(

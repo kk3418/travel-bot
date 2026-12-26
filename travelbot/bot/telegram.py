@@ -22,6 +22,7 @@ from .compose import (
     OFFERS_PER_MESSAGE as TELEGRAM_OFFERS_PER_MESSAGE,
     _format_duration,
     _format_time,
+    compact_offer_airline_tag,
     paginate_with_tail_degradation,
 )
 from .message import CarouselMessage, Message, StatusMessage
@@ -80,6 +81,8 @@ def offer_text(offer: FlightOffer) -> str:
     title = "✈️ 低價機票提醒"
     if offer.stops == 1:
         title += f" <code>{TRANSFER_TAG_TEXT}</code>"
+    if offer.airline_tag:
+        title += f" <code>{_escape(offer.airline_tag)}</code>"
     details = "\n".join(
         (
             f"{_escape(offer.origin)} ⇄ {_escape(offer.destination)}",
@@ -157,11 +160,18 @@ def compose_telegram(outcome: SearchOutcome) -> tuple[Message, ...]:
     top = tuple(outcome.offers[:TELEGRAM_MAX_OFFERS])
     if not top:
         return ()
-    deliverable = tuple(
-        offer
-        for offer in top
-        if len(offer_text(offer)) <= TELEGRAM_MAX_TEXT_CHARS
-    )
+    deliverable_list: list[FlightOffer] = []
+    for offer in top:
+        if len(offer_text(offer)) <= TELEGRAM_MAX_TEXT_CHARS:
+            deliverable_list.append(offer)
+            continue
+        compact = compact_offer_airline_tag(offer)
+        if (
+            compact is not offer
+            and len(offer_text(compact)) <= TELEGRAM_MAX_TEXT_CHARS
+        ):
+            deliverable_list.append(compact)
+    deliverable = tuple(deliverable_list)
     dropped = len(top) - len(deliverable)
     pages, loop_dropped = paginate_with_tail_degradation(
         deliverable,
@@ -171,6 +181,7 @@ def compose_telegram(outcome: SearchOutcome) -> tuple[Message, ...]:
             len(carousel_text(CarouselMessage(offers=page)))
             <= TELEGRAM_MAX_TEXT_CHARS
         ),
+        degrade_item=compact_offer_airline_tag,
     )
     dropped += loop_dropped
     if not pages:

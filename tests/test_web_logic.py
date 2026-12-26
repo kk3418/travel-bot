@@ -290,9 +290,25 @@ assert.strictEqual(
   "ZZ"
 );
 assert.strictEqual(
-  L.offerAirlineLabel({airline:"全日空航空（承攬：長榮航空）", airline_code:"NH"}, []),
-  "全日空航空（承攬：長榮航空）（NH）"
+  L.offerAirlineLabel({airline:"全日空航空", airline_code:"NH"}, []),
+  "全日空航空（NH）"
 );
+assert.deepStrictEqual(
+  L.airlineTagParts("承攬：長榮航空"),
+  {prefix:"承攬", detail:"：長榮航空"}
+);
+assert.deepStrictEqual(
+  L.airlineTagParts("承攬"),
+  {prefix:"承攬", detail:""}
+);
+assert.deepStrictEqual(
+  L.airlineTagParts("其他：值"),
+  {prefix:"其他", detail:"：值"}
+);
+assert.strictEqual(L.airlineTagParts(""), null);
+assert.strictEqual(L.airlineTagParts("   "), null);
+assert.strictEqual(L.airlineTagParts(null), null);
+assert.strictEqual(L.CODESHARE_COMPACT_TAG_TEXT, "承攬");
 console.log("OK");
 """
         result = subprocess.run(

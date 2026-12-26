@@ -19,7 +19,7 @@ import unittest
 from pathlib import Path
 
 from travelbot.bot.compose import MAX_COMPOSED_OFFERS, _format_duration
-from travelbot.bot.texts import TRANSFER_TAG_TEXT
+from travelbot.bot.texts import CODESHARE_COMPACT_TAG_TEXT, TRANSFER_TAG_TEXT
 from travelbot.codes import (
     AIRLINE_PATTERN,
     AIRPORT_PATTERN,
@@ -29,6 +29,7 @@ from travelbot.codes import (
 
 ROOT = Path(__file__).resolve().parents[1]
 LOGIC_JS = ROOT / "travelbot" / "web" / "logic.js"
+SETTINGS_CSS = ROOT / "travelbot" / "web" / "settings.css"
 
 # Samples stay inside the domain both sides actually serve: non-negative
 # integer minutes for durations, and calendar-valid dates for the shape
@@ -69,6 +70,13 @@ assert.strictEqual(L.MAX_RESULT_OFFERS, expected.maxOffers,
   "offer cap mirror");
 assert.strictEqual(L.TRANSFER_TAG_TEXT, expected.transferTag,
   "transfer tag mirror");
+assert.strictEqual(L.CODESHARE_COMPACT_TAG_TEXT, expected.codeshareCompactTag,
+  "codeshare compact tag mirror");
+assert.strictEqual(
+  L.airlineTagParts(expected.codeshareFullTag).prefix,
+  expected.codeshareCompactTag,
+  "codeshare tag prefix mirror"
+);
 for (const [minutes, text] of Object.entries(expected.durations)) {
   assert.strictEqual(L.formatDuration(Number(minutes)), text,
     `formatDuration(${minutes})`);
@@ -101,6 +109,8 @@ class WebContractTests(unittest.TestCase):
         expectations = {
             "maxOffers": MAX_COMPOSED_OFFERS,
             "transferTag": TRANSFER_TAG_TEXT,
+            "codeshareCompactTag": CODESHARE_COMPACT_TAG_TEXT,
+            "codeshareFullTag": f"{CODESHARE_COMPACT_TAG_TEXT}：長榮航空",
             "durations": {
                 str(minutes): _format_duration(minutes)
                 for minutes in DURATION_SAMPLES
@@ -136,6 +146,16 @@ class WebContractTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("OK", result.stdout)
+
+    def test_web_settings_css_compacts_codeshare_tag_on_narrow_screens(
+        self,
+    ) -> None:
+        css = SETTINGS_CSS.read_text(encoding="utf-8")
+        media_start = css.find("@media (max-width: 520px)")
+        self.assertNotEqual(media_start, -1)
+        narrow_rules = css[media_start:]
+        self.assertIn(".offer-tag-detail", narrow_rules)
+        self.assertIn("display: none", narrow_rules)
 
 
 if __name__ == "__main__":
