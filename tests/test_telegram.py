@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from tests.helpers import (
+    NOW,
     FakeFlightProvider,
     FakeLineClient,
     FakeTelegramClient,
@@ -61,9 +62,6 @@ from travelbot.service import (
     notify_start_date,
 )
 from travelbot.store import NotificationStore
-
-
-NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 
 
 def make_outcome(offers, *, failed_dates=()) -> SearchOutcome:

@@ -10,6 +10,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from tests.helpers import (
+    NOW,
+    BlockingProvider,
     FakeFlightProvider,
     FakeLineClient,
     FakeTelegramClient,
@@ -55,7 +57,6 @@ from travelbot.service import (
 from travelbot.store import NotificationStore
 
 
-NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 TAIPEI = ZoneInfo("Asia/Taipei")
 
 
@@ -342,24 +343,6 @@ class FailOnceProvider:
             self.active -= 1
 
 
-class BlockingProvider:
-    """Waits until released before returning, so tests can cross midnight."""
-
-    configured = True
-
-    def __init__(self, results: tuple) -> None:
-        self.results = results
-        self.calls = 0
-        self.started = asyncio.Event()
-        self.release = asyncio.Event()
-
-    async def search(self, criteria, *, now, max_stops: int = 0):
-        self.calls += 1
-        self.started.set()
-        await self.release.wait()
-        return self.results
-
-
 class SearchTests(ServiceTestsBase):
     async def test_search_builds_single_route_plan_and_returns_cheapest(self) -> None:
         departure = date(2027, 2, 8)
@@ -625,12 +608,13 @@ class SearchTests(ServiceTestsBase):
 
     async def test_search_rechecks_date_after_waiting_for_lock(self) -> None:
         provider = BlockingProvider(
-            (
+            lambda criteria: (
                 make_date_result(
                     date(2027, 2, 8),
                     offers=(make_offer(),),
                 ),
-            )
+            ),
+            block_on_call=None,
         )
         service, _, _ = self.make_service(
             provider,  # type: ignore[arg-type]
@@ -2930,22 +2914,9 @@ class GroupedDailyRunTests(ServiceTestsBase):
     async def test_AC8_daily_group_uses_settings_snapshot_while_waiting_for_lock(
         self,
     ) -> None:
-        class BlockingProvider:
-            configured = True
-
-            def __init__(self) -> None:
-                self.plans = []
-                self.started = asyncio.Event()
-                self.release = asyncio.Event()
-
-            async def search(self, criteria, *, now, max_stops: int = 0):
-                self.plans.append(criteria)
-                if len(self.plans) == 1:
-                    self.started.set()
-                    await self.release.wait()
-                return results_for_plan(criteria)
-
-        provider = BlockingProvider()
+        # First call parks until released; later calls use the same
+        # per-criteria results immediately.
+        provider = BlockingProvider(results_for_plan)
         service, provider, line = self.make_service(
             provider,
             line_user_ids=("U-a", "U-b"),
@@ -3370,12 +3341,13 @@ class ImmediateQueryAckTests(ServiceTestsBase):
         self,
     ) -> None:
         provider = BlockingProvider(
-            (
+            lambda criteria: (
                 make_date_result(
                     date(2027, 2, 8),
                     offers=(make_offer(),),
                 ),
-            )
+            ),
+            block_on_call=None,
         )
         service, _, line = self.make_service(
             provider,  # type: ignore[arg-type]

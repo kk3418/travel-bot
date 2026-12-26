@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-import re
 from datetime import date, timedelta
 
+from .codes import (
+    AIRLINE_PATTERN as _AIRLINE_PATTERN,
+    AIRPORT_PATTERN as _AIRPORT_PATTERN,
+    DATE_PATTERN as _DATE_PATTERN,
+)
 from .config import Settings
 from .models import SearchCriteria, UserSearchSettings
 
 DEFAULT_RETURN_OFFSET_DAYS = 7
-_AIRPORT_PATTERN = re.compile(r"^[A-Z]{3}$")
-_AIRLINE_PATTERN = re.compile(r"^[A-Z0-9]{2}$")
-_DATE_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 
 class SearchValidationError(ValueError):

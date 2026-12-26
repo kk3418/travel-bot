@@ -1,26 +1,24 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
-import hmac
 import json
 import tempfile
 import unittest
 import unittest.mock
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import httpx
 
 from tests.helpers import (
+    NOW_LATER as NOW,
     FakeFlightProvider,
     FakeLineClient,
     make_date_result,
     make_offer,
     make_settings,
     seed_notify_setting,
+    sign_line_webhook,
 )
 from travelbot.api import create_app
 from travelbot.bot.message import CarouselMessage, StatusMessage
@@ -37,7 +35,7 @@ from travelbot.models import UserSearchSettings
 from travelbot.store import NotificationStore
 from travelbot.web_auth import hash_token
 
-NOW = datetime(2026, 12, 23, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+
 TODAY = NOW.date()
 DEFAULT_START = TODAY + timedelta(days=1)
 DEFAULT_END = DEFAULT_START + timedelta(days=7)
@@ -1198,17 +1196,9 @@ class LineWebStaticPageTests(LineWebApiTestBase):
 class LineWebWebhookTests(LineWebApiTestBase):
     def _signed_payload(self, events: list[dict]) -> tuple[bytes, dict[str, str]]:
         body = json.dumps({"events": events}, ensure_ascii=False).encode("utf-8")
-        signature = base64.b64encode(
-            hmac.new(
-                self.settings.line_channel_secret.encode(),
-                body,
-                hashlib.sha256,
-            ).digest()
-        ).decode()
-        return body, {
-            "x-line-signature": signature,
-            "content-type": "application/json",
-        }
+        return body, sign_line_webhook(
+            body, self.settings.line_channel_secret
+        )
 
     async def test_AC9_removed_commands_help_and_result_through_webhook(self) -> None:
         body, headers = self._signed_payload(

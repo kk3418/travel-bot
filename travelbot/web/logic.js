@@ -10,6 +10,13 @@
   const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
   const NOTIFY_TIME = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
   const AIRLINE_CODE = /^[A-Z0-9]{2}$/;
+  const AIRPORT_CODE = /^[A-Z]{3}$/;
+  // Mirrors the server's single-source composition cap
+  // (bot.compose.MAX_COMPOSED_OFFERS) and transfer tag
+  // (bot.texts.TRANSFER_TAG_TEXT); tests/test_web_contract.py locks the
+  // two sides to equivalent behavior.
+  const MAX_RESULT_OFFERS = 20;
+  const TRANSFER_TAG_TEXT = "轉機 1 次";
 
   function parseIsoDate(value) {
     if (typeof value !== "string" || !ISO_DATE.test(value)) return null;
@@ -170,6 +177,10 @@
     return typeof value === "string" && AIRLINE_CODE.test(value);
   }
 
+  function isValidAirportCode(value) {
+    return typeof value === "string" && AIRPORT_CODE.test(value);
+  }
+
   function resolveAirlineName(entry) {
     if (!entry || typeof entry !== "object") return "";
     if (typeof entry.zh === "string" && entry.zh.trim()) return entry.zh.trim();
@@ -299,6 +310,7 @@
     airlineEntries,
     normalizeAirlineCodeInput,
     isValidAirlineCode,
+    isValidAirportCode,
     resolveAirlineName,
     formatAirlineLabel,
     normalizeDraft,
@@ -308,5 +320,7 @@
     formatPriceTwd,
     safeHttpUrl,
     offerAirlineLabel,
+    MAX_RESULT_OFFERS,
+    TRANSFER_TAG_TEXT,
   };
 });

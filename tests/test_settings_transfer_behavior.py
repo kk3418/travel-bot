@@ -9,26 +9,24 @@ Flights is never called.
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
-import hmac
 import json
 import tempfile
 import unittest
-from datetime import datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import httpx
 import uvicorn
 
 from scripts.live_behavior_check import validate_query_live_attempts
 from tests.helpers import (
+    NOW,
     FakeLineClient,
     FakeTelegramClient,
+    launch_uvicorn,
     make_date_result,
     make_offer,
     make_settings,
+    sign_line_webhook,
 )
 from travelbot.api import create_app
 from travelbot.bot.base import (
@@ -39,7 +37,6 @@ from travelbot.bot.base import (
 from travelbot.store import NotificationStore
 
 
-NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 TODAY = NOW.date()
 QUERY_TOKEN = "behavior-query-token-0123456789abcdef"
 QUERY_PATH = "/explore-flights-price"
@@ -96,24 +93,6 @@ class ScenarioProvider:
         )
 
 
-async def _start_server(app):
-    config = uvicorn.Config(
-        app, host="127.0.0.1", port=0, log_level="warning", access_log=False
-    )
-    server = uvicorn.Server(config)
-    task = asyncio.create_task(server.serve())
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + 5.0
-    while not server.started:
-        if loop.time() > deadline:
-            server.should_exit = True
-            await task
-            raise AssertionError("uvicorn did not start within timeout")
-        await asyncio.sleep(0.01)
-    port = server.servers[0].sockets[0].getsockname()[1]
-    return server, task, port
-
-
 class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -164,7 +143,7 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
             start_scheduler=False,
             clock=lambda: NOW,
         )
-        server, task, port = await _start_server(app)
+        server, task, port = await launch_uvicorn(app)
         client = httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}")
         self.servers.append((client, server, task))
         return app, client
@@ -194,14 +173,7 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
         body = json.dumps({"events": [event]}, ensure_ascii=False).encode(
             "utf-8"
         )
-        secret = "test-channel-secret"
-        signature = base64.b64encode(
-            hmac.new(secret.encode("utf-8"), body, hashlib.sha256).digest()
-        ).decode()
-        return body, {
-            "x-line-signature": signature,
-            "content-type": "application/json",
-        }
+        return body, sign_line_webhook(body, "test-channel-secret")
 
     async def test_AC1_AC2_settings_catalogs_display_and_sqlite_restart(
         self,

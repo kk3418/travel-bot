@@ -11,6 +11,8 @@ import httpx
 
 from travelbot.bot.base import ReplyTarget
 from tests.helpers import (
+    NOW,
+    BlockingProvider,
     FakeFlightProvider,
     FakeLineClient,
     line_recipient,
@@ -37,7 +39,6 @@ from travelbot.service import (
 from travelbot.store import NotificationStore
 
 
-NOW = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
 TOKEN = "test-query-token-0123456789abcdef"
 QUERY_PATH = "/explore-flights-price"
 DEFAULT_START = date(2026, 12, 15)
@@ -1093,20 +1094,13 @@ class ExploreFlightsPriceCrossMidnightTests(unittest.IsolatedAsyncioTestCase):
     async def test_ac6_default_dates_are_recomputed_after_lock_wait_crosses_midnight(
         self,
     ) -> None:
-        class BlockingProvider:
-            configured = True
-
-            def __init__(self) -> None:
-                self.plans = []
-                self.started = asyncio.Event()
-                self.release = asyncio.Event()
-
-            async def search(self, criteria, *, now, max_stops: int = 0):
-                self.plans.append(criteria)
-                if len(self.plans) == 1:
-                    self.started.set()
-                    await self.release.wait()
-                return (make_date_result(criteria.date_start, status="no_results"),)
+        # First call parks until released and returns no-results; the
+        # retried call after midnight returns immediately.
+        provider = BlockingProvider(
+            lambda criteria: (
+                make_date_result(criteria.date_start, status="no_results"),
+            )
+        )
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

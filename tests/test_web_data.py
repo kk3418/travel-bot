@@ -1,12 +1,9 @@
 from __future__ import annotations
 
-import re
 import unittest
 
+from travelbot.codes import AIRLINE_PATTERN, AIRPORT_PATTERN
 from travelbot.web_data import AIRLINE_CATALOG, AIRPORT_CATALOG
-
-AIRPORT_CODE = re.compile(r"^[A-Z]{3}$")
-AIRLINE_CODE = re.compile(r"^[A-Z0-9]{2}$")
 
 EXPECTED_AIRPORTS_BY_COUNTRY = {
     "日本": [
@@ -62,7 +59,7 @@ class AirportCatalogTests(unittest.TestCase):
         self.assertEqual(len(codes), 177)
         for entry in AIRPORT_CATALOG:
             with self.subTest(entry=entry):
-                self.assertRegex(entry["code"], AIRPORT_CODE)
+                self.assertRegex(entry["code"], AIRPORT_PATTERN)
                 self.assertTrue(entry["zh"].strip())
                 self.assertTrue(entry["en"].strip())
                 self.assertIsInstance(entry["country"], str)
@@ -278,7 +275,7 @@ class AirlineCatalogTests(unittest.TestCase):
         for code, (zh, en) in EXPECTED_AIRLINES.items():
             with self.subTest(code=code):
                 entry = by_code[code]
-                self.assertRegex(entry["code"], AIRLINE_CODE)
+                self.assertRegex(entry["code"], AIRLINE_PATTERN)
                 self.assertEqual(entry["zh"], zh)
                 self.assertEqual(entry["en"], en)
                 self.assertTrue(entry["en"].strip())

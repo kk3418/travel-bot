@@ -40,7 +40,7 @@ from .serialization import serialize_outcome as _serialize_outcome
 from .service import RATE_LIMITED_MESSAGE, TravelBotService
 from .store import NotificationStore
 from .web_api import register_line_web_routes
-from .web_auth import LineWebAuth
+from .web_auth import LineWebAuth, parse_bearer_token
 
 logger = logging.getLogger(__name__)
 MAX_WEBHOOK_BODY_BYTES = 1_000_000
@@ -316,13 +316,11 @@ def _parse_api_criteria(
 
 def _authorized(authorization: str | None, token: str) -> bool:
     """Constant-time check of an ``Authorization: Bearer <token>`` header."""
-    if not authorization:
-        return False
-    scheme, _, value = authorization.partition(" ")
-    if scheme.lower() != "bearer":
+    parsed = parse_bearer_token(authorization)
+    if parsed is None:
         return False
     return hmac.compare_digest(
-        value.strip().encode("utf-8"), token.encode("utf-8")
+        parsed.encode("utf-8"), token.encode("utf-8")
     )
 
 

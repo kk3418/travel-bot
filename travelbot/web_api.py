@@ -11,6 +11,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from .bot.base import LINE_CHANNEL, TELEGRAM_CHANNEL, Recipient
+from .codes import NOTIFY_TIME_PATTERN
 from .config import Settings
 from .criteria import (
     SearchValidationError,
@@ -22,8 +23,8 @@ from .criteria import (
 from .models import UserSearchSettings
 from .serialization import serialize_outcome
 from .service import TravelBotService, notify_start_date
-from .store import NOTIFY_TIME_PATTERN, NotificationStore
-from .web_auth import LineWebAuth
+from .store import NotificationStore
+from .web_auth import LineWebAuth, parse_bearer_token
 from .web_data import AIRLINE_CATALOG, AIRPORT_CATALOG
 
 logger = logging.getLogger(__name__)
@@ -243,13 +244,8 @@ def _authenticated_recipient(
     web_auth: LineWebAuth,
 ) -> Recipient | None:
     authorization = request.headers.get("authorization")
-    if not authorization:
-        return None
-    scheme, separator, value = authorization.partition(" ")
-    if scheme.lower() != "bearer" or not separator:
-        return None
-    token = value.strip()
-    if not token:
+    token = parse_bearer_token(authorization)
+    if token is None:
         return None
     user_key = web_auth.authenticate_long_token(token, now=service.now())
     if user_key is None:

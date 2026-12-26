@@ -265,7 +265,6 @@ class UserSearchSettingsStoreTests(unittest.TestCase):
                 UserSearchSettings(destination="TP1"),
                 UserSearchSettings(airlines=()),
                 UserSearchSettings(airlines=("CAL",)),
-                UserSearchSettings(airlines=("ci",)),
                 UserSearchSettings(date_start=date(2027, 2, 8)),
                 UserSearchSettings(
                     date_start=date(2027, 2, 9), date_end=date(2027, 2, 8)
@@ -273,11 +272,39 @@ class UserSearchSettingsStoreTests(unittest.TestCase):
             )
             for settings in invalid:
                 with self.subTest(settings=settings):
-                    with self.assertRaises(ValueError):
-                        store.save_user_search_settings("U-bad", settings, self.now)
+                    with self.assertRaises(ValueError) as raised:
+                        store.save_user_search_settings(
+                            "U-bad", settings, self.now
+                        )
+                    # The store delegates to criteria.normalize_airlines,
+                    # whose SearchValidationError subclasses ValueError.
+                    self.assertIsInstance(raised.exception, ValueError)
             self.assertEqual(
                 store.get_user_search_settings("U-bad"), UserSearchSettings()
             )
+        finally:
+            store.close()
+
+    def test_airline_normalization_delegates_to_criteria(self) -> None:
+        # Saving delegates to criteria.normalize_airlines: lowercase input
+        # is upper-cased instead of rejected (live callers pre-normalize,
+        # so this only widens the store's own validation), and the raised
+        # exception type stays ValueError.
+        store = NotificationStore(self.path)
+        try:
+            store.save_user_search_settings(
+                "U-lower",
+                UserSearchSettings(airlines=("ci", "BR", "CI")),
+                self.now,
+            )
+            self.assertEqual(
+                store.get_user_search_settings("U-lower").airlines,
+                ("BR", "CI"),
+            )
+            with self.assertRaises(ValueError):
+                store.save_user_search_settings(
+                    "U-bad", UserSearchSettings(airlines=("C!",)), self.now
+                )
         finally:
             store.close()
 
