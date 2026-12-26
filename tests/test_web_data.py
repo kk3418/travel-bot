@@ -10,19 +10,15 @@ EXPECTED_AIRPORTS_BY_COUNTRY = {
         "NRT", "HND", "KIX", "NGO", "FUK", "CTS", "OKA", "KOJ",
         "KMJ", "SDJ", "HIJ", "OKJ", "HKD", "TAK", "KMQ", "ISG",
     ],
-    "韓國": ["ICN", "GMP", "PUS", "CJU", "TAE", "CJJ", "YNY", "MWX"],
+    "韓國": ["ICN", "GMP", "PUS", "CJU", "TAE", "CJJ"],
     "香港": ["HKG"],
     "澳門": ["MFM"],
     "中國": [
-        "PEK", "PKX", "PVG", "SHA", "CAN", "SZX", "CTU", "TFU",
-        "CKG", "XMN", "FOC", "HGH", "NKG", "WUH", "CSX", "TAO",
-        "TSN", "DLC", "SHE", "HRB", "CGO", "XIY", "KMG", "HAK",
-        "SYX", "URC", "LXA", "NNG", "KWL", "HET", "LHW", "INC",
-        "XNN", "TNA", "HFE", "KHN", "NGB", "WNZ", "JJN", "SWA",
-        "ZUH",
+        "PEK", "PVG", "SHA", "CAN", "SZX", "CTU", "TFU", "CKG",
+        "XMN", "FOC", "HGH", "NKG", "WUH", "TAO", "CGO", "NGB",
     ],
-    "泰國": ["BKK", "DMK", "HKT", "CNX", "USM", "CEI", "KBV", "HDY"],
-    "越南": ["SGN", "HAN", "DAD", "PQC", "CXR", "DLI", "HPH", "HUI"],
+    "泰國": ["BKK", "DMK", "HKT", "CNX"],
+    "越南": ["SGN", "HAN", "DAD", "PQC"],
     "新加坡": ["SIN"],
     "義大利": [
         "FCO", "MXP", "BGY", "VCE", "NAP", "BLQ", "FLR", "PSA",
@@ -56,7 +52,7 @@ class AirportCatalogTests(unittest.TestCase):
     def test_AC2_catalog_has_unique_valid_codes_and_names(self) -> None:
         codes = [entry["code"] for entry in AIRPORT_CATALOG]
         self.assertEqual(len(codes), len(set(codes)))
-        self.assertEqual(len(codes), 177)
+        self.assertEqual(len(codes), 142)
         for entry in AIRPORT_CATALOG:
             with self.subTest(entry=entry):
                 self.assertRegex(entry["code"], AIRPORT_PATTERN)
@@ -73,7 +69,7 @@ class AirportCatalogTests(unittest.TestCase):
         self.assertEqual(by_country, EXPECTED_AIRPORTS_BY_COUNTRY)
         self.assertEqual(
             sum(len(codes) for codes in by_country.values()),
-            177,
+            142,
         )
 
     def test_AC2_catalog_excludes_removed_and_domestic_airports(self) -> None:
@@ -85,6 +81,14 @@ class AirportCatalogTests(unittest.TestCase):
             # Other Asian countries removed from the catalog
             "KUL", "PEN", "BKI", "DPS", "CGK", "MNL", "CEB", "PNH",
             "REP", "RGN", "VTE", "LPQ", "BWN", "DIL",
+            # Asian airports without scheduled passenger flights to Taiwan
+            "YNY", "MWX",
+            "PKX", "CSX", "TSN", "DLC", "SHE", "HRB", "XIY", "KMG",
+            "HAK", "SYX", "URC", "LXA", "NNG", "KWL", "HET", "LHW",
+            "INC", "XNN", "TNA", "HFE", "KHN", "WNZ", "JJN", "SWA",
+            "ZUH",
+            "USM", "CEI", "KBV", "HDY",
+            "CXR", "DLI", "HPH", "HUI",
             # Domestic-only or small airports in kept countries
             "ITM", "AOJ", "KIJ", "MMJ", "UKB", "TOY", "MYJ", "KCZ",
             "IBR", "FKS", "KWJ", "RSU", "USN", "KUV", "HIN", "WJU",
@@ -99,7 +103,7 @@ class AirportCatalogTests(unittest.TestCase):
         examples = {
             "FUK": ("福岡", "Fukuoka", "日本"),
             "KIX": ("關西", "Kansai", "日本"),
-            "MWX": ("務安", "Muan", "韓國"),
+            "CJJ": ("清州", "Cheongju", "韓國"),
             "HKG": ("香港", "Hong Kong", "香港"),
             "MFM": ("澳門", "Macau", "澳門"),
             "PEK": ("北京", "Beijing", "中國"),

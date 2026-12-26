@@ -405,7 +405,7 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
             {"start_min": TODAY.isoformat()},
         )
         airports = {entry["code"]: entry for entry in data["airports"]}
-        self.assertEqual(len(airports), 177)
+        self.assertEqual(len(airports), 142)
         self.assertEqual(airports["FUK"]["zh"], "福岡機場")
         self.assertEqual(airports["FUK"]["country"], "日本")
         self.assertEqual(airports["HKG"]["country"], "香港")
@@ -435,6 +435,50 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
         self.assertEqual(airlines["LS"]["en"], "Jet2.com")
         self.assertNotIn("QF", airlines)
         self.assertNotIn("ET", airlines)
+
+    async def test_AC2_removed_airport_codes_remain_usable_as_saved_destination(
+        self,
+    ) -> None:
+        token = await self.long_token()
+        headers = self.bearer(token)
+        self.store.save_user_search_settings(
+            "line:U-user",
+            UserSearchSettings(
+                destination="PKX",
+                date_start=date(2028, 1, 1),
+                date_end=date(2028, 1, 10),
+                airlines=None,
+            ),
+            NOW,
+        )
+        response = await self.client.get(
+            "/api/line-web/settings", headers=headers
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        codes = {entry["code"] for entry in data["airports"]}
+        self.assertEqual(len(codes), 142)
+        for removed in ("PKX", "USM", "YNY", "HUI"):
+            self.assertNotIn(removed, codes)
+        self.assertEqual(data["destination"], "PKX")
+
+        applied = await self.client.put(
+            "/api/line-web/settings",
+            headers=headers,
+            json={
+                "destination": " pkx ",
+                "date_start": "2028-01-01",
+                "date_end": "2028-01-10",
+                "airlines": None,
+                "notify": {"enabled": False},
+            },
+        )
+        self.assertEqual(applied.status_code, 200, applied.text)
+        self.assertEqual(applied.json()["destination"], "PKX")
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-user").destination,
+            "PKX",
+        )
 
     async def test_AC1_existing_overrides_outside_dropdown_range_are_displayed(
         self,

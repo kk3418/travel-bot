@@ -103,6 +103,25 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
     def _auth_headers(self, token: str = TOKEN) -> dict[str, str]:
         return {"Authorization": f"Bearer {token}"}
 
+    async def test_AC5_codeshare_airline_fields_pass_through_api(self) -> None:
+        offer = make_offer(
+            airline="全日空航空（承攬：長榮航空）",
+            airline_code="NH",
+        )
+        result = make_date_result(
+            DEFAULT_START,
+            return_date=DEFAULT_END,
+            offers=(offer,),
+        )
+        self.provider.results = (result,)
+        response = await self.client.get(
+            QUERY_PATH, headers=self._auth_headers()
+        )
+        self.assertEqual(response.status_code, 200)
+        first = response.json()["offers"][0]
+        self.assertEqual(first["airline"], "全日空航空（承攬：長榮航空）")
+        self.assertEqual(first["airline_code"], "NH")
+
     async def test_ac9_default_query_uses_config_and_dynamic_dates(self) -> None:
         response = await self.client.get(QUERY_PATH, headers=self._auth_headers())
         self.assertEqual(response.status_code, 200)

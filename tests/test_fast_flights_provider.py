@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 from datetime import date, time
 from unittest.mock import patch
@@ -19,7 +20,11 @@ from fast_flights.parser import ResultList
 from fast_flights.pb.flights_pb2 import Info, Passenger, Seat
 
 from tests.helpers import NOW
-from travelbot.fast_flights_provider import FastFlightsProvider, build_query
+from travelbot.fast_flights_provider import (
+    FastFlightsProvider,
+    build_query,
+    parse_fast_flights,
+)
 from travelbot.models import SearchCriteria
 
 CRITERIA = SearchCriteria(
@@ -89,6 +94,91 @@ def make_result_list(
     )
     result.extend(flights)
     return result
+
+
+DEFAULT_METADATA_AIRLINES = (
+    ("IT", "台灣虎航"),
+    ("CI", "中華航空"),
+    ("BR", "長榮航空"),
+    ("NH", "全日空航空"),
+    ("AF", "法國航空"),
+    ("UA", "聯合航空"),
+    ("CX", "國泰航空"),
+    ("DE", "神鷹航空"),
+)
+
+
+def make_raw_segment(
+    *,
+    from_code: str = "TPE",
+    to_code: str = "FUK",
+    date_tuple: tuple[int, int, int] = (2027, 2, 8),
+    departure_time: tuple[int, int] = (8, 30),
+    arrival_time: tuple[int, int] = (12, 0),
+    duration: int = 210,
+    marketing: list[tuple[str, str | None]] | None = None,
+    operating: tuple[str, str | None] | None = ("IT", "台灣虎航"),
+) -> list[object]:
+    segment: list[object] = [None] * 23
+    segment[3] = from_code
+    segment[4] = from_code
+    segment[6] = to_code
+    segment[5] = to_code
+    segment[8] = list(departure_time)
+    segment[10] = list(arrival_time)
+    segment[11] = duration
+    segment[17] = "A320"
+    segment[20] = list(date_tuple)
+    segment[21] = list(date_tuple)
+    if marketing is not None:
+        segment[15] = [
+            [code, "0000", None, name] for code, name in marketing
+        ]
+    if operating is not None:
+        segment[22] = [operating[0], "000", None, operating[1]]
+    return segment
+
+
+def make_raw_flight(
+    segments: list[list[object]],
+    *,
+    type_code: str = "IT",
+    airline_names: tuple[str, ...] = ("台灣虎航",),
+) -> list[object]:
+    flight: list[object] = [None] * 25
+    flight[0] = type_code
+    flight[1] = list(airline_names)
+    flight[2] = segments
+    flight[22] = [None] * 9
+    flight[22][7] = 100
+    flight[22][8] = 120
+    return flight
+
+
+def make_detailed_html(
+    items: list[tuple[list[object], int]],
+    *,
+    metadata_airlines: tuple[tuple[str, str], ...] = DEFAULT_METADATA_AIRLINES,
+) -> str:
+    payload: list[object] = [None] * 8
+    payload[3] = [[[flight, [[None, price]]] for flight, price in items]]
+    payload[7] = [
+        None,
+        [[], [[code, name] for code, name in metadata_airlines]],
+    ]
+    return (
+        '<html><body><script class="ds:1">data:'
+        + json.dumps(payload, ensure_ascii=False)
+        + ", x</script></body></html>"
+    )
+
+
+def make_detailed_provider(html: str) -> FastFlightsProvider:
+    return FastFlightsProvider(
+        fetch_html=lambda _: html,
+        request_interval_seconds=0,
+        retry_delay_seconds=0,
+    )
 
 
 class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
@@ -842,6 +932,512 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             [offer.airline for offer in offers], ["未知航空", "神秘航空"]
         )
         self.assertTrue(all(offer.airline_code == "" for offer in offers))
+
+
+    async def test_empty_detailed_payload_is_no_results(self) -> None:
+        provider = make_detailed_provider(make_detailed_html([]))
+        results = await provider.search(CRITERIA, now=NOW)
+        self.assertEqual(results[0].status, "no_results")
+
+    def test_parse_fast_flights_preserves_marketing_and_operating_carriers(
+        self,
+    ) -> None:
+        codeshare = make_raw_flight(
+            [
+                make_raw_segment(
+                    marketing=[("NH", "全日空航空")],
+                    operating=("BR", "長榮航空"),
+                )
+            ],
+            type_code="BR",
+            airline_names=("長榮航空",),
+        )
+        plain = make_raw_flight([make_raw_segment()])
+        parsed = parse_fast_flights(
+            make_detailed_html([(codeshare, 52596), (plain, 16780)])
+        )
+        self.assertEqual(len(parsed), 2)
+        details = parsed[0].flights[0].airline_details
+        self.assertIsNotNone(details)
+        assert details is not None
+        self.assertTrue(details.valid)
+        self.assertEqual(
+            [(carrier.code, carrier.name) for carrier in details.marketing],
+            [("NH", "全日空航空")],
+        )
+        self.assertEqual(details.operating.code, "BR")
+        self.assertEqual(details.operating.name, "長榮航空")
+        plain_details = parsed[1].flights[0].airline_details
+        self.assertIsNotNone(plain_details)
+        assert plain_details is not None
+        self.assertTrue(plain_details.valid)
+        self.assertEqual(
+            [(carrier.code, carrier.name) for carrier in plain_details.marketing],
+            [("IT", "台灣虎航")],
+        )
+        self.assertEqual(plain_details.operating.code, "IT")
+
+    async def test_AC4_AC5_restricted_search_matches_marketing_carrier_codeshare(
+        self,
+    ) -> None:
+        html = make_detailed_html(
+            [
+                (
+                    make_raw_flight(
+                        [
+                            make_raw_segment(
+                                marketing=[("NH", "全日空航空")],
+                                operating=("BR", "長榮航空"),
+                            )
+                        ],
+                        type_code="BR",
+                        airline_names=("長榮航空",),
+                    ),
+                    52596,
+                )
+            ]
+        )
+        provider = make_detailed_provider(html)
+
+        accepted = await provider.search(
+            SearchCriteria(
+                origin="TPE",
+                destination="FUK",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 13),
+                airlines=("NH",),
+            ),
+            now=NOW,
+        )
+        self.assertEqual(accepted[0].status, "ok")
+        self.assertEqual(len(accepted[0].offers), 1)
+        offer = accepted[0].offers[0]
+        self.assertEqual(offer.airline_code, "NH")
+        self.assertEqual(offer.airline, "全日空航空（承攬：長榮航空）")
+        self.assertEqual(offer.total_price_twd, 52596)
+        self.assertEqual(offer.stops, 0)
+        self.assertEqual(offer.departure_time, time(8, 30))
+        self.assertEqual(offer.arrival_time, time(12, 0))
+        self.assertEqual(offer.duration_minutes, 210)
+
+        operator_only = await provider.search(
+            SearchCriteria(
+                origin="TPE",
+                destination="FUK",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 13),
+                airlines=("BR",),
+            ),
+            now=NOW,
+        )
+        self.assertEqual(operator_only[0].status, "no_results")
+
+        both_selected = await provider.search(
+            SearchCriteria(
+                origin="TPE",
+                destination="FUK",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 13),
+                airlines=("BR", "NH"),
+            ),
+            now=NOW,
+        )
+        self.assertEqual(both_selected[0].offers[0].airline_code, "NH")
+        self.assertEqual(
+            both_selected[0].offers[0].airline,
+            "全日空航空（承攬：長榮航空）",
+        )
+
+    async def test_AC4_AC5_multi_segment_all_marketing_and_shared_operators(
+        self,
+    ) -> None:
+        mixed = make_raw_flight(
+            [
+                make_raw_segment(
+                    to_code="ICN",
+                    departure_time=(8, 30),
+                    arrival_time=(11, 30),
+                    duration=180,
+                    marketing=[("AF", "法國航空")],
+                    operating=("CI", "中華航空"),
+                ),
+                make_raw_segment(
+                    from_code="ICN",
+                    departure_time=(14, 0),
+                    arrival_time=(16, 0),
+                    duration=120,
+                    operating=("AF", "法國航空"),
+                ),
+            ],
+            type_code="multi",
+            airline_names=("中華航空", "法國航空"),
+        )
+        provider = make_detailed_provider(make_detailed_html([(mixed, 46851)]))
+        af_plan = SearchCriteria(
+            origin="TPE",
+            destination="FUK",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            airlines=("AF",),
+        )
+        accepted = await provider.search(af_plan, now=NOW, max_stops=1)
+        self.assertEqual(accepted[0].status, "ok")
+        offer = accepted[0].offers[0]
+        self.assertEqual(offer.airline_code, "AF")
+        self.assertEqual(offer.airline, "法國航空（承攬：中華航空）")
+        self.assertEqual(offer.stops, 1)
+
+        direct = await provider.search(af_plan, now=NOW, max_stops=0)
+        self.assertEqual(direct[0].status, "no_results")
+
+        operator_plan = SearchCriteria(
+            origin="TPE",
+            destination="FUK",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            airlines=("CI",),
+        )
+        rejected = await provider.search(operator_plan, now=NOW, max_stops=1)
+        self.assertEqual(rejected[0].status, "no_results")
+
+        both_plan = SearchCriteria(
+            origin="TPE",
+            destination="FUK",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            airlines=("AF", "CI"),
+        )
+        accepted_both = await provider.search(
+            both_plan, now=NOW, max_stops=1
+        )
+        self.assertEqual(
+            accepted_both[0].offers[0].airline,
+            "法國航空（承攬：中華航空）",
+        )
+
+    async def test_AC4_AC5_multi_segment_marketing_allowlist_and_operator_dedupe(
+        self,
+    ) -> None:
+        second_marketing_outside = make_raw_flight(
+            [
+                make_raw_segment(
+                    to_code="ICN",
+                    departure_time=(8, 30),
+                    arrival_time=(11, 30),
+                    duration=180,
+                    marketing=[("NH", "全日空航空")],
+                    operating=("BR", "長榮航空"),
+                ),
+                make_raw_segment(
+                    from_code="ICN",
+                    departure_time=(14, 0),
+                    arrival_time=(16, 0),
+                    duration=120,
+                    marketing=[("CX", "國泰航空")],
+                    operating=("UA", "聯合航空"),
+                ),
+            ],
+            type_code="multi",
+            airline_names=("長榮航空", "聯合航空"),
+        )
+        provider = make_detailed_provider(
+            make_detailed_html([(second_marketing_outside, 48000)])
+        )
+        only_first = SearchCriteria(
+            origin="TPE",
+            destination="FUK",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            airlines=("NH",),
+        )
+        rejected = await provider.search(
+            only_first, now=NOW, max_stops=1
+        )
+        self.assertEqual(rejected[0].status, "no_results")
+        both = SearchCriteria(
+            origin="TPE",
+            destination="FUK",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            airlines=("CX", "NH"),
+        )
+        accepted = await provider.search(both, now=NOW, max_stops=1)
+        offer = accepted[0].offers[0]
+        self.assertEqual(offer.airline_code, "NH")
+        self.assertEqual(
+            offer.airline, "全日空航空（承攬：長榮航空、聯合航空）"
+        )
+
+        same_operator = make_raw_flight(
+            [
+                make_raw_segment(
+                    to_code="ICN",
+                    departure_time=(8, 30),
+                    arrival_time=(11, 30),
+                    duration=180,
+                    marketing=[("NH", "全日空航空")],
+                    operating=("BR", "長榮航空"),
+                ),
+                make_raw_segment(
+                    from_code="ICN",
+                    departure_time=(14, 0),
+                    arrival_time=(16, 0),
+                    duration=120,
+                    marketing=[("NH", "全日空航空")],
+                    operating=("BR", "長榮航空"),
+                ),
+            ],
+            type_code="multi",
+            airline_names=("長榮航空",),
+        )
+        deduped = make_detailed_provider(
+            make_detailed_html([(same_operator, 49000)])
+        )
+        accepted_dedup = await deduped.search(
+            only_first, now=NOW, max_stops=1
+        )
+        self.assertEqual(
+            accepted_dedup[0].offers[0].airline,
+            "全日空航空（承攬：長榮航空）",
+        )
+
+    async def test_AC5_marketing_and_operating_name_fallbacks(self) -> None:
+        no_segment_names = make_raw_flight(
+            [
+                make_raw_segment(
+                    marketing=[("NH", None)],
+                    operating=("BR", None),
+                )
+            ],
+            type_code="BR",
+            airline_names=(),
+        )
+        plan = SearchCriteria(
+            origin="TPE",
+            destination="FUK",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            airlines=("NH",),
+        )
+        with_metadata = make_detailed_provider(
+            make_detailed_html([(no_segment_names, 52000)])
+        )
+        offer = (
+            await with_metadata.search(plan, now=NOW)
+        )[0].offers[0]
+        self.assertEqual(offer.airline_code, "NH")
+        self.assertEqual(offer.airline, "全日空航空（承攬：長榮航空）")
+
+        without_metadata = make_detailed_provider(
+            make_detailed_html(
+                [(no_segment_names, 52000)], metadata_airlines=()
+            )
+        )
+        offer_codes = (
+            await without_metadata.search(plan, now=NOW)
+        )[0].offers[0]
+        self.assertEqual(offer_codes.airline_code, "NH")
+        self.assertEqual(offer_codes.airline, "NH（承攬：BR）")
+
+    async def test_AC4_AC5_same_segment_multiple_marketing_carriers(self) -> None:
+        multiple = make_raw_flight(
+            [
+                make_raw_segment(
+                    marketing=[
+                        ("NH", "全日空航空"),
+                        ("BR", "長榮航空"),
+                    ],
+                    operating=("BR", "長榮航空"),
+                )
+            ],
+            type_code="BR",
+            airline_names=("長榮航空",),
+        )
+        provider = make_detailed_provider(make_detailed_html([(multiple, 53000)]))
+        both_plan = SearchCriteria(
+            origin="TPE",
+            destination="FUK",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            airlines=("NH", "BR"),
+        )
+        accepted = await provider.search(both_plan, now=NOW)
+        self.assertEqual(accepted[0].status, "ok")
+        offer = accepted[0].offers[0]
+        self.assertEqual(offer.airline_code, "NH")
+        self.assertEqual(offer.airline, "全日空航空")
+
+        partial_plan = SearchCriteria(
+            origin="TPE",
+            destination="FUK",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            airlines=("NH",),
+        )
+        rejected = await provider.search(partial_plan, now=NOW)
+        self.assertEqual(rejected[0].status, "no_results")
+
+        malformed_segment = make_raw_segment(
+            marketing=[("NH", "全日空航空")],
+            operating=("BR", "長榮航空"),
+        )
+        malformed_segment[15] = [
+            ["NH", "5850", None, "全日空航空"],
+            ["X", "9999", None, "壞資料"],
+        ]
+        malformed = make_raw_flight(
+            [malformed_segment], type_code="BR", airline_names=("長榮航空",)
+        )
+        broken_provider = make_detailed_provider(
+            make_detailed_html([(malformed, 54000)])
+        )
+        self.assertEqual(
+            (await broken_provider.search(both_plan, now=NOW))[0].status,
+            "no_results",
+        )
+
+    async def test_AC4_AC5_malformed_operating_fails_closed_in_restricted_only(
+        self,
+    ) -> None:
+        missing_operating = make_raw_flight(
+            [
+                make_raw_segment(
+                    marketing=[("NH", "全日空航空")],
+                    operating=None,
+                )
+            ],
+            type_code="BR",
+            airline_names=("長榮航空",),
+        )
+        provider = make_detailed_provider(
+            make_detailed_html([(missing_operating, 55000)])
+        )
+        restricted = await provider.search(
+            SearchCriteria(
+                origin="TPE",
+                destination="FUK",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 13),
+                airlines=("NH",),
+            ),
+            now=NOW,
+        )
+        self.assertEqual(restricted[0].status, "no_results")
+        unrestricted = await provider.search(
+            UNRESTRICTED_CRITERIA, now=NOW
+        )
+        self.assertEqual(unrestricted[0].status, "ok")
+        self.assertEqual(
+            unrestricted[0].offers[0].airline_code, "BR"
+        )
+
+    async def test_AC5_shared_operator_dedupes_by_code_across_segments(self) -> None:
+        first = make_raw_segment(
+            to_code="ICN",
+            departure_time=(8, 30),
+            arrival_time=(11, 30),
+            duration=180,
+            marketing=[("NH", "全日空航空")],
+            operating=("BR", "長榮航空"),
+        )
+        second = make_raw_segment(
+            from_code="ICN",
+            departure_time=(14, 0),
+            arrival_time=(16, 0),
+            duration=120,
+            marketing=[("NH", "全日空航空")],
+            operating=("BR", None),
+        )
+        flight = make_raw_flight(
+            [first, second],
+            type_code="multi",
+            airline_names=("長榮航空",),
+        )
+        provider = make_detailed_provider(
+            make_detailed_html(
+                [(flight, 49000)],
+                metadata_airlines=(("NH", "全日空航空"),),
+            )
+        )
+        plan = SearchCriteria(
+            origin="TPE",
+            destination="FUK",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            airlines=("NH",),
+        )
+        offers = (await provider.search(plan, now=NOW, max_stops=1))[0].offers
+        self.assertEqual(len(offers), 1)
+        self.assertEqual(offers[0].airline_code, "NH")
+        self.assertEqual(offers[0].airline, "全日空航空（承攬：長榮航空）")
+
+    async def test_AC4_restricted_drop_logs_reason_for_allowlist_and_malformed(
+        self,
+    ) -> None:
+        plain_br = make_raw_flight(
+            [
+                make_raw_segment(
+                    marketing=None,
+                    operating=("BR", "長榮航空"),
+                )
+            ],
+            type_code="BR",
+            airline_names=("長榮航空",),
+        )
+        missing_operating = make_raw_flight(
+            [
+                make_raw_segment(
+                    marketing=[("NH", "全日空航空")],
+                    operating=None,
+                )
+            ],
+            type_code="BR",
+            airline_names=("長榮航空",),
+        )
+        provider = make_detailed_provider(
+            make_detailed_html([(plain_br, 52000), (missing_operating, 53000)])
+        )
+        plan = SearchCriteria(
+            origin="TPE",
+            destination="FUK",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            airlines=("NH",),
+        )
+        with self.assertLogs(
+            "travelbot.fast_flights_provider", level="WARNING"
+        ) as logs:
+            results = await provider.search(plan, now=NOW)
+        self.assertEqual(results[0].status, "no_results")
+        joined = "\n".join(logs.output)
+        self.assertIn("marketing carriers outside allowlist ['BR']", joined)
+        self.assertIn("unverifiable marketing/operating carrier data", joined)
+
+    async def test_AC4_unrestricted_display_stays_on_operating_carrier(self) -> None:
+        html = make_detailed_html(
+            [
+                (
+                    make_raw_flight(
+                        [
+                            make_raw_segment(
+                                marketing=[("NH", "全日空航空")],
+                                operating=("BR", "長榮航空"),
+                            )
+                        ],
+                        type_code="BR",
+                        airline_names=("長榮航空",),
+                    ),
+                    52596,
+                )
+            ]
+        )
+        provider = make_detailed_provider(html)
+        results = await provider.search(
+            UNRESTRICTED_CRITERIA, now=NOW
+        )
+        self.assertEqual(results[0].status, "ok")
+        self.assertEqual(results[0].offers[0].airline_code, "BR")
+        self.assertEqual(results[0].offers[0].airline, "長榮航空")
 
 
 if __name__ == "__main__":

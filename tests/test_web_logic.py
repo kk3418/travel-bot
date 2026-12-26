@@ -289,6 +289,10 @@ assert.strictEqual(
   L.offerAirlineLabel({airline:"", airline_code:"ZZ"}, []),
   "ZZ"
 );
+assert.strictEqual(
+  L.offerAirlineLabel({airline:"全日空航空（承攬：長榮航空）", airline_code:"NH"}, []),
+  "全日空航空（承攬：長榮航空）（NH）"
+);
 console.log("OK");
 """
         result = subprocess.run(

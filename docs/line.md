@@ -7,7 +7,7 @@
   1. **立即查詢**：message action，送出 `/result`。
   2. **設定**：URI action `https://`，開啟 `{PUBLIC_BASE_URL}/line/settings#token=<短效 token>`；每則訊息各自簽發一顆綁定該收件 LINE 使用者的新短效 token（10 分鐘、一次性）。
 - LINE quick reply 官方僅支援 iOS／Android，桌面版不顯示 quick reply；桌面版可手動輸入 `/help`，回覆的 Flex 訊息含「**開啟設定**」URI 按鈕（同樣帶新簽發短效 token）作為設定入口。`/help` 回覆本身仍附兩顆 quick reply（行動版）。
-- 歡迎訊息使用 LINE 專用文案（`LINE_WELCOME_MESSAGE_TEMPLATE`）：顯示該使用者當下有效航線（個人設定覆寫優先，未設定 fallback config，純讀不寫回）、`/result`、`/help`（桌面版取得設定頁連結）與下方「立即查詢」／「設定」按鈕說明；Telegram 使用歡迎訊息與 inline「開啟設定」按鈕（見 `telegram.md`）。
+- 歡迎訊息使用 LINE 專用文案（`LINE_WELCOME_MESSAGE_TEMPLATE`）：顯示該使用者當下有效航線（個人設定覆寫優先，未設定 fallback config，純讀不寫回）、支援的國家／地區（由目的地機場清單的 `country` 去重依序整理，16 個、不含台灣）、`/result`、`/help`（桌面版取得設定頁連結）與下方「立即查詢」／「設定」按鈕說明；Telegram 使用歡迎訊息（同樣含支援的國家／地區行）與 inline「開啟設定」按鈕（見 `telegram.md`）。
 - `/result` 行為：同日同有效條件已有快取時直接 reply 回傳（即使已達短時限流也照常回覆）；需要實際查 Google Flights 時先 reply「查詢中，完成後會再傳送結果。」，完成後以 push 送結果（失敗／無結果／額度用盡／限流也以 push）。若 provider 未設定、無有效出發日，或預檢額度已用盡／短時限流已達上限且無快取，直接 reply 對應狀態訊息，不發 ACK。每日額度與短時限流同時成立時，優先回額度用盡訊息。直飛查無結果時 fallback 第二次 provider 呼叫同樣各計 1 次額度與限流；第二次被擋時以 `quota_exhausted`／`rate_limited` 狀態訊息回報。
 - 無符合條件時排程不推播、`/result` 回「今日無符合條件的推播內容。」；部分項目查價失敗或無法解析時靜默略過、不顯示警告，仍顯示其他成功結果；全部查詢失敗時排程不推播、`/result` 回「查詢暫時無法完成，請稍後再試。」；額度用盡且無快取時回「查價額度已用盡，請明天再試。」；短時限流且無快取時回「查詢次數過多，請稍後再試。」。網頁查詢的 `no_results` 文案另見 `web-settings.md`（「查無符合條件的機票。」）。
 - 每日推播於每位開啟者自訂的本地 HH:MM 到點執行；同一分鐘到點且有效條件相同的使用者共用一次搜尋／結果訊息，不同條件各自搜尋；同日稍早同條件已有成功快取時直接重用、不呼叫 provider、不扣額度。某組失敗或額度用盡不影響其他組；個別使用者推播失敗不影響其他人，當天不重試失敗者；服務未在該分鐘運行、重啟或新開啟／改時間時當日時間已到或已過都**不補推**。

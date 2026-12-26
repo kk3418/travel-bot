@@ -38,7 +38,13 @@ from travelbot.bot.base import (
 from travelbot.bot.commands import parse_slash_command
 from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.bot.telegram import message_payloads
+from travelbot.bot.texts import (
+    LINE_HELP_MESSAGE,
+    SUPPORTED_COUNTRY_NAMES,
+    SUPPORTED_COUNTRIES_LINE,
+)
 from travelbot.criteria import SearchValidationError
+from travelbot.web_data import AIRPORT_CATALOG
 from travelbot.models import (
     SearchCriteria,
     SearchOutcome,
@@ -1801,6 +1807,36 @@ class DailyRunTests(ServiceTestsBase):
         )
         self.assertEqual(len(line.push_requests), 2)
         self.assertEqual(line.pushes, [])
+
+    async def test_AC3_follow_welcome_includes_supported_countries(self) -> None:
+        expected_names: list[str] = []
+        for airport in AIRPORT_CATALOG:
+            if airport["country"] not in expected_names:
+                expected_names.append(airport["country"])
+        self.assertEqual(SUPPORTED_COUNTRY_NAMES, tuple(expected_names))
+        expected_line = (
+            "支援的國家／地區：日本、韓國、香港、澳門、中國、泰國、越南、"
+            "新加坡、義大利、德國、法國、奧地利、捷克、英國、澳洲、美國"
+        )
+        self.assertEqual(SUPPORTED_COUNTRIES_LINE, expected_line)
+        self.assertNotIn("台灣", SUPPORTED_COUNTRIES_LINE)
+        self.assertNotIn("支援的國家／地區", LINE_HELP_MESSAGE)
+
+        service, provider, line = self.make_service(
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+        )
+        await service.handle_follow(ReplyTarget("follow-reply"))
+        text = line.reply_requests[0][1][0].text
+        self.assertIn(SUPPORTED_COUNTRIES_LINE, text)
+        self.assertIn("歡迎使用機票提醒 bot！", text)
+        self.assertIn("目前航線：TPE ⇄ FUK", text)
+        self.assertIn("可用方式：", text)
+        self.assertIn("/result", text)
+        self.assertIn("/help", text)
+        self.assertIn("立即查詢", text)
+        self.assertIn("設定", text)
+        self.assertEqual(provider.plans, [])
 
     async def test_follow_welcome_replies_with_current_route(self) -> None:
         service, provider, line = self.make_service(
