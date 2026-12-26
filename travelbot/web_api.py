@@ -11,6 +11,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from .bot.base import LINE_CHANNEL, TELEGRAM_CHANNEL, Recipient
+from .codes import NOTIFY_TIME_PATTERN
 from .config import Settings
 from .criteria import (
     SearchValidationError,
@@ -22,7 +23,7 @@ from .criteria import (
 from .models import UserSearchSettings
 from .serialization import serialize_outcome
 from .service import TravelBotService, notify_start_date
-from .store import NOTIFY_TIME_PATTERN, NotificationStore
+from .store import NotificationStore
 from .web_auth import LineWebAuth
 from .web_data import AIRLINE_CATALOG, AIRPORT_CATALOG
 

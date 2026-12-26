@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import sqlite3
 import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, Literal
 
+from .codes import (
+    AIRLINE_PATTERN as _AIRLINE_PATTERN,
+    AIRPORT_PATTERN as _AIRPORT_PATTERN,
+    DATE_PATTERN as _DATE_PATTERN,
+    NOTIFY_TIME_PATTERN,
+)
 from .models import UserNotifySettings, UserSearchSettings
 
 logger = logging.getLogger(__name__)
@@ -120,12 +125,6 @@ CREATE TABLE IF NOT EXISTS line_web_long_tokens (
 CREATE INDEX IF NOT EXISTS idx_line_web_long_tokens_expires
     ON line_web_long_tokens(expires_at_us);
 """
-_AIRPORT_PATTERN = re.compile(r"^[A-Z]{3}$")
-_AIRLINE_PATTERN = re.compile(r"^[A-Z0-9]{2}$")
-_DATE_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
-# Shared HH:MM validation (24-hour, strict two-digit) used by command
-# parsing, service-level checks and store persistence.
-NOTIFY_TIME_PATTERN = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
 _TELEGRAM_OFFSET_KEY = "offset"
 _LEGACY_IMPORT_KEY = "legacy_allowlist_imported"
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
