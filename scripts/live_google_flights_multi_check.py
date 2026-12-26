@@ -1,6 +1,6 @@
-"""Live fast-flights checks for local airline matching and shared flights.
+"""Live Google Flights checks for local airline matching and shared flights.
 
-Runs real Google Flights requests through FastFlightsProvider (no mocks) and
+Runs real Google Flights requests through GoogleFlightsProvider (no mocks) and
 inspects the parsed payload to verify:
 
 - queries never carry a Google airline filter (all results are fetched, then
@@ -20,7 +20,7 @@ is intentionally outside the unit test suite because it requires network
 access to Google Flights and can be rate-limited.
 
 Usage:
-    PYTHONPATH=. .venv/bin/python scripts/live_fast_flights_multi_check.py
+    PYTHONPATH=. .venv/bin/python scripts/live_google_flights_multi_check.py
 """
 
 from __future__ import annotations
@@ -31,14 +31,13 @@ from datetime import date, datetime
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
-from fast_flights.parser import ResultList
-from fast_flights.pb.flights_pb2 import Info
-
-from travelbot.fast_flights_provider import (
-    FastFlightsProvider,
-    _default_fetch_html,
-    parse_fast_flights,
+from travelbot.google_flights_provider import (
+    GoogleFlightsProvider,
+    ParsedResultList,
+    _default_fetch_page,
+    parse_google_flights_page,
 )
+from travelbot.google_flights_query import decode_query
 from travelbot.models import SearchCriteria
 
 NOW = datetime(2026, 12, 25, 17, 0, tzinfo=ZoneInfo("Asia/Taipei"))
@@ -331,7 +330,7 @@ def _check_marketing_items(
 
 
 def _check_rejected_items(
-    provider: FastFlightsProvider,
+    provider: GoogleFlightsProvider,
     parsed,
     *,
     query,
@@ -350,7 +349,7 @@ def _check_rejected_items(
         if details != "invalid" and _item_matches_allowlist(details, allowed):
             continue
         rejected_expected += 1
-        single = ResultList()
+        single = ParsedResultList()
         single.metadata = getattr(parsed, "metadata", None)
         single.append(item)
         offers = provider._parse_offers(
@@ -382,11 +381,9 @@ def _check_rejected_items(
 
 
 def _query_filter_problem(query) -> str | None:
-    info = Info.FromString(query.to_bytes())
-    for index, leg in enumerate(info.data):
-        if list(leg.airlines) or any(
-            field.number == 6 for field, _ in leg.ListFields()
-        ):
+    decoded = decode_query(query)
+    for index, leg in enumerate(decoded.legs):
+        if leg.airlines:
             return f"leg {index} still carries airline filter {list(leg.airlines)}"
     return None
 
@@ -396,16 +393,16 @@ async def run_cases() -> int:
 
     def capture_fetch(query):
         captured["query"] = query
-        return _default_fetch_html(query)
+        return _default_fetch_page(query, timeout_seconds=30.0)
 
-    def capture_parse(html):
-        parsed = parse_fast_flights(html)
+    def capture_parse(page):
+        parsed = parse_google_flights_page(page)
         captured["parsed"] = parsed
         return parsed
 
-    provider = FastFlightsProvider(
-        fetch_html=capture_fetch,
-        parse_html=capture_parse,
+    provider = GoogleFlightsProvider(
+        fetch_page=capture_fetch,
+        parse_page=capture_parse,
     )
     failures = 0
     try:
