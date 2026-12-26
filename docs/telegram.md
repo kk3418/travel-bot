@@ -18,7 +18,7 @@ Telegram 提供以下兩個 slash 指令，使用英文指令與繁體中文回�
 | 指令 | 行為 |
 | --- | --- |
 | `/result` | 立即查詢目前設定；參數多於 0 個回「請直接傳送「/result」執行立即查詢。」。查詢結果、ACK、push、快取、額度與限流流程與 LINE 相同。`/result@botname` 後綴在私人聊天亦會剝除辨識。 |
-| `/start` | 私人聊天首次或重複開啟 bot 的歡迎訊息：顯示該 chat 當下有效航線（個人設定覆寫優先、未設定 fallback config，純讀不寫回）、引導 `/result`，並附 inline URL 按鈕「**開啟設定**」與新短效 token（`{PUBLIC_BASE_URL}/line/settings#token=<短效 token>`，綁定 `telegram:<chat id>`、10 分鐘、一次性）。`/start@botname` 後綴亦接受。 |
+| `/start` | 私人聊天首次或重複開啟 bot 的歡迎訊息：顯示該 chat 當下有效航線（個人設定覆寫優先、未設定 fallback config，純讀不寫回）、支援的國家／地區（由目的地機場清單的 `country` 去重依序整理，16 個、不含台灣）、引導 `/result`，並附 inline URL 按鈕「**開啟設定**」與新短效 token（`{PUBLIC_BASE_URL}/line/settings#token=<短效 token>`，綁定 `telegram:<chat id>`、10 分鐘、一次性）。`/start@botname` 後綴亦接受。 |
 
 - 啟動 polling 時自動呼叫 `setMyCommands` 註冊 `start`、`result` 兩個指令（繁中描述；`start`「開始使用與查看指令說明」、`result`「立即查詢」）；失敗只記 warning、不影響 polling，下次成功時更新選單。
 - 按「開啟設定」按鈕會開啟與 LINE 相同的單頁設定網頁；短效 token 換發為 **24 小時（1 天）**有效、可重複使用的長效 token（有效期為簽發後 24 小時），網頁 API 以 token 綁定的 `telegram:<chat id>` 讀寫該聊天室的個人設定，不影響其他 Telegram／LINE 使用者。詳見 `web-settings.md`。

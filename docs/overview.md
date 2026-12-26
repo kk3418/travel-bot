@@ -18,7 +18,7 @@
 1. **criteria（`criteria.py`）**：合併個人設定與 config／當日動態預設，產生有效條件（目的地、出發日、回程日、航空公司限制清單；預設不限航空，只有勾選「僅限特定航空」才有非空限制清單）。
 2. **plan（`pricing.py`）**：驗證後交給 provider。
 3. **provider（`fast_flights_provider.py`）**：以 fast-flights 查 Google Flights 來回票價；先以去回程 `max_stops=0` 只查直飛（parser 只接受單段），重試延遲加入隨機 jitter（基準 × U(2/3, 4/3)），只降低固定節奏特徵，不保證避免驗證頁或限流。
-4. **outcome（`service.py`）**：依總價排序取最便宜前 20 筆；查價異常或無法解析的航班／日期靜默不顯示。第一次查詢若為 `no_results`（含限制航空公司後 0 筆）才再以去回程 `max_stops=1` 查一次；第二次結果一律標記 `stops=1`（轉機一次，可能去程或回程轉機）。第一次 `error` 不 fallback。預設不限航空時不帶航空公司 filter、接受所有結構合法行程（含 129 家對照表外航空公司與聯營行程）；限制模式下列表外或名稱無法對應 metadata 的行程略過，多家航空公司聯營（`type='multi'`）行程需 `item.airlines` 全部名稱都可對照 metadata 代碼且全部在清單內，主航空公司／代碼取第一家對應者。
+4. **outcome（`service.py`）**：依總價排序取最便宜前 20 筆；查價異常或無法解析的航班／日期靜默不顯示。第一次查詢若為 `no_results`（含限制航空公司後 0 筆）才再以去回程 `max_stops=1` 查一次；第二次結果一律標記 `stops=1`（轉機一次，可能去程或回程轉機）。第一次 `error` 不 fallback。預設不限航空時不帶航空公司 filter、接受所有結構合法行程（含 129 家對照表外航空公司與聯營行程）。限制模式（`airlines` 非空）以**行銷航空**比對：Google airline filter 以行銷航空為準，parser 從原始 Google 回應解析每段行銷班號（segment `[15]`；無 `[15]` 時行銷＝承攬）與承攬班號（segment `[22]`）；所有段行銷航空都在所選清單內才接受，承攬不代表清單要求、不因缺 metadata 而略過，只選承攬者不接受他航空行銷班號，任一段行銷／承攬無法辨識即 fail-closed 略過。共享班號（承攬不在該段行銷集合內）顯示「行銷名稱（承攬：共享段承攬名稱，依航段順序去重以「、」分隔）」，`airline_code` 為第一段第一個有效行銷代碼；無共享段與不限模式維持既有顯示。
 5. **compose（`bot/line.py`／`bot/telegram.py`／`web_api.py`）**：LINE 每則 Flex carousel 最多 5 筆、Telegram 每則訊息最多 5 筆，超過拆成多則，最多 4 則共 20 筆；`stops=1` 的 offer 在 LINE Flex bubble 顯示「轉機 1 次」小標籤、Telegram 標題加 `<code>轉機 1 次</code>`、設定頁結果卡片顯示「轉機 1 次」tag，`stops=0` 直飛不顯示；全部查詢失敗時 `/result` 回錯誤訊息、每日推播不送、API 回 `status=error`。設定網頁查詢直接回結構化 JSON（最多 20 筆），不送聊天訊息。
 
 轉機限制：第一次只查直飛，查無結果才 fallback 查最多 1 次轉機（去程與回程皆同）；fast-flights parser 的直接查詢只接受 1 段（只驗證去程 segments，回程依賴 Google 遵守 `max_stops=0`），轉機 fallback 以 1 或 2 段行程為支援範圍。
