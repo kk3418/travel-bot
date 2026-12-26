@@ -205,7 +205,7 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
         payload = settings.json()
         self.assertIsNone(payload["airlines"])
         airports = {entry["code"]: entry for entry in payload["airports"]}
-        self.assertEqual(len(airports), 177)
+        self.assertEqual(len(airports), 142)
         self.assertTrue(all(entry["country"].strip() for entry in airports.values()))
         self.assertEqual(airports["FUK"]["country"], "日本")
         self.assertEqual(airports["HKG"]["country"], "香港")
@@ -276,7 +276,7 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
         airports = {
             entry["code"]: entry for entry in settings.json()["airports"]
         }
-        self.assertEqual(len(airports), 177)
+        self.assertEqual(len(airports), 142)
         self.assertEqual(airports["FRA"]["country"], "德國")
         self.assertEqual(airports["CDG"]["country"], "法國")
         self.assertEqual(airports["LHR"]["country"], "英國")

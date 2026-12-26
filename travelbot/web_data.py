@@ -5,7 +5,9 @@ curated lists are maintained in the repository. Airport coverage targets
 major international airports in Japan, South Korea, Thailand, China
 (including Hong Kong and Macau), Singapore, Vietnam, Italy, Germany,
 France, Austria, Czech Republic, the United Kingdom, Australia and the
-United States. Airline coverage includes major full-service and notable
+United States. Asian destinations retain only airports with scheduled
+passenger flights to Taiwan (2026 winter schedule); the other countries
+keep their major international airports. Airline coverage includes major full-service and notable
 low-cost carriers in Asia (including the Middle East, Central Asia,
 Caucasus and Russia), Europe and North America.
 """
@@ -37,14 +39,11 @@ _AIRPORTS: tuple[tuple[str, str, str, str], ...] = (
     ("CJU", "濟州國際機場", "Jeju International Airport", "韓國"),
     ("TAE", "大邱國際機場", "Daegu International Airport", "韓國"),
     ("CJJ", "清州國際機場", "Cheongju International Airport", "韓國"),
-    ("YNY", "襄陽國際機場", "Yangyang International Airport", "韓國"),
-    ("MWX", "務安國際機場", "Muan International Airport", "韓國"),
     # Hong Kong / Macau
     ("HKG", "香港國際機場", "Hong Kong International Airport", "香港"),
     ("MFM", "澳門國際機場", "Macau International Airport", "澳門"),
     # China
     ("PEK", "北京首都國際機場", "Beijing Capital International Airport", "中國"),
-    ("PKX", "北京大興國際機場", "Beijing Daxing International Airport", "中國"),
     ("PVG", "上海浦東國際機場", "Shanghai Pudong International Airport", "中國"),
     ("SHA", "上海虹橋國際機場", "Shanghai Hongqiao International Airport", "中國"),
     ("CAN", "廣州白雲國際機場", "Guangzhou Baiyun International Airport", "中國"),
@@ -57,51 +56,19 @@ _AIRPORTS: tuple[tuple[str, str, str, str], ...] = (
     ("HGH", "杭州蕭山國際機場", "Hangzhou Xiaoshan International Airport", "中國"),
     ("NKG", "南京祿口國際機場", "Nanjing Lukou International Airport", "中國"),
     ("WUH", "武漢天河國際機場", "Wuhan Tianhe International Airport", "中國"),
-    ("CSX", "長沙黃花國際機場", "Changsha Huanghua International Airport", "中國"),
     ("TAO", "青島膠東國際機場", "Qingdao Jiaodong International Airport", "中國"),
-    ("TSN", "天津濱海國際機場", "Tianjin Binhai International Airport", "中國"),
-    ("DLC", "大連周水子國際機場", "Dalian Zhoushuizi International Airport", "中國"),
-    ("SHE", "瀋陽桃仙國際機場", "Shenyang Taoxian International Airport", "中國"),
-    ("HRB", "哈爾濱太平國際機場", "Harbin Taiping International Airport", "中國"),
     ("CGO", "鄭州新鄭國際機場", "Zhengzhou Xinzheng International Airport", "中國"),
-    ("XIY", "西安咸陽國際機場", "Xi'an Xianyang International Airport", "中國"),
-    ("KMG", "昆明長水國際機場", "Kunming Changshui International Airport", "中國"),
-    ("HAK", "海口美蘭國際機場", "Haikou Meilan International Airport", "中國"),
-    ("SYX", "三亞鳳凰國際機場", "Sanya Phoenix International Airport", "中國"),
-    ("URC", "烏魯木齊地窩堡國際機場", "Urumqi Diwopu International Airport", "中國"),
-    ("LXA", "拉薩貢嘎國際機場", "Lhasa Gonggar Airport", "中國"),
-    ("NNG", "南寧吳圩國際機場", "Nanning Wuxu International Airport", "中國"),
-    ("KWL", "桂林兩江國際機場", "Guilin Liangjiang International Airport", "中國"),
-    ("HET", "呼和浩特白塔國際機場", "Hohhot Baita International Airport", "中國"),
-    ("LHW", "蘭州中川國際機場", "Lanzhou Zhongchuan International Airport", "中國"),
-    ("INC", "銀川河東國際機場", "Yinchuan Hedong International Airport", "中國"),
-    ("XNN", "西寧曹家堡國際機場", "Xining Caojiabao International Airport", "中國"),
-    ("TNA", "濟南遙牆國際機場", "Jinan Yaoqiang International Airport", "中國"),
-    ("HFE", "合肥新橋國際機場", "Hefei Xinqiao International Airport", "中國"),
-    ("KHN", "南昌昌北國際機場", "Nanchang Changbei International Airport", "中國"),
     ("NGB", "寧波櫟社國際機場", "Ningbo Lishe International Airport", "中國"),
-    ("WNZ", "溫州龍灣國際機場", "Wenzhou Longwan International Airport", "中國"),
-    ("JJN", "泉州晉江國際機場", "Quanzhou Jinjiang International Airport", "中國"),
-    ("SWA", "揭陽潮汕國際機場", "Jieyang Chaoshan International Airport", "中國"),
-    ("ZUH", "珠海金灣機場", "Zhuhai Jinwan Airport", "中國"),
     # Thailand
     ("BKK", "曼谷素萬那普機場", "Suvarnabhumi Airport", "泰國"),
     ("DMK", "曼谷廊曼國際機場", "Don Mueang International Airport", "泰國"),
     ("HKT", "普吉國際機場", "Phuket International Airport", "泰國"),
     ("CNX", "清邁國際機場", "Chiang Mai International Airport", "泰國"),
-    ("USM", "蘇梅國際機場", "Samui International Airport", "泰國"),
-    ("CEI", "清萊國際機場", "Chiang Rai International Airport", "泰國"),
-    ("KBV", "甲米國際機場", "Krabi International Airport", "泰國"),
-    ("HDY", "合艾國際機場", "Hat Yai International Airport", "泰國"),
     # Vietnam
     ("SGN", "胡志明市新山一國際機場", "Tan Son Nhat International Airport", "越南"),
     ("HAN", "河內內排國際機場", "Noi Bai International Airport", "越南"),
     ("DAD", "峴港國際機場", "Da Nang International Airport", "越南"),
     ("PQC", "富國國際機場", "Phu Quoc International Airport", "越南"),
-    ("CXR", "金蘭國際機場", "Cam Ranh International Airport", "越南"),
-    ("DLI", "大叻蓮姜機場", "Da Lat Lien Khuong Airport", "越南"),
-    ("HPH", "海防吉碑國際機場", "Cat Bi International Airport", "越南"),
-    ("HUI", "順化富牌國際機場", "Phu Bai International Airport", "越南"),
     # Singapore
     ("SIN", "新加坡樟宜機場", "Changi Airport", "新加坡"),
     # Italy
