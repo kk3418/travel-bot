@@ -64,8 +64,6 @@ def make_inbound_event(
     text: str = "",
     *,
     kind: str = "message",
-    postback_data: str = "",
-    postback_date: date | None = None,
 ) -> InboundEvent:
     target_key = user_id if channel == TELEGRAM_CHANNEL else f"reply-{user_id}"
     return InboundEvent(
@@ -73,8 +71,6 @@ def make_inbound_event(
         target=ReplyTarget(target_key, channel=channel),
         kind=kind,
         text=text,
-        postback_data=postback_data,
-        postback_date=postback_date,
     )
 
 

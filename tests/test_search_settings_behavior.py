@@ -424,8 +424,6 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 target=ReplyTarget("456", channel=TELEGRAM_CHANNEL),
                 kind="callback",
                 callback_query_id="cb-old",
-                callback_message_id=50,
-                callback_data="tgd:d:2027-02-08",
             )
         )
         self.assertEqual(telegram.callback_answers, ["cb-old"])

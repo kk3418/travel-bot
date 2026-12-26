@@ -606,8 +606,6 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
             target=ReplyTarget(chat_id, channel=TELEGRAM_CHANNEL),
             kind="callback",
             callback_query_id="cb-old",
-            callback_message_id=50,
-            callback_data="tgd:d:2027-02-08",
         )
 
     def _line_event(self, text: str = "", *, kind: str = "message", user_id: str = "U-1") -> InboundEvent:
@@ -1219,8 +1217,6 @@ class TelegramNormalizeTests(unittest.TestCase):
         self.assertEqual(event.target.channel, TELEGRAM_CHANNEL)
         self.assertEqual(event.target.key, "123")
         self.assertEqual(event.callback_query_id, "cb-1")
-        self.assertEqual(event.callback_message_id, 50)
-        self.assertEqual(event.callback_data, "tgd:d:2027-02-08")
 
     def test_AC5_malformed_or_non_private_callback_queries_are_ignored(self) -> None:
         def valid() -> dict:
@@ -1676,8 +1672,6 @@ class TelegramPollerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([event.kind for event in service.events], ["message", "callback"])
             callback_event = service.events[1]
             self.assertEqual(callback_event.callback_query_id, "cb-1")
-            self.assertEqual(callback_event.callback_message_id, 50)
-            self.assertEqual(callback_event.callback_data, "tgd:d:2027-02-08")
             self.assertEqual(callback_event.recipient, Recipient(TELEGRAM_CHANNEL, "123"))
             self.assertEqual(client.set_my_commands_calls, 1)
             self.assertEqual(client.delete_my_commands_calls, 0)

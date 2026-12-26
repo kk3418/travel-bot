@@ -359,8 +359,6 @@ def _line_event_to_inbound(
 
     event_id = event.get("webhookEventId")
     message_text = ""
-    postback_data = ""
-    postback_date: date | None = None
     if event_type == "message":
         message = event.get("message")
         if not isinstance(message, dict) or message.get("type") != "text":
@@ -383,12 +381,11 @@ def _line_event_to_inbound(
         if not isinstance(raw_date, str):
             return None
         try:
-            postback_date = parse_date_value(raw_date, field="date")
+            parse_date_value(raw_date, field="date")
         except SearchValidationError:
             return None
         if not isinstance(event_id, str) or not event_id:
             return None
-        postback_data = data
 
     reply_token = event.get("replyToken")
     has_reply_token = isinstance(reply_token, str) and bool(reply_token)
@@ -420,13 +417,7 @@ def _line_event_to_inbound(
         return InboundEvent(recipient=recipient, target=None, kind="unfollow")
     assert target is not None
     if event_type == "postback":
-        return InboundEvent(
-            recipient=recipient,
-            target=target,
-            kind="postback",
-            postback_data=postback_data,
-            postback_date=postback_date,
-        )
+        return InboundEvent(recipient=recipient, target=target, kind="postback")
     return InboundEvent(
         recipient=recipient, target=target, kind="message", text=message_text
     )
