@@ -203,7 +203,7 @@ def make_offer(
     duration_minutes: int = 210,
     total_price_twd: int = 16780,
     booking_url: str = "https://www.google.com/travel/flights/search?tfs=test",
-    source: str = "Google Flights（fast-flights）",
+    source: str = "Google Flights",
     queried_at: datetime | None = None,
     stops: int = 0,
     airline_tag: str = "",

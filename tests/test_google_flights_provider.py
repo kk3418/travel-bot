@@ -1,30 +1,32 @@
-"""Unit tests for the fast-flights provider adapter."""
+"""Unit tests for the Google Flights provider adapter."""
 
 from __future__ import annotations
 
 import json
+import time as time_module
 import unittest
+import urllib.parse
 from datetime import date, time
 from unittest.mock import patch
 
-from fast_flights.model import (
-    Airline,
-    Airport,
-    CarbonEmission,
-    Flights,
-    JsMetadata,
-    SimpleDatetime,
-    SingleFlight,
-)
-from fast_flights.parser import ResultList
-from fast_flights.pb.flights_pb2 import Info, Passenger, Seat
-
 from tests.helpers import NOW
-from travelbot.fast_flights_provider import (
-    FastFlightsProvider,
+from travelbot.google_flights_provider import (
+    GoogleFlightsPage,
+    GoogleFlightsProvider,
+    GoogleFlightsSourceError,
+    ParsedAirline,
+    ParsedAirport,
+    ParsedDatetime,
+    ParsedFlight,
+    ParsedMetadata,
+    ParsedResultList,
+    ParsedSegment,
+    _build_rpc_inner,
+    _default_fetch_page,
     build_query,
-    parse_fast_flights,
+    parse_google_flights_page,
 )
+from travelbot.google_flights_query import decode_query, decode_tfs
 from travelbot.models import SearchCriteria
 
 CRITERIA = SearchCriteria(
@@ -51,46 +53,44 @@ def make_flights(
     departure_date: tuple[int, int, int] = (2027, 2, 8),
     departure_time: tuple[int | None, ...] = (8, 30),
     arrival_time: tuple[int | None, ...] = (12, 0),
-    airlines: list[str] | None = None,
+    airlines: object = None,
     from_code: str = "TPE",
     to_code: str = "FUK",
-) -> Flights:
-    return Flights(
+) -> ParsedFlight:
+    return ParsedFlight(
         type=code,
         price=price,
         airlines=airlines if airlines is not None else [name],
         flights=[
-            SingleFlight(
-                from_airport=Airport(code=from_code, name=from_code),
-                to_airport=Airport(code=to_code, name=to_code),
-                departure=SimpleDatetime(
+            ParsedSegment(
+                from_airport=ParsedAirport(code=from_code, name=from_code),
+                to_airport=ParsedAirport(code=to_code, name=to_code),
+                departure=ParsedDatetime(
                     date=departure_date, time=departure_time
                 ),
-                arrival=SimpleDatetime(
+                arrival=ParsedDatetime(
                     date=departure_date, time=arrival_time
                 ),
                 duration=210,
                 plane_type="A320",
             )
         ],
-        carbon=CarbonEmission(typical_on_route=100, emission=100),
     )
 
 
 def make_result_list(
-    flights: list[Flights],
+    flights: list[ParsedFlight],
     *,
     airlines: list[tuple[str, str]] | None = None,
-) -> ResultList:
-    result = ResultList()
+) -> ParsedResultList:
+    result = ParsedResultList()
     metadata = airlines or [
         ("IT", "台灣虎航"),
         ("CI", "中華航空"),
         ("BR", "長榮航空"),
     ]
-    result.metadata = JsMetadata(
-        alliances=[],
-        airlines=[Airline(code=code, name=name) for code, name in metadata],
+    result.metadata = ParsedMetadata(
+        airlines=[ParsedAirline(code=code, name=name) for code, name in metadata],
     )
     result.extend(flights)
     return result
@@ -173,53 +173,206 @@ def make_detailed_html(
     )
 
 
-def make_detailed_provider(html: str) -> FastFlightsProvider:
-    return FastFlightsProvider(
-        fetch_html=lambda _: html,
+def make_detailed_provider(html: str) -> GoogleFlightsProvider:
+    return GoogleFlightsProvider(
+        fetch_page=lambda _: GoogleFlightsPage(html=html),
         request_interval_seconds=0,
         retry_delay_seconds=0,
     )
 
 
-class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
+ERROR_FRAME = object()
+
+
+def make_payload(
+    *,
+    payload2: list[tuple[list[object], int | None]] | None = None,
+    payload3: list[tuple[list[object], int | None]] | None = None,
+    metadata_airlines: tuple[tuple[str, str], ...] = (),
+    include_alliance_group: bool = False,
+) -> list[object]:
+    payload: list[object] = [None] * 8
+
+    def section(items: list[tuple[list[object], int | None]]) -> list[object]:
+        return [
+            [
+                [flight, [[None, price]] if price is not None else []]
+                for flight, price in items
+            ],
+            len(items),
+            False,
+            False,
+            [1],
+        ]
+
+    if payload2 is not None:
+        payload[2] = section(payload2)
+    if payload3 is not None:
+        payload[3] = section(payload3)
+    groups: list[object] = []
+    if include_alliance_group:
+        groups.append([["ONEWORLD", "Oneworld"]])
+    groups.append([[code, name] for code, name in metadata_airlines])
+    payload[7] = [None, groups]
+    return payload
+
+
+def make_rpc_response(
+    payloads: list[object],
+    *,
+    length_prefixes: bool = True,
+    include_end: bool = True,
+) -> str:
+    frames: list[list[object]] = []
+    for payload in payloads:
+        if payload is ERROR_FRAME:
+            frames.append(
+                [
+                    [
+                        "wrb.fr",
+                        None,
+                        None,
+                        None,
+                        None,
+                        [
+                            13,
+                            None,
+                            [
+                                [
+                                    "type.googleapis.com/travel.frontend.flights.ErrorResponse",
+                                    [],
+                                ]
+                            ],
+                        ],
+                    ]
+                ]
+            )
+            continue
+        payload_text = (
+            payload
+            if isinstance(payload, str)
+            else json.dumps(payload, ensure_ascii=False)
+        )
+        frames.append([["wrb.fr", None, payload_text, None, None, None]])
+    if include_end:
+        frames.append([["e", 4, None, None, 0]])
+    pieces = [")]}'\n\n"]
+    for frame in frames:
+        line = json.dumps(frame, ensure_ascii=False)
+        if length_prefixes:
+            pieces.append(f"{len(line)}\n{line}\n")
+        else:
+            pieces.append(line + "\n")
+    return "".join(pieces)
+
+
+def make_payload_html(payload: object) -> str:
+    return (
+        '<html><body><script class="ds:1">data:'
+        + json.dumps(payload, ensure_ascii=False)
+        + ", x</script></body></html>"
+    )
+
+
+def make_no_results_html(
+    metadata_airlines: tuple[tuple[str, str], ...] = DEFAULT_METADATA_AIRLINES,
+) -> str:
+    payload: list[object] = [None] * 8
+    payload[3] = None
+    payload[7] = [
+        None,
+        [[], [[code, name] for code, name in metadata_airlines]],
+    ]
+    return make_payload_html(payload)
+
+
+class FakePrimpResponse:
+    def __init__(self, status_code: int = 200, text: str = "") -> None:
+        self.status_code = status_code
+        self.text = text
+
+
+class FakePrimpClient:
+    def __init__(
+        self,
+        *,
+        get_response: object,
+        post_response: object = None,
+    ) -> None:
+        self.get_response = get_response
+        self.post_response = post_response
+        self.calls: list[tuple[str, str, dict[str, object]]] = []
+
+    def get(self, url: str, **kwargs: object) -> FakePrimpResponse:
+        self.calls.append(("GET", url, kwargs))
+        if isinstance(self.get_response, Exception):
+            raise self.get_response
+        assert isinstance(self.get_response, FakePrimpResponse)
+        return self.get_response
+
+    def post(self, url: str, **kwargs: object) -> FakePrimpResponse:
+        self.calls.append(("POST", url, kwargs))
+        if isinstance(self.post_response, Exception):
+            raise self.post_response
+        assert isinstance(self.post_response, FakePrimpResponse)
+        return self.post_response
+
+
+LIVE_LIKE_HTML = (
+    "<html><head><script>window.WIZ_global_data = "
+    '{"FdrFJe":"-2246684446208165502","cfb2h":"bl_test"};</script>'
+    '<script class="ds:1">data:[], x</script></head></html>'
+)
+
+
+class GoogleFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
     async def test_build_query_has_two_legs_without_airline_filter(self) -> None:
         query = build_query(CRITERIA, date(2027, 2, 8), date(2027, 2, 13))
-        info = Info.FromString(query.to_bytes())
+        info = decode_query(query)
         self.assertEqual(info.trip, 1)
-        self.assertEqual(info.seat, Seat.ECONOMY)
-        self.assertEqual(list(info.passengers), [Passenger.ADULT])
-        self.assertEqual(len(info.data), 2)
-        outbound, inbound = info.data
+        self.assertEqual(info.seat, 1)
+        self.assertEqual(info.passengers, (1,))
+        self.assertEqual(len(info.legs), 2)
+        outbound, inbound = info.legs
         self.assertEqual(outbound.date, "2027-02-08")
-        self.assertEqual(outbound.from_airport.airport, "TPE")
-        self.assertEqual(outbound.to_airport.airport, "FUK")
-        self.assertTrue(outbound.HasField("max_stops"))
+        self.assertEqual(outbound.from_airport, "TPE")
+        self.assertEqual(outbound.to_airport, "FUK")
+        self.assertIsNotNone(outbound.max_stops)
         self.assertEqual(outbound.max_stops, 0)
-        self.assertEqual(list(outbound.airlines), [])
-        outbound_fields = [field.number for field, _ in outbound.ListFields()]
-        self.assertNotIn(6, outbound_fields)
+        self.assertEqual(outbound.airlines, ())
         self.assertEqual(inbound.date, "2027-02-13")
-        self.assertEqual(inbound.from_airport.airport, "FUK")
-        self.assertEqual(inbound.to_airport.airport, "TPE")
-        self.assertTrue(inbound.HasField("max_stops"))
+        self.assertEqual(inbound.from_airport, "FUK")
+        self.assertEqual(inbound.to_airport, "TPE")
+        self.assertIsNotNone(inbound.max_stops)
         self.assertEqual(inbound.max_stops, 0)
-        self.assertEqual(list(inbound.airlines), [])
-        inbound_fields = [field.number for field, _ in inbound.ListFields()]
-        self.assertNotIn(6, inbound_fields)
+        self.assertEqual(inbound.airlines, ())
         self.assertIn("hl=zh-TW", query.url())
         self.assertIn("curr=TWD", query.url())
         self.assertIn("tfs=", query.url())
+        self.assertEqual(decode_tfs(query.params()["tfs"]), info)
+        self.assertEqual(
+            query.params()["tfs"],
+            "GhwSCjIwMjctMDItMDgoAGoFEgNUUEVyBRIDRlVLGhwSCjIwMjctMDItMTMoAGoFEgNGVUtyBRIDVFBFQgEBSAGYAQE=",
+        )
 
     def test_AC4_build_query_one_stop_applies_to_both_legs(self) -> None:
         query = build_query(
             CRITERIA, date(2027, 2, 8), date(2027, 2, 13), max_stops=1
         )
-        info = Info.FromString(query.to_bytes())
-        outbound, inbound = info.data
-        self.assertTrue(outbound.HasField("max_stops"))
-        self.assertTrue(inbound.HasField("max_stops"))
+        info = decode_query(query)
+        self.assertEqual(info.trip, 1)
+        self.assertEqual(info.seat, 1)
+        self.assertEqual(info.passengers, (1,))
+        self.assertEqual(len(info.legs), 2)
+        outbound, inbound = info.legs
+        self.assertIsNotNone(outbound.max_stops)
+        self.assertIsNotNone(inbound.max_stops)
         self.assertEqual(outbound.max_stops, 1)
         self.assertEqual(inbound.max_stops, 1)
+        self.assertEqual(
+            query.params()["tfs"],
+            "GhwSCjIwMjctMDItMDgoAWoFEgNUUEVyBRIDRlVLGhwSCjIwMjctMDItMTMoAWoFEgNGVUtyBRIDVFBFQgEBSAGYAQE=",
+        )
         with self.assertRaises(ValueError):
             build_query(
                 CRITERIA, date(2027, 2, 8), date(2027, 2, 13), max_stops=2
@@ -236,23 +389,23 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         query = build_query(
             plan, date(2027, 2, 8), plan.date_end
         )
-        info = Info.FromString(query.to_bytes())
+        info = decode_query(query)
         self.assertEqual(info.trip, 1)
-        outbound, inbound = info.data
-        self.assertEqual(outbound.from_airport.airport, "TPE")
-        self.assertEqual(outbound.to_airport.airport, "KIX")
+        outbound, inbound = info.legs
+        self.assertEqual(outbound.from_airport, "TPE")
+        self.assertEqual(outbound.to_airport, "KIX")
         self.assertEqual(inbound.date, "2027-02-15")
-        self.assertEqual(inbound.from_airport.airport, "KIX")
-        self.assertEqual(inbound.to_airport.airport, "TPE")
-        self.assertEqual(list(outbound.airlines), [])
-        self.assertEqual(list(inbound.airlines), [])
+        self.assertEqual(inbound.from_airport, "KIX")
+        self.assertEqual(inbound.to_airport, "TPE")
+        self.assertEqual(outbound.airlines, ())
+        self.assertEqual(inbound.airlines, ())
         self.assertEqual(outbound.max_stops, 0)
         self.assertEqual(inbound.max_stops, 0)
 
     async def test_search_returns_filtered_offer_with_return_date(self) -> None:
-        provider = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=lambda _: make_result_list([make_flights()]),
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: make_result_list([make_flights()]),
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
@@ -267,7 +420,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(offer.airline_code, "IT")
         self.assertEqual(offer.total_price_twd, 16780)
         self.assertEqual(offer.return_date, date(2027, 2, 13))
-        self.assertEqual(offer.source, "Google Flights（fast-flights）")
+        self.assertEqual(offer.source, "Google Flights")
         self.assertEqual(offer.stops, 0)
         self.assertTrue(offer.booking_url.startswith("https://www.google.com/"))
         self.assertEqual(offer.queried_at, NOW)
@@ -281,9 +434,9 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
                 )
             ]
         )
-        provider = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=lambda _: parsed,
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: parsed,
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
@@ -305,9 +458,9 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ]
         )
-        provider = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=lambda _: parsed,
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: parsed,
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
@@ -326,9 +479,9 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
                 )
             ]
         )
-        provider = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=lambda _: parsed,
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: parsed,
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
@@ -351,9 +504,9 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
                 )
             ]
         )
-        provider = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=lambda _: parsed,
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: parsed,
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
@@ -377,9 +530,9 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
                 )
             ]
         )
-        provider = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=lambda _: parsed,
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: parsed,
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
@@ -408,9 +561,9 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             ],
             airlines=[("CI", "中華航空"), ("DE", "神鷹航空")],
         )
-        provider = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=lambda _: parsed,
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: parsed,
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
@@ -448,9 +601,9 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             ],
             airlines=[("CX", "國泰航空"), ("AF", "法國航空")],
         )
-        provider = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=lambda _: parsed,
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: parsed,
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
@@ -479,9 +632,9 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
                         )
                     ]
                 )
-                provider = FastFlightsProvider(
-                    fetch_html=lambda _: FAKE_HTML,
-                    parse_html=lambda _: parsed,
+                provider = GoogleFlightsProvider(
+                    fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+                    parse_page=lambda _: parsed,
                     request_interval_seconds=0,
                     retry_delay_seconds=0,
                 )
@@ -494,9 +647,9 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_search_deduplicates_identical_offers(self) -> None:
         parsed = make_result_list([make_flights(), make_flights()])
-        provider = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=lambda _: parsed,
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: parsed,
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
@@ -504,44 +657,45 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(results[0].offers), 1)
 
     async def test_empty_or_missing_metadata_is_no_results(self) -> None:
-        provider = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=lambda _: ResultList(),
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: ParsedResultList(),
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
         results = await provider.search(CRITERIA, now=NOW)
         self.assertEqual(results[0].status, "no_results")
 
-    async def test_parser_type_error_is_no_results_without_retry(self) -> None:
+    async def test_parser_error_retries_then_reports_error(self) -> None:
         calls = 0
 
-        def parse(_: str) -> ResultList:
+        def parse(_: GoogleFlightsPage) -> ParsedResultList:
             nonlocal calls
             calls += 1
             raise TypeError("'NoneType' object is not subscriptable")
 
-        provider = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=parse,
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=parse,
             request_interval_seconds=0,
             retry_delay_seconds=0,
+            max_attempts=2,
         )
         results = await provider.search(CRITERIA, now=NOW)
-        self.assertEqual(results[0].status, "no_results")
-        self.assertEqual(calls, 1)
+        self.assertEqual(results[0].status, "error")
+        self.assertEqual(calls, 2)
 
     async def test_challenge_page_retries_then_reports_error(self) -> None:
         calls = 0
 
-        def fetch(_: object) -> str:
+        def fetch(_: object) -> GoogleFlightsPage:
             nonlocal calls
             calls += 1
-            return "<html><title>Verifying...</title></html>"
+            return GoogleFlightsPage(html="<html><title>Verifying...</title></html>")
 
-        provider = FastFlightsProvider(
-            fetch_html=fetch,
-            parse_html=lambda _: self.fail("parse should not run"),
+        provider = GoogleFlightsProvider(
+            fetch_page=fetch,
+            parse_page=lambda _: self.fail("parse should not run"),
             request_interval_seconds=0,
             retry_delay_seconds=0,
             max_attempts=2,
@@ -553,16 +707,16 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
     async def test_transient_error_retries_and_succeeds(self) -> None:
         calls = 0
 
-        def fetch(_: object) -> str:
+        def fetch(_: object) -> GoogleFlightsPage:
             nonlocal calls
             calls += 1
             if calls == 1:
                 raise RuntimeError("temporary network error")
-            return FAKE_HTML
+            return GoogleFlightsPage(html=FAKE_HTML)
 
-        provider = FastFlightsProvider(
-            fetch_html=fetch,
-            parse_html=lambda _: make_result_list([make_flights()]),
+        provider = GoogleFlightsProvider(
+            fetch_page=fetch,
+            parse_page=lambda _: make_result_list([make_flights()]),
             request_interval_seconds=0,
             retry_delay_seconds=0,
             max_attempts=2,
@@ -574,28 +728,28 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
     async def test_jitter_applies_to_retry_delay(self) -> None:
         calls = 0
 
-        def fetch(_: object) -> str:
+        def fetch(_: object) -> GoogleFlightsPage:
             nonlocal calls
             calls += 1
             if calls == 1:
                 raise RuntimeError("temporary network error")
-            return FAKE_HTML
+            return GoogleFlightsPage(html=FAKE_HTML)
 
         sleeps: list[float] = []
 
         async def fake_sleep(seconds: float) -> None:
             sleeps.append(seconds)
 
-        provider = FastFlightsProvider(
-            fetch_html=fetch,
-            parse_html=lambda _: make_result_list([]),
+        provider = GoogleFlightsProvider(
+            fetch_page=fetch,
+            parse_page=lambda _: make_result_list([]),
             request_interval_seconds=1.5,
             retry_delay_seconds=2.0,
             max_attempts=2,
             jitter_factor=lambda: 2.0 / 3.0,
         )
         with patch(
-            "travelbot.fast_flights_provider.asyncio.sleep", side_effect=fake_sleep
+            "travelbot.google_flights_provider.asyncio.sleep", side_effect=fake_sleep
         ):
             results = await provider.search(CRITERIA, now=NOW)
 
@@ -614,21 +768,21 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         async def fail_sleep(_: float) -> None:
             self.fail("sleep should not be called for zero bases")
 
-        provider = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=lambda _: make_result_list([]),
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: make_result_list([]),
             request_interval_seconds=0,
             retry_delay_seconds=0,
             jitter_factor=factor,
         )
         with patch(
-            "travelbot.fast_flights_provider.asyncio.sleep", side_effect=fail_sleep
+            "travelbot.google_flights_provider.asyncio.sleep", side_effect=fail_sleep
         ):
             await provider.search(CRITERIA, now=NOW)
         self.assertEqual(draws, 0)
 
     def test_default_jitter_stays_within_expected_bounds(self) -> None:
-        provider = FastFlightsProvider()
+        provider = GoogleFlightsProvider()
         self.assertEqual(provider._wait_seconds(0), 0.0)
         interval_values = [provider._wait_seconds(1.5) for _ in range(50)]
         retry_values = [provider._wait_seconds(2.0) for _ in range(50)]
@@ -645,37 +799,36 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_one_stop_itinerary_is_accepted_with_total_duration(self) -> None:
         segments = [
-            SingleFlight(
-                from_airport=Airport(code="TPE", name="TPE"),
-                to_airport=Airport(code="ICN", name="ICN"),
-                departure=SimpleDatetime(
+            ParsedSegment(
+                from_airport=ParsedAirport(code="TPE", name="TPE"),
+                to_airport=ParsedAirport(code="ICN", name="ICN"),
+                departure=ParsedDatetime(
                     date=(2027, 2, 8), time=(8, 0)
                 ),
-                arrival=SimpleDatetime(
+                arrival=ParsedDatetime(
                     date=(2027, 2, 8), time=(11, 35)
                 ),
                 duration=155,
                 plane_type="A320",
             ),
-            SingleFlight(
-                from_airport=Airport(code="ICN", name="ICN"),
-                to_airport=Airport(code="FUK", name="FUK"),
-                departure=SimpleDatetime(
+            ParsedSegment(
+                from_airport=ParsedAirport(code="ICN", name="ICN"),
+                to_airport=ParsedAirport(code="FUK", name="FUK"),
+                departure=ParsedDatetime(
                     date=(2027, 2, 8), time=(14, 0)
                 ),
-                arrival=SimpleDatetime(
+                arrival=ParsedDatetime(
                     date=(2027, 2, 8), time=(16, 30)
                 ),
                 duration=150,
                 plane_type="A320",
             ),
         ]
-        itinerary = Flights(
+        itinerary = ParsedFlight(
             type="LJ",
             price=12345,
             airlines=["Jin Air"],
             flights=segments,
-            carbon=CarbonEmission(typical_on_route=100, emission=100),
         )
         parsed = make_result_list(
             [itinerary],
@@ -688,9 +841,9 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             date_end=date(2027, 2, 13),
             airlines=("LJ",),
         )
-        provider = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=lambda _: parsed,
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: parsed,
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
@@ -707,41 +860,40 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_two_stop_itinerary_is_dropped(self) -> None:
         segments = [
-            SingleFlight(
-                from_airport=Airport(code="TPE", name="TPE"),
-                to_airport=Airport(code="ICN", name="ICN"),
-                departure=SimpleDatetime(date=(2027, 2, 8), time=(8, 0)),
-                arrival=SimpleDatetime(date=(2027, 2, 8), time=(9, 0)),
+            ParsedSegment(
+                from_airport=ParsedAirport(code="TPE", name="TPE"),
+                to_airport=ParsedAirport(code="ICN", name="ICN"),
+                departure=ParsedDatetime(date=(2027, 2, 8), time=(8, 0)),
+                arrival=ParsedDatetime(date=(2027, 2, 8), time=(9, 0)),
                 duration=60,
                 plane_type="A320",
             ),
-            SingleFlight(
-                from_airport=Airport(code="ICN", name="ICN"),
-                to_airport=Airport(code="KIX", name="KIX"),
-                departure=SimpleDatetime(date=(2027, 2, 8), time=(10, 0)),
-                arrival=SimpleDatetime(date=(2027, 2, 8), time=(11, 0)),
+            ParsedSegment(
+                from_airport=ParsedAirport(code="ICN", name="ICN"),
+                to_airport=ParsedAirport(code="KIX", name="KIX"),
+                departure=ParsedDatetime(date=(2027, 2, 8), time=(10, 0)),
+                arrival=ParsedDatetime(date=(2027, 2, 8), time=(11, 0)),
                 duration=60,
                 plane_type="A320",
             ),
-            SingleFlight(
-                from_airport=Airport(code="KIX", name="KIX"),
-                to_airport=Airport(code="FUK", name="FUK"),
-                departure=SimpleDatetime(date=(2027, 2, 8), time=(12, 0)),
-                arrival=SimpleDatetime(date=(2027, 2, 8), time=(13, 0)),
+            ParsedSegment(
+                from_airport=ParsedAirport(code="KIX", name="KIX"),
+                to_airport=ParsedAirport(code="FUK", name="FUK"),
+                departure=ParsedDatetime(date=(2027, 2, 8), time=(12, 0)),
+                arrival=ParsedDatetime(date=(2027, 2, 8), time=(13, 0)),
                 duration=60,
                 plane_type="A320",
             ),
         ]
-        itinerary = Flights(
+        itinerary = ParsedFlight(
             type="IT",
             price=12345,
             airlines=["台灣虎航"],
             flights=segments,
-            carbon=CarbonEmission(typical_on_route=100, emission=100),
         )
-        provider = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=lambda _: make_result_list([itinerary]),
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: make_result_list([itinerary]),
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
@@ -753,12 +905,12 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(results[0].status, "no_results")
 
     async def test_AC4_one_stop_search_marks_direct_outbound_as_transfer(self) -> None:
-        # fast-flights only exposes the outbound segments; the return leg can
+        # Only the outbound segments are exposed; the return leg can
         # still be the one-stop leg, so anything found by the fallback query
         # is tagged stops=1 even when the outbound itinerary is a single leg.
-        provider = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=lambda _: make_result_list([make_flights()]),
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: make_result_list([make_flights()]),
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
@@ -775,9 +927,9 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
                 make_flights(price=0),
             ]
         )
-        provider = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=lambda _: parsed,
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: parsed,
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
@@ -788,21 +940,17 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         query = build_query(
             UNRESTRICTED_CRITERIA, date(2027, 2, 8), date(2027, 2, 13)
         )
-        info = Info.FromString(query.to_bytes())
-        self.assertEqual(len(info.data), 2)
-        for leg in info.data:
-            self.assertEqual(list(leg.airlines), [])
-            field_numbers = [field.number for field, _ in leg.ListFields()]
-            self.assertNotIn(6, field_numbers)
+        info = decode_query(query)
+        self.assertEqual(len(info.legs), 2)
+        for leg in info.legs:
+            self.assertEqual(leg.airlines, ())
         # Restricted and unrestricted queries both omit the airline filter;
         # restrictions are applied locally after parsing.
-        restricted = Info.FromString(
-            build_query(CRITERIA, date(2027, 2, 8), date(2027, 2, 13)).to_bytes()
+        restricted = decode_query(
+            build_query(CRITERIA, date(2027, 2, 8), date(2027, 2, 13))
         )
-        for leg in restricted.data:
-            self.assertEqual(list(leg.airlines), [])
-            field_numbers = [field.number for field, _ in leg.ListFields()]
-            self.assertNotIn(6, field_numbers)
+        for leg in restricted.legs:
+            self.assertEqual(leg.airlines, ())
 
     async def test_AC2_unrestricted_accepts_any_airline_and_multi_carriers(
         self,
@@ -831,9 +979,9 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ]
         )
-        provider = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=lambda _: parsed,
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: parsed,
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
@@ -862,9 +1010,9 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             [make_flights(code="ZZ", name="Zed Air", price=12000)],
             airlines=[("ZZ", "Zed Airways")],
         )
-        provider = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=lambda _: parsed,
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: parsed,
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
@@ -887,9 +1035,9 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
                         )
                     ]
                 )
-                provider = FastFlightsProvider(
-                    fetch_html=lambda _: FAKE_HTML,
-                    parse_html=lambda _: parsed,
+                provider = GoogleFlightsProvider(
+                    fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+                    parse_page=lambda _: parsed,
                     request_interval_seconds=0,
                     retry_delay_seconds=0,
                 )
@@ -897,9 +1045,9 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
                     UNRESTRICTED_CRITERIA, now=NOW
                 )
                 self.assertEqual(results[0].status, "no_results")
-        missing_metadata = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=lambda _: ResultList(),
+        missing_metadata = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: ParsedResultList(),
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
@@ -931,9 +1079,9 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ]
         )
-        provider = FastFlightsProvider(
-            fetch_html=lambda _: FAKE_HTML,
-            parse_html=lambda _: parsed,
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: parsed,
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
@@ -951,7 +1099,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         results = await provider.search(CRITERIA, now=NOW)
         self.assertEqual(results[0].status, "no_results")
 
-    def test_parse_fast_flights_preserves_marketing_and_operating_carriers(
+    def test_parse_preserves_marketing_and_operating_carriers(
         self,
     ) -> None:
         codeshare = make_raw_flight(
@@ -965,8 +1113,10 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             airline_names=("長榮航空",),
         )
         plain = make_raw_flight([make_raw_segment()])
-        parsed = parse_fast_flights(
-            make_detailed_html([(codeshare, 52596), (plain, 16780)])
+        parsed = parse_google_flights_page(
+            GoogleFlightsPage(
+                html=make_detailed_html([(codeshare, 52596), (plain, 16780)])
+            )
         )
         self.assertEqual(len(parsed), 2)
         details = parsed[0].flights[0].airline_details
@@ -1548,7 +1698,7 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             airlines=("NH",),
         )
         with self.assertLogs(
-            "travelbot.fast_flights_provider", level="WARNING"
+            "travelbot.google_flights_provider", level="WARNING"
         ) as logs:
             results = await provider.search(plan, now=NOW)
         self.assertEqual(results[0].status, "no_results")
@@ -1656,6 +1806,574 @@ class FastFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(offer.airline_code, "BR")
         self.assertEqual(offer.airline, "長榮航空")
         self.assertEqual(offer.airline_tag, "")
+
+
+
+    async def test_AC1_AC3_rpc_results_extend_initial_html_results(self) -> None:
+        plan = SearchCriteria(
+            origin="TPE",
+            destination="FCO",
+            date_start=date(2027, 7, 5),
+            date_end=date(2027, 7, 15),
+            airlines=(),
+        )
+        initial = make_raw_flight(
+            [
+                make_raw_segment(
+                    to_code="FCO",
+                    date_tuple=(2027, 7, 5),
+                    departure_time=(22, 55),
+                    arrival_time=(16, 0),
+                    duration=1385,
+                    marketing=[("CI", "中華航空")],
+                    operating=("CI", "中華航空"),
+                )
+            ],
+            type_code="CI",
+            airline_names=("中華航空",),
+        )
+        turkish = make_raw_flight(
+            [
+                make_raw_segment(
+                    to_code="FCO",
+                    date_tuple=(2027, 7, 5),
+                    departure_time=(21, 15),
+                    arrival_time=(8, 55),
+                    duration=1060,
+                    marketing=None,
+                    operating=("TK", "土耳其航空"),
+                )
+            ],
+            type_code="TK",
+            airline_names=("土耳其航空",),
+        )
+        emirates = make_raw_flight(
+            [
+                make_raw_segment(
+                    to_code="FCO",
+                    date_tuple=(2027, 7, 5),
+                    departure_time=(1, 30),
+                    arrival_time=(13, 25),
+                    duration=1075,
+                    marketing=None,
+                    operating=("EK", "阿聯酋航空"),
+                )
+            ],
+            type_code="EK",
+            airline_names=("阿聯酋航空",),
+        )
+        metadata = (
+            ("CI", "中華航空"),
+            ("TK", "土耳其航空"),
+            ("EK", "阿聯酋航空"),
+        )
+        html = make_detailed_html([(initial, 46851)], metadata_airlines=metadata)
+        payload = make_payload(
+            payload2=[(turkish, 35593)],
+            payload3=[(initial, 46851), (emirates, 38386)],
+            metadata_airlines=metadata,
+        )
+        page = GoogleFlightsPage(
+            html=html,
+            rpc_responses=(make_rpc_response([payload]),),
+        )
+        captured = []
+
+        def fetch(query):
+            captured.append(query)
+            return page
+
+        provider = GoogleFlightsProvider(
+            fetch_page=fetch,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(plan, now=NOW, max_stops=1)
+        self.assertEqual(results[0].status, "ok")
+        offers = results[0].offers
+        self.assertEqual(
+            [offer.total_price_twd for offer in offers],
+            [35593, 38386, 46851],
+        )
+        self.assertEqual(
+            [offer.airline_code for offer in offers], ["TK", "EK", "CI"]
+        )
+        self.assertTrue(all(offer.stops == 1 for offer in offers))
+        self.assertTrue(all(offer.source == "Google Flights" for offer in offers))
+        self.assertTrue(
+            all(offer.booking_url == captured[0].url() for offer in offers)
+        )
+
+    async def test_AC5_parse_merges_all_frames_payloads_metadata_and_skips_empty_price(
+        self,
+    ) -> None:
+        flight_it = make_raw_flight(
+            [
+                make_raw_segment(
+                    departure_time=(8, 30),
+                    arrival_time=(12, 0),
+                    duration=210,
+                    marketing=None,
+                    operating=("IT", "台灣虎航"),
+                )
+            ],
+            type_code="IT",
+            airline_names=("台灣虎航",),
+        )
+        flight_codeshare = make_raw_flight(
+            [
+                make_raw_segment(
+                    departure_time=(9, 0),
+                    arrival_time=(13, 0),
+                    duration=240,
+                    marketing=[("NH", "全日空航空")],
+                    operating=("BR", "長榮航空"),
+                )
+            ],
+            type_code="BR",
+            airline_names=("長榮航空",),
+        )
+        flight_unknown = make_raw_flight(
+            [
+                make_raw_segment(
+                    departure_time=(10, 0),
+                    arrival_time=(14, 0),
+                    duration=240,
+                    marketing=None,
+                    operating=("ZZ", None),
+                )
+            ],
+            type_code="ZZ",
+            airline_names=("Zed Air",),
+        )
+        flight_extra = make_raw_flight(
+            [
+                make_raw_segment(
+                    departure_time=(15, 0),
+                    arrival_time=(19, 0),
+                    duration=240,
+                    marketing=None,
+                    operating=("IT", "台灣虎航"),
+                )
+            ],
+            type_code="IT",
+            airline_names=("台灣虎航",),
+        )
+        flight_no_price = make_raw_flight(
+            [
+                make_raw_segment(
+                    departure_time=(16, 0),
+                    arrival_time=(20, 0),
+                    duration=240,
+                    marketing=None,
+                    operating=("IT", "台灣虎航"),
+                )
+            ],
+            type_code="IT",
+            airline_names=("台灣虎航",),
+        )
+        html = make_detailed_html(
+            [(flight_it, 16780)],
+            metadata_airlines=(("IT", "台灣虎航"), ("CI", "中華航空")),
+        )
+        frame1 = make_payload(
+            payload2=[(flight_it, 16780), (flight_codeshare, 52596)],
+            payload3=[(flight_unknown, 12000)],
+            metadata_airlines=(),
+            include_alliance_group=True,
+        )
+        frame2 = make_payload(
+            payload2=[(flight_extra, 15000)],
+            payload3=[(flight_it, 16780), (flight_no_price, None)],
+            metadata_airlines=(
+                ("NH", "全日空航空"),
+                ("BR", "長榮航空"),
+                ("ZZ", "Zed Airways"),
+                ("IT", "台灣虎航"),
+            ),
+        )
+        page = GoogleFlightsPage(
+            html=html,
+            rpc_responses=(
+                make_rpc_response([frame1, frame2], length_prefixes=True),
+            ),
+        )
+        parsed = parse_google_flights_page(page)
+        assert parsed.metadata is not None
+        self.assertTrue(
+            {"IT", "CI", "NH", "BR", "ZZ"}
+            <= {airline.code for airline in parsed.metadata.airlines}
+        )
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: page,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(UNRESTRICTED_CRITERIA, now=NOW)
+        self.assertEqual(results[0].status, "ok")
+        offers = results[0].offers
+        self.assertEqual(
+            [offer.total_price_twd for offer in offers],
+            [12000, 15000, 16780, 52596],
+        )
+        self.assertEqual(
+            [(offer.airline_code, offer.airline) for offer in offers],
+            [
+                ("ZZ", "Zed Airways"),
+                ("IT", "台灣虎航"),
+                ("IT", "台灣虎航"),
+                ("NH", "全日空航空"),
+            ],
+        )
+        self.assertEqual(offers[-1].airline_tag, "承攬：長榮航空")
+        self.assertEqual(len(offers), 4)
+
+        # The parser also accepts responses without XSSI/length prefixes.
+        plain_page = GoogleFlightsPage(
+            html=html,
+            rpc_responses=(
+                make_rpc_response([frame1], length_prefixes=False),
+            ),
+        )
+        plain_parsed = parse_google_flights_page(plain_page)
+        self.assertEqual(len(plain_parsed), 4)
+
+    async def test_AC7_normal_no_result_rpc_is_no_results_without_retry(self) -> None:
+        payload = make_payload(
+            metadata_airlines=(("IT", "台灣虎航"),),
+        )
+        page = GoogleFlightsPage(
+            html=make_no_results_html(),
+            rpc_responses=(make_rpc_response([payload]),),
+        )
+        parsed = parse_google_flights_page(page)
+        self.assertEqual(list(parsed), [])
+        self.assertIsNotNone(parsed.metadata)
+        calls = 0
+
+        def fetch(_):
+            nonlocal calls
+            calls += 1
+            return page
+
+        provider = GoogleFlightsProvider(
+            fetch_page=fetch,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(CRITERIA, now=NOW)
+        self.assertEqual(results[0].status, "no_results")
+        self.assertEqual(calls, 1)
+
+    async def test_AC7_error_has_status_is_no_results_without_retry(self) -> None:
+        html = (
+            '<html><script class="ds:1">AF_initDataCallback('
+            "{key: 'ds:1', data:null, errorHasStatus: true, sideChannel: {}})"
+            ";</script></html>"
+        )
+        calls = 0
+
+        def fetch(_):
+            nonlocal calls
+            calls += 1
+            return GoogleFlightsPage(html=html)
+
+        provider = GoogleFlightsProvider(
+            fetch_page=fetch,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(CRITERIA, now=NOW)
+        self.assertEqual(results[0].status, "no_results")
+        self.assertEqual(calls, 1)
+
+    async def test_AC7_AC8_rpc_error_response_fails_whole_search_and_retries(
+        self,
+    ) -> None:
+        flight = make_raw_flight([make_raw_segment()])
+        html = make_detailed_html(
+            [(flight, 16780)], metadata_airlines=DEFAULT_METADATA_AIRLINES
+        )
+        good_payload = make_payload(
+            payload3=[(flight, 16780)],
+            metadata_airlines=DEFAULT_METADATA_AIRLINES,
+        )
+        bad_response = make_rpc_response([ERROR_FRAME])
+        for label, rpc_responses in (
+            ("error-only", (bad_response,)),
+            (
+                "good-then-error",
+                (make_rpc_response([good_payload]), bad_response),
+            ),
+        ):
+            with self.subTest(label=label):
+                page = GoogleFlightsPage(
+                    html=html,
+                    rpc_responses=rpc_responses,
+                )
+                with self.assertRaises(GoogleFlightsSourceError):
+                    parse_google_flights_page(page)
+                calls = 0
+
+                def fetch(_):
+                    nonlocal calls
+                    calls += 1
+                    return page
+
+                provider = GoogleFlightsProvider(
+                    fetch_page=fetch,
+                    request_interval_seconds=0,
+                    retry_delay_seconds=0,
+                    max_attempts=2,
+                )
+                results = await provider.search(CRITERIA, now=NOW)
+                self.assertEqual(results[0].status, "error")
+                self.assertEqual(results[0].offers, ())
+                self.assertIn("error response", results[0].error_message or "")
+                self.assertEqual(calls, 2)
+
+    async def test_AC7_malformed_rpc_responses_are_errors_not_no_results(
+        self,
+    ) -> None:
+        flight = make_raw_flight([make_raw_segment()])
+        html = make_detailed_html(
+            [(flight, 16780)], metadata_airlines=DEFAULT_METADATA_AIRLINES
+        )
+        bad_responses = (
+            "",
+            "not json at all",
+            make_rpc_response([], include_end=False),
+            make_rpc_response(["not-json"]),
+            make_rpc_response([[]]),
+        )
+        for response_text in bad_responses:
+            with self.subTest(response=response_text[:30]):
+                with self.assertRaises(GoogleFlightsSourceError):
+                    parse_google_flights_page(
+                        GoogleFlightsPage(
+                            html=html,
+                            rpc_responses=(response_text,),
+                        )
+                    )
+
+    async def test_AC7_timeout_returns_error(self) -> None:
+        calls = 0
+
+        def fetch(_):
+            nonlocal calls
+            calls += 1
+            time_module.sleep(0.05)
+            return GoogleFlightsPage(html=FAKE_HTML)
+
+        provider = GoogleFlightsProvider(
+            fetch_page=fetch,
+            parse_page=lambda _: make_result_list([]),
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+            per_request_timeout_seconds=0.01,
+            max_attempts=1,
+        )
+        results = await provider.search(CRITERIA, now=NOW)
+        self.assertEqual(results[0].status, "error")
+        self.assertEqual(calls, 1)
+
+    def test_AC4_rpc_inner_uses_more_flag_one_and_stop_field(self) -> None:
+        direct = build_query(
+            CRITERIA, date(2027, 2, 8), date(2027, 2, 13), max_stops=0
+        )
+        inner = _build_rpc_inner(direct, more_flag=1)
+        self.assertEqual(inner[3], 1)
+        legs = inner[1][13]
+        self.assertEqual(legs[0][3], 1)
+        self.assertEqual(legs[1][3], 1)
+        self.assertEqual(legs[0][6], "2027-02-08")
+        self.assertEqual(legs[0][0], [[["TPE", 0]]])
+        self.assertEqual(legs[0][1], [[["FUK", 0]]])
+        self.assertEqual(legs[1][6], "2027-02-13")
+        one_stop = build_query(
+            CRITERIA, date(2027, 2, 8), date(2027, 2, 13), max_stops=1
+        )
+        inner_one = _build_rpc_inner(one_stop, more_flag=1)
+        legs_one = inner_one[1][13]
+        self.assertEqual(legs_one[0][3], 2)
+        self.assertEqual(legs_one[1][3], 2)
+
+    def test_default_fetch_page_get_and_rpc_request_contract(self) -> None:
+        flight = make_raw_flight([make_raw_segment()])
+        rpc_text = make_rpc_response(
+            [
+                make_payload(
+                    payload3=[(flight, 16780)],
+                    metadata_airlines=DEFAULT_METADATA_AIRLINES,
+                )
+            ]
+        )
+        client = FakePrimpClient(
+            get_response=FakePrimpResponse(200, LIVE_LIKE_HTML),
+            post_response=FakePrimpResponse(200, rpc_text),
+        )
+        plan = SearchCriteria(
+            origin="TPE",
+            destination="FCO",
+            date_start=date(2027, 7, 5),
+            date_end=date(2027, 7, 15),
+            airlines=(),
+        )
+        query = build_query(
+            plan, date(2027, 7, 5), date(2027, 7, 15), max_stops=1
+        )
+        with patch(
+            "travelbot.google_flights_provider.primp.Client",
+            return_value=client,
+        ):
+            page = _default_fetch_page(query, timeout_seconds=5.0)
+
+        self.assertEqual(len(client.calls), 2)
+        method, url, get_kwargs = client.calls[0]
+        self.assertEqual(method, "GET")
+        self.assertEqual(
+            url, "https://www.google.com/travel/flights"
+        )
+        self.assertEqual(get_kwargs["params"], query.params())
+        self.assertIn("timeout", get_kwargs)
+
+        method, url, post_kwargs = client.calls[1]
+        self.assertEqual(method, "POST")
+        self.assertEqual(
+            url,
+            "https://www.google.com/_/FlightsFrontendUi/data/"
+            "travel.frontend.flights.FlightsFrontendService/GetShoppingResults",
+        )
+        params = post_kwargs["params"]
+        self.assertEqual(params["f.sid"], "-2246684446208165502")
+        self.assertEqual(params["bl"], "bl_test")
+        self.assertEqual(params["hl"], "zh-TW")
+        self.assertEqual(params["soc-app"], "162")
+        self.assertEqual(params["soc-platform"], "1")
+        self.assertEqual(params["soc-device"], "1")
+        self.assertEqual(params["rt"], "c")
+        self.assertTrue(str(params["_reqid"]).isdigit())
+        headers = post_kwargs["headers"]
+        self.assertEqual(
+            headers["content-type"],
+            "application/x-www-form-urlencoded;charset=utf-8",
+        )
+        self.assertEqual(headers["x-same-domain"], "1")
+        self.assertEqual(
+            headers["x-goog-ext-259736195-jspb"],
+            '["zh-TW","TW","TWD",1,null,[-480],null,null,7,[]]',
+        )
+        self.assertEqual(headers["origin"], "https://www.google.com")
+        self.assertEqual(headers["referer"], query.url())
+        content = post_kwargs["content"]
+        self.assertIsInstance(content, bytes)
+        form = urllib.parse.parse_qs(content.decode("utf-8"))
+        request_json = json.loads(form["f.req"][0])
+        self.assertIsNone(request_json[0])
+        inner = json.loads(request_json[1])
+        self.assertEqual(inner[3], 1)
+        legs = inner[1][13]
+        self.assertEqual(legs[0][3], 2)
+        self.assertEqual(legs[1][3], 2)
+        self.assertEqual(page.html, LIVE_LIKE_HTML)
+        self.assertEqual(page.rpc_responses, (rpc_text,))
+        parsed = parse_google_flights_page(page)
+        self.assertEqual(len(parsed), 1)
+
+    def test_default_fetch_page_failure_modes(self) -> None:
+        flight = make_raw_flight([make_raw_segment()])
+        rpc_text = make_rpc_response(
+            [
+                make_payload(
+                    payload3=[(flight, 16780)],
+                    metadata_airlines=DEFAULT_METADATA_AIRLINES,
+                )
+            ]
+        )
+        query = build_query(
+            CRITERIA, date(2027, 2, 8), date(2027, 2, 13),
+            max_stops=0,
+        )
+        cases = (
+            ("get-status", FakePrimpResponse(500, ""), None),
+            ("empty-html", FakePrimpResponse(200, ""), None),
+            (
+                "verifying",
+                FakePrimpResponse(200, "<html><title>Verifying...</title></html>"),
+                None,
+            ),
+            (
+                "sgsync",
+                FakePrimpResponse(200, "<html>sgsync traffic check</html>"),
+                None,
+            ),
+            (
+                "no-ds1",
+                FakePrimpResponse(200, "<html><title>Google Flights</title></html>"),
+                None,
+            ),
+            (
+                "missing-sid",
+                FakePrimpResponse(
+                    200,
+                    '<html><script>{"cfb2h":"bl"};</script>'
+                    '<script class="ds:1"></script></html>',
+                ),
+                None,
+            ),
+            (
+                "missing-bl",
+                FakePrimpResponse(
+                    200,
+                    '<html><script>{"FdrFJe":"123"};</script>'
+                    '<script class="ds:1"></script></html>',
+                ),
+                None,
+            ),
+            (
+                "post-status",
+                FakePrimpResponse(200, LIVE_LIKE_HTML),
+                FakePrimpResponse(500, ""),
+            ),
+        )
+        for label, get_response, post_response in cases:
+            with self.subTest(label=label):
+                client = FakePrimpClient(
+                    get_response=get_response,
+                    post_response=post_response
+                    or FakePrimpResponse(200, rpc_text),
+                )
+                with patch(
+                    "travelbot.google_flights_provider.primp.Client",
+                    return_value=client,
+                ):
+                    with self.assertRaises(GoogleFlightsSourceError):
+                        _default_fetch_page(query, timeout_seconds=5.0)
+                if label != "post-status":
+                    self.assertTrue(
+                        all(call[0] == "GET" for call in client.calls),
+                        client.calls,
+                    )
+                else:
+                    self.assertEqual(
+                        [call[0] for call in client.calls], ["GET", "POST"]
+                    )
+
+    async def test_source_and_search_log_use_google_flights_name(self) -> None:
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: make_result_list([make_flights()]),
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        with self.assertLogs(
+            "travelbot.google_flights_provider", level="INFO"
+        ) as logs:
+            results = await provider.search(CRITERIA, now=NOW)
+        self.assertEqual(results[0].offers[0].source, "Google Flights")
+        joined = "\n".join(logs.output)
+        self.assertIn("Google Flights search", joined)
+        self.assertNotIn("fast-flights", joined.lower())
 
 
 if __name__ == "__main__":
