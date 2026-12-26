@@ -308,7 +308,7 @@ button:focus-visible {
 
 .offer-tag {
   display: inline-block;
-  margin: 4px 0 2px;
+  margin: 4px 6px 2px 0;
   padding: 2px 8px;
   border-radius: 999px;
   background: #fff3cd;
@@ -427,6 +427,10 @@ button:focus-visible {
 @media (max-width: 520px) {
   .field-grid {
     grid-template-columns: 1fr;
+  }
+
+  .offer-tag-detail {
+    display: none;
   }
 
   .inline-controls {

@@ -17,6 +17,7 @@ from tests.helpers import (
     render_line_message,
 )
 from travelbot.bot.base import ReplyTarget
+from travelbot.bot.compose import compact_offer_airline_tag
 from travelbot.bot.line import (
     HttpLineClient,
     LineApiError,
@@ -24,6 +25,7 @@ from travelbot.bot.line import (
     _line_text,
     _message_objects,
     build_offer_bubble,
+    build_offer_carousel,
     carousel_alt_text,
     compose_carousel,
     flex_payload_fits,
@@ -505,6 +507,80 @@ class LineResultCompositionTests(unittest.TestCase):
         )
         self.assertIn(
             "轉機 1 次", json.dumps(bubbles[1], ensure_ascii=False)
+        )
+
+    def test_AC5_line_bubble_shows_codeshare_tag_and_compact_fallback(self) -> None:
+        shared = make_offer(
+            airline="全日空航空",
+            airline_code="NH",
+            airline_tag="承攬：長榮航空",
+            total_price_twd=15980,
+        )
+        bubble = build_offer_bubble(shared)
+        rendered = json.dumps(bubble, ensure_ascii=False)
+        self.assertIn("全日空航空", rendered)
+        self.assertIn("承攬：長榮航空", rendered)
+        self.assertNotIn("（承攬：", rendered)
+
+        both = make_offer(
+            airline="法國航空",
+            airline_code="AF",
+            airline_tag="承攬：中華航空",
+            stops=1,
+            total_price_twd=14980,
+        )
+        both_bubble = json.dumps(build_offer_bubble(both), ensure_ascii=False)
+        self.assertIn("轉機 1 次", both_bubble)
+        self.assertIn("承攬：中華航空", both_bubble)
+
+        # Real 50 KB boundary: full tags overflow by a few bytes while the
+        # compact "承攬" tag fits, so all five offers must be kept.
+        full_tag = "承攬：" + "航" * 10
+        offers = tuple(
+            make_offer(
+                total_price_twd=15000 + index,
+                airline="航" * 2920,
+                airline_code="NH",
+                airline_tag=full_tag,
+            )
+            for index in range(5)
+        )
+        compact_offers = tuple(
+            compact_offer_airline_tag(offer) for offer in offers
+        )
+        self.assertTrue(
+            flex_payload_fits(
+                build_offer_carousel(
+                    tuple(build_offer_bubble(offer) for offer in compact_offers)
+                )
+            )
+        )
+        self.assertFalse(
+            flex_payload_fits(
+                build_offer_carousel(
+                    tuple(build_offer_bubble(offer) for offer in offers)
+                )
+            )
+        )
+        messages = compose_carousel(
+            SearchOutcome(status="results", offers=offers)
+        )
+        self.assertEqual(len(messages), 1)
+        self.assertIsInstance(messages[0], CarouselMessage)
+        self.assertEqual(len(messages[0].offers), 5)
+        self.assertEqual(
+            [offer.airline_tag for offer in messages[0].offers],
+            ["承攬"] * 5,
+        )
+        self.assertTrue(
+            flex_payload_fits(
+                build_offer_carousel(
+                    tuple(
+                        build_offer_bubble(offer)
+                        for offer in messages[0].offers
+                    )
+                )
+            )
         )
 
     def test_AC6_twenty_transfer_offers_still_fit_and_split(self) -> None:

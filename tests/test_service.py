@@ -4769,6 +4769,44 @@ class TransferFallbackTests(ServiceTestsBase):
         telegram_payload = message_payloads(telegram_messages)[0]
         self.assertIn("<code>轉機 1 次</code>", telegram_payload["text"])
 
+    async def test_AC5_push_messages_for_both_channels_include_codeshare_tag(
+        self,
+    ) -> None:
+        offer = make_offer(
+            airline="全日空航空",
+            airline_code="NH",
+            airline_tag="承攬：長榮航空",
+        )
+        provider = FakeFlightProvider(
+            (make_date_result(date(2027, 2, 8), offers=(offer,)),)
+        )
+        service, _, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            telegram=FakeTelegramClient(),
+        )
+        outcome = await service.search(
+            manual=True, criteria=self.search_criteria
+        )
+        line_messages = service.format_push_messages(LINE_CHANNEL, outcome)
+        self.assertEqual(len(line_messages), 1)
+        line_rendered = json.dumps(
+            render_line_message(line_messages[0]), ensure_ascii=False
+        )
+        self.assertIn("全日空航空", line_rendered)
+        self.assertIn("承攬：長榮航空", line_rendered)
+        self.assertNotIn("（承攬：", line_rendered)
+
+        telegram_messages = service.format_push_messages(
+            TELEGRAM_CHANNEL, outcome
+        )
+        self.assertEqual(len(telegram_messages), 1)
+        telegram_payload = message_payloads(telegram_messages)[0]
+        self.assertIn("全日空航空", telegram_payload["text"])
+        self.assertIn("<code>承攬：長榮航空</code>", telegram_payload["text"])
+        self.assertNotIn("（承攬：", telegram_payload["text"])
+
     async def test_AC5_daily_push_fallback_ignores_rate_limit_but_counts_event(
         self,
     ) -> None:
