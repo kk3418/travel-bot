@@ -1,5 +1,20 @@
 """Channel-neutral message templates used by the bot pipeline."""
 
+from ..web_data import AIRPORT_CATALOG
+
+
+def _supported_country_names() -> tuple[str, ...]:
+    names: list[str] = []
+    for airport in AIRPORT_CATALOG:
+        country = str(airport.get("country", "")).strip()
+        if country and country not in names:
+            names.append(country)
+    return tuple(names)
+
+
+SUPPORTED_COUNTRY_NAMES = _supported_country_names()
+SUPPORTED_COUNTRIES_LINE = "支援的國家／地區：" + "、".join(SUPPORTED_COUNTRY_NAMES)
+
 TRANSFER_TAG_TEXT = "轉機 1 次"
 SOURCE_UNCONFIGURED_MESSAGE = "目前尚未設定可用查價來源，無法查詢機票"
 QUERY_IN_PROGRESS_MESSAGE = "查詢中，完成後會再傳送結果。"
@@ -10,6 +25,7 @@ GLOBAL_ERROR_MESSAGE = "查詢暫時無法完成，請稍後再試。"
 WELCOME_MESSAGE_TEMPLATE = (
     "歡迎使用機票提醒 bot！\n"
     "目前航線：{origin} ⇄ {destination}\n"
+    f"{SUPPORTED_COUNTRIES_LINE}\n"
     "可用方式：\n"
     "/result — 立即查詢\n"
     "也可使用訊息下方的「開啟設定」按鈕調整個人設定。"
@@ -17,6 +33,7 @@ WELCOME_MESSAGE_TEMPLATE = (
 LINE_WELCOME_MESSAGE_TEMPLATE = (
     "歡迎使用機票提醒 bot！\n"
     "目前航線：{origin} ⇄ {destination}\n"
+    f"{SUPPORTED_COUNTRIES_LINE}\n"
     "可用方式：\n"
     "/result — 立即查詢\n"
     "/help — 取得設定頁連結（桌面版也可用）\n"

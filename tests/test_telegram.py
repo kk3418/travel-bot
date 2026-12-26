@@ -38,6 +38,7 @@ from travelbot.bot.base import (
 )
 from travelbot.bot.commands import RESULT_USAGE_MESSAGE
 from travelbot.bot.message import CarouselMessage, StatusMessage
+from travelbot.bot.texts import SUPPORTED_COUNTRIES_LINE
 from travelbot.bot.telegram import (
     TELEGRAM_MAX_TEXT_CHARS,
     HttpTelegramClient,
@@ -645,6 +646,23 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertNotIn(removed, message.text)
         return button["url"], self._exchange(button["url"])
+
+    async def test_AC3_telegram_start_includes_supported_countries(self) -> None:
+        await self.service.handle_inbound(self._telegram_event(kind="welcome"))
+        welcome_message = self.telegram.replies[-1][1]
+        assert isinstance(welcome_message, StatusMessage)
+        self.assertIn(SUPPORTED_COUNTRIES_LINE, welcome_message.text)
+        self.assertIn(
+            "支援的國家／地區：日本、韓國、香港、澳門、中國、泰國、越南、"
+            "新加坡、義大利、德國、法國、奧地利、捷克、英國、澳洲、美國",
+            welcome_message.text,
+        )
+        self.assertNotIn("台灣", SUPPORTED_COUNTRIES_LINE)
+        self.assertIn("歡迎使用機票提醒 bot！", welcome_message.text)
+        self.assertIn("目前航線：TPE ⇄ FUK", welcome_message.text)
+        self.assertIn("可用方式：", welcome_message.text)
+        self.assertIn("/result", welcome_message.text)
+        self.assertNotIn("/help", welcome_message.text)
 
     async def test_AC4_telegram_start_has_inline_settings_button(self) -> None:
         await self.service.handle_inbound(self._telegram_event(kind="welcome"))
