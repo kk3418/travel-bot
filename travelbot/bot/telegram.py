@@ -346,8 +346,6 @@ def normalize_update(
             target=ReplyTarget(user_id, channel=TELEGRAM_CHANNEL),
             kind="callback",
             callback_query_id=callback_id.strip(),
-            callback_message_id=message_id,
-            callback_data=data,
         )
     message = update.get("message")
     if not isinstance(message, dict):

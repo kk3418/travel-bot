@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
 from typing import Mapping, Protocol
 
 from ..models import SearchOutcome
@@ -37,11 +36,6 @@ class Recipient:
         return f"{self.channel}:{self.user_id}"
 
 
-def channel_key(channel: str, user_id: str) -> str:
-    """Channel-qualified storage key for a bare (channel, user_id) pair."""
-    return f"{channel}:{user_id}"
-
-
 @dataclass(frozen=True)
 class ReplyTarget:
     """Opaque handle for replying to the message that triggered an event.
@@ -70,11 +64,7 @@ class InboundEvent:
     target: ReplyTarget | None
     kind: str  # "message" | "welcome" | "postback" | "unfollow" | "callback"
     text: str = ""
-    postback_data: str = ""
-    postback_date: date | None = None
     callback_query_id: str = ""
-    callback_message_id: int | None = None
-    callback_data: str = ""
 
 
 class ChatTransport(Protocol):

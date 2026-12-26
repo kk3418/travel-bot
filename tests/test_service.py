@@ -22,6 +22,8 @@ from tests.helpers import (
     make_offer,
     make_settings,
     message_text_content,
+    clear_notify_and_today_push_state,
+    seed_notify_setting,
 )
 from travelbot.bot.base import (
     InboundEvent,
@@ -63,8 +65,6 @@ def make_inbound_event(
     text: str = "",
     *,
     kind: str = "message",
-    postback_data: str = "",
-    postback_date: date | None = None,
 ) -> InboundEvent:
     target_key = user_id if channel == TELEGRAM_CHANNEL else f"reply-{user_id}"
     return InboundEvent(
@@ -72,8 +72,6 @@ def make_inbound_event(
         target=ReplyTarget(target_key, channel=channel),
         kind=kind,
         text=text,
-        postback_data=postback_data,
-        postback_date=postback_date,
     )
 
 
@@ -251,8 +249,8 @@ class ServiceTestsBase(unittest.IsolatedAsyncioTestCase):
         seed_now = now or NOW
         seed_start = start_date or seed_now.date()
         for key in keys:
-            self.store.save_notify_setting(
-                key, daily_time, seed_start, seed_now
+            seed_notify_setting(
+                self.store, key, daily_time, seed_start, seed_now
             )
 
     async def drain_background_tasks(
@@ -969,7 +967,10 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
                 clock=lambda: NOW,
             )
             self.assertEqual(
-                [r.key for r in restarted._recipient_registry()],
+                [
+                    f"{channel}:{user_id}"
+                    for channel, user_id in restarted.store.list_recipients()
+                ],
                 [
                     "line:U-a",
                     "line:U-b",
@@ -2148,9 +2149,16 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         self.assertEqual(len(line.push_requests), pushes_before)
         self.assertEqual(len(provider.plans), 2)
 
-        # Clearing overrides restores config/default criteria (web reset path).
-        self.store.clear_user_search_settings("line:U-a")
-        self.store.clear_notify_setting("line:U-a", NOW.date(), NOW)
+        # Clearing overrides restores config/default criteria.
+        self.store.save_user_search_settings(
+            "line:U-a", UserSearchSettings(), NOW
+        )
+        # Also clear the notify row: the original scenario reset both, and
+        # depending on "no notify was seeded" would silently break if this
+        # test later gains a notify seed.
+        clear_notify_and_today_push_state(
+            self.store, "line:U-a", NOW.date()
+        )
         criteria = service.effective_criteria(line_recipient("U-a"))
         self.assertEqual(criteria.destination, "FUK")
         self.assertEqual(criteria.date_start, date(2026, 12, 15))
@@ -2343,8 +2351,16 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
             ),
             NOW,
         )
-        self.store.clear_user_search_settings("line:U-a")
-        self.store.clear_notify_setting("line:U-a", NOW.date(), NOW)
+        # Clearing overrides restores the dynamic default dates.
+        self.store.save_user_search_settings(
+            "line:U-a", UserSearchSettings(), NOW
+        )
+        # Also clear the notify row: the original scenario reset both, and
+        # depending on "no notify was seeded" would silently break if this
+        # test later gains a notify seed.
+        clear_notify_and_today_push_state(
+            self.store, "line:U-a", NOW.date()
+        )
         criteria = service.effective_criteria(line_recipient("U-a"))
         self.assertEqual(criteria.date_start, date(2026, 12, 17))
         self.assertEqual(criteria.date_end, date(2026, 12, 24))
@@ -2385,8 +2401,16 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         criteria = service.effective_criteria(line_recipient("U-a"))
         self.assertEqual(criteria.date_start, date(2027, 2, 8))
         self.assertEqual(criteria.date_end, date(2027, 2, 21))
-        self.store.clear_user_search_settings("line:U-a")
-        self.store.clear_notify_setting("line:U-a", NOW.date(), NOW)
+        # Clearing overrides restores the dynamic default dates.
+        self.store.save_user_search_settings(
+            "line:U-a", UserSearchSettings(), NOW
+        )
+        # Also clear the notify row: the original scenario reset both, and
+        # depending on "no notify was seeded" would silently break if this
+        # test later gains a notify seed.
+        clear_notify_and_today_push_state(
+            self.store, "line:U-a", NOW.date()
+        )
         criteria = service.effective_criteria(line_recipient("U-a"))
         self.assertEqual(criteria.date_start, date(2027, 1, 3))
         self.assertEqual(criteria.date_end, date(2027, 1, 10))
@@ -3001,8 +3025,8 @@ class GroupedDailyRunTests(ServiceTestsBase):
             )
         ]
         service._clock = lambda: clock[0]
-        self.store.save_notify_setting(
-            "line:U-allowed", "23:59", date(2026, 12, 14), clock[0]
+        seed_notify_setting(
+            self.store, "line:U-allowed", "23:59", date(2026, 12, 14), clock[0]
         )
         first = asyncio.create_task(service.search(criteria=self.search_criteria))
         await asyncio.wait_for(provider.started.wait(), timeout=1)
@@ -3757,8 +3781,8 @@ class DefaultCriteriaAndValidationTests(ServiceTestsBase):
             clock=clock[0],
         )
         service._clock = lambda: clock[0]
-        self.store.save_notify_setting(
-            "line:U-a", "23:59", date(2026, 12, 21), clock[0]
+        seed_notify_setting(
+            self.store, "line:U-a", "23:59", date(2026, 12, 21), clock[0]
         )
         self.store.save_user_search_settings(
             "line:U-a",
