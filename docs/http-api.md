@@ -7,7 +7,7 @@
 | 參數 | 說明 |
 | --- | --- |
 | `destination` | IATA 3 碼（trim 後轉大寫），不得等於 config `origin`。 |
-| `airlines` | 選填，逗號分隔的 2 碼航空代碼（trim／轉大寫／去重／排序）；有帶時作為限制清單（只回傳所選航空公司），**省略時不限航空公司**（搜尋 Google Flights 全部結果）。空值或含非法代碼回 400 `field=airlines`。 |
+| `airlines` | 選填，逗號分隔的 2 碼航空代碼（trim／轉大寫／去重／排序）；有帶時作為限制清單，以**行銷航空**比對：所有段的行銷航空都在清單內才回傳（A 行銷／B 承攬的共享班號在清單含 A 時會回傳，B 不需在清單或對照表；只選承攬 B 不接受 A 行銷班號；多段任一行銷航空不在清單或無法辨識則略過）。**省略時不限航空公司**（搜尋 Google Flights 全部結果，不帶 airline filter，接受結構合法行程與聯營）。空值或含非法代碼回 400 `field=airlines`。 |
 | `date_start` | 出發日，嚴格 `YYYY-MM-DD`；今天起可查，早於今天回 400。 |
 | `date_end` | 回程日，嚴格 `YYYY-MM-DD`；不得早於 `date_start`（同日允許）；無區間上限。 |
 
@@ -26,6 +26,7 @@
 
 - 成功／其他狀態的 `status` 為 `results`／`quota_exhausted`／`unconfigured`／`no_results`／`error`；非 `results` 附可讀 `message`（`error` 另附 `error_message`）。
 - `results` 的 `offers` 最多 20 筆（依總價排序取最便宜），欄位含 `origin`／`destination`／`departure_date`／`return_date`／`airline`／`airline_code`／`departure_time`／`arrival_time`／`duration_minutes`／`total_price_twd`／`stops`／`booking_url`／`source`／`queried_at`。`stops` 為 additive 整數欄位：`0`＝直飛、`1`＝轉機一次（fallback 查詢結果）；既有欄位與狀態碼不變。
+- `airline`／`airline_code`：限制模式（有帶 `airlines`）的共享班號（行銷航空 A、承攬航空 B 且 B 不在該段行銷集合內）`airline_code` 為主要行銷代碼（第一段第一個有效行銷條目），`airline` 為 `行銷名稱（承攬：承攬名稱）`（只列共享段承攬者，依航段順序去重以「、」分隔；名稱缺時以代碼），例如 `airlines=NH` 查得 NH 行銷／長榮承攬時 `airline_code="NH"`、`airline="全日空航空（承攬：長榮航空）"`；無共享段維持原名稱。不限模式（省略 `airlines`）維持既有承攬端顯示，不套用此後綴；其餘欄位與狀態碼不變。
 - `failed_dates` 為查價失敗的日期（ISO 字串），不在 `offers` 也不在 `failed_dates` 代表查價完成但無符合航班。
 - 查詢只讀結果，不送聊天訊息；同日同條件（含 airlines；不限航空與各限制清單為不同快取鍵）快取直接回傳、不計額度也不受限流影響；HTTP 搜尋與聊天查詢、設定網頁查詢共用同一個全域短時限流與每日額度。
 

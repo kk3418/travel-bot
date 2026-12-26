@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
+from fast_flights.parser import ResultList
+
 from travelbot.fast_flights_provider import (
     FastFlightsProvider,
     _default_fetch_html,
@@ -143,6 +145,43 @@ def _item_marketing_details(item) -> tuple[object, ...] | str | None:
     return tuple(details)
 
 
+def _item_endpoint_times(item) -> tuple[str, str] | None:
+    segments = getattr(item, "flights", None)
+    if not isinstance(segments, list) or not segments:
+        return None
+    dep = getattr(getattr(segments[0], "departure", None), "time", None)
+    arr = getattr(getattr(segments[-1], "arrival", None), "time", None)
+    try:
+        return (
+            f"{int(dep[0]):02d}:{int(dep[1]):02d}",
+            f"{int(arr[0]):02d}:{int(arr[1]):02d}",
+        )
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def _offer_matches_item(
+    offer,
+    item,
+    *,
+    stops: int,
+    primary_code: str | None = None,
+) -> bool:
+    if offer.total_price_twd != getattr(item, "price", None):
+        return False
+    if offer.stops != stops:
+        return False
+    if primary_code is not None and offer.airline_code != primary_code:
+        return False
+    times = _item_endpoint_times(item)
+    if times is None:
+        return False
+    return (
+        offer.departure_time.strftime("%H:%M") == times[0]
+        and offer.arrival_time.strftime("%H:%M") == times[1]
+    )
+
+
 def _check_marketing_items(case: LiveCase, parsed, result) -> tuple[list[str], int, int, int]:
     problems: list[str] = []
     allowed = set(case.airlines)
@@ -153,10 +192,12 @@ def _check_marketing_items(case: LiveCase, parsed, result) -> tuple[list[str], i
         details = _item_marketing_details(item)
         if details is None:
             continue
-        price = getattr(item, "price", None)
         if details == "invalid":
             rejected_count += 1
-            if any(offer.total_price_twd == price for offer in result.offers):
+            if any(
+                _offer_matches_item(offer, item, stops=case.max_stops)
+                for offer in result.offers
+            ):
                 problems.append(
                     f"item {index} with invalid marketing/operating data appeared in offers"
                 )
@@ -170,7 +211,12 @@ def _check_marketing_items(case: LiveCase, parsed, result) -> tuple[list[str], i
         if not marketing_codes or not set(marketing_codes) <= allowed:
             rejected_count += 1
             if any(
-                offer.total_price_twd == price and offer.airline_code == primary
+                _offer_matches_item(
+                    offer,
+                    item,
+                    stops=case.max_stops,
+                    primary_code=primary,
+                )
                 for offer in result.offers
             ):
                 problems.append(
@@ -181,14 +227,17 @@ def _check_marketing_items(case: LiveCase, parsed, result) -> tuple[list[str], i
         if str(getattr(item, "type", "")).strip().lower() == "multi":
             accepted_multi_count += 1
         matched = any(
-            offer.total_price_twd == price
-            and offer.airline_code == primary
-            and offer.stops == case.max_stops
+            _offer_matches_item(
+                offer,
+                item,
+                stops=case.max_stops,
+                primary_code=primary,
+            )
             for offer in result.offers
         )
         if not matched:
             problems.append(
-                f"item {index} (marketing={marketing_codes}, price={price}) not in offers "
+                f"item {index} (marketing={marketing_codes}, price={item.price}) not in offers "
                 f"with primary {primary} and stops={case.max_stops}"
             )
     if case.expect_multi and accepted_multi_count == 0:
@@ -197,6 +246,52 @@ def _check_marketing_items(case: LiveCase, parsed, result) -> tuple[list[str], i
             f"accepted_multi={accepted_multi_count} rejected={rejected_count}"
         )
     return problems, accepted_count, accepted_multi_count, rejected_count
+
+
+def _check_rejected_items(
+    provider: FastFlightsProvider,
+    parsed,
+    *,
+    query,
+    criteria: SearchCriteria,
+    departure_date: date,
+    return_date: date,
+    max_stops: int,
+) -> tuple[list[str], int]:
+    problems: list[str] = []
+    allowed = set(criteria.airlines)
+    rejected_expected = 0
+    for index, item in enumerate(parsed):
+        details = _item_marketing_details(item)
+        if details is None:
+            continue
+        if details != "invalid":
+            marketing_codes = {
+                carrier.code
+                for detail in details
+                for carrier in detail.marketing
+            }
+            if marketing_codes and marketing_codes <= allowed:
+                continue
+        rejected_expected += 1
+        single = ResultList()
+        single.metadata = getattr(parsed, "metadata", None)
+        single.append(item)
+        offers = provider._parse_offers(
+            single,
+            criteria=criteria,
+            departure_date=departure_date,
+            return_date=return_date,
+            query=query,
+            queried_at=NOW,
+            max_stops=max_stops,
+        )
+        if offers:
+            problems.append(
+                f"item {index} (marketing={details if details == 'invalid' else sorted(marketing_codes)}) "
+                f"was accepted with allowlist {sorted(allowed)}"
+            )
+    return problems, rejected_expected
 
 
 async def run_cases() -> int:
@@ -295,25 +390,20 @@ async def run_cases() -> int:
                 if query is None:
                     problems.append("no query captured for allowlist rejection check")
                 else:
-                    restricted_offers = provider._parse_offers(
+                    rejection_problems, rejected_expected = _check_rejected_items(
+                        provider,
                         parsed,
+                        query=query,
                         criteria=restricted,
                         departure_date=case.date_start,
                         return_date=case.date_end,
-                        query=query,
-                        queried_at=NOW,
                         max_stops=case.max_stops,
                     )
-                    if restricted_offers:
-                        problems.append(
-                            "real MULTI item was accepted despite DE missing "
-                            "from allowlist"
-                        )
-                    else:
-                        print(
-                            "  allowlist rejection check: real MULTI item "
-                            "dropped without DE (offers=0)"
-                        )
+                    problems.extend(rejection_problems)
+                    print(
+                        "  allowlist rejection check: rejected_expected_items="
+                        f"{rejected_expected} problems={len(rejection_problems)}"
+                    )
 
             # The same parsed NH/BR shared flights must be rejected when only
             # the operating carrier BR is selected.
@@ -329,25 +419,20 @@ async def run_cases() -> int:
                 if query is None:
                     problems.append("no query captured for codeshare rejection check")
                 else:
-                    restricted_offers = provider._parse_offers(
+                    rejection_problems, rejected_expected = _check_rejected_items(
+                        provider,
                         parsed,
+                        query=query,
                         criteria=restricted,
                         departure_date=case.date_start,
                         return_date=case.date_end,
-                        query=query,
-                        queried_at=NOW,
                         max_stops=case.max_stops,
                     )
-                    if restricted_offers:
-                        problems.append(
-                            "NH-marketed shared flights were accepted when only "
-                            "operating BR was selected"
-                        )
-                    else:
-                        print(
-                            "  codeshare rejection check: NH-marketed flights "
-                            "dropped when only BR selected (offers=0)"
-                        )
+                    problems.extend(rejection_problems)
+                    print(
+                        "  codeshare rejection check: rejected_expected_items="
+                        f"{rejected_expected} problems={len(rejection_problems)}"
+                    )
 
             if problems:
                 failures += 1
