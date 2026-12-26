@@ -356,21 +356,6 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tg_persisted.json()["destination"], "NRT")
         self.assertEqual(tg_persisted.json()["date_start"], "2027-03-01")
         self.assertEqual(tg_persisted.json()["airlines"], ["JL"])
-
-        # The settings page no longer calls reset, but the legacy endpoint is
-        # still authenticated and isolated per user.
-        reset = await client2.post("/api/line-web/reset", headers=auth)
-        self.assertEqual(reset.status_code, 200)
-        self.assertEqual(reset.json()["destination"], "FUK")
-        self.assertEqual(reset.json()["notify"], {"enabled": False, "time": None})
-        self.assertEqual(
-            app2.state.store.get_user_search_settings("line:U-a").destination,
-            None,
-        )
-        tg_after_line_reset = await client2.get(
-            "/api/line-web/settings", headers=tg_auth
-        )
-        self.assertEqual(tg_after_line_reset.json()["destination"], "NRT")
         self.assertEqual(verify_signature(b"{}", "", "secret"), False)
 
 

@@ -21,7 +21,9 @@ from tests.helpers import (
     make_offer,
     make_settings,
     message_text_content,
+    remove_notify_setting,
     render_line_message,
+    seed_notify_setting,
 )
 from travelbot.api import _handle_event, create_app
 from travelbot.config import load_settings
@@ -706,8 +708,8 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             NOW,
         )
         baseline = self.store.get_user_search_settings("line:U-allowed")
-        self.store.save_notify_setting(
-            "line:U-allowed", "21:30", date(2026, 12, 22), NOW
+        seed_notify_setting(
+            self.store, "line:U-allowed", "21:30", date(2026, 12, 22), NOW
         )
         notify_baseline = self.store.get_notify_setting("line:U-allowed")
         await self._send_command("invalid-query", "U-allowed", "/result abc")
@@ -897,8 +899,8 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.app.state.service.provider = provider
-        self.store.save_notify_setting(
-            "line:U-allowed", "09:00", NOW.date(), NOW
+        seed_notify_setting(
+            self.store, "line:U-allowed", "09:00", NOW.date(), NOW
         )
         await self._send_command("query-notify-on", "U-allowed", "/result")
         self.assertEqual(
@@ -912,7 +914,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(provider.plans), 1)
         self.assertEqual(self.store.search_count(NOW.date()), 1)
 
-        self.store.disable_notify("line:U-allowed", NOW)
+        remove_notify_setting(self.store, "line:U-allowed")
         await self._send_command("query-notify-off", "U-allowed", "/result")
         self.assertEqual(len(self.line.reply_requests), 2)
         self.assertIsInstance(
@@ -957,8 +959,8 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             clock=lambda: NOW,
         )
         app.state.store.register_recipient("line", "U-a", NOW)
-        app.state.store.save_notify_setting(
-            "line:U-a", "09:00", NOW.date(), NOW
+        seed_notify_setting(
+            app.state.store, "line:U-a", "09:00", NOW.date(), NOW
         )
         async with app.router.lifespan_context(app):
             result = await app.state.service.tick_due_notifications(NOW)

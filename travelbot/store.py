@@ -485,7 +485,7 @@ class NotificationStore:
         The web API validates the full candidate first; this guard still
         rejects invalid values before opening the write transaction so callers
         cannot leave a partially applied bundle. Disabling notify deletes the
-        notify row (keeping today's daily-push state), matching ``disable_notify``.
+        notify row while keeping today's daily-push state.
         """
         if (
             not isinstance(destination, str)
@@ -576,23 +576,6 @@ class NotificationStore:
                 self._connection.execute("ROLLBACK")
                 raise
 
-    def clear_user_search_settings(self, user_id: str) -> None:
-        with self._lock:
-            self._connection.execute("BEGIN IMMEDIATE")
-            try:
-                self._connection.execute(
-                    "DELETE FROM user_search_settings WHERE user_id = ?",
-                    (user_id,),
-                )
-                self._connection.execute(
-                    "DELETE FROM user_airline_settings WHERE user_id = ?",
-                    (user_id,),
-                )
-                self._connection.execute("COMMIT")
-            except Exception:
-                self._connection.execute("ROLLBACK")
-                raise
-
     def get_notify_setting(self, user_id: str) -> UserNotifySettings:
         """Return a validated per-user daily push setting (default disabled)."""
         with self._lock:
@@ -647,75 +630,6 @@ class NotificationStore:
             daily_time=raw_time,
             start_date=start_date,
         )
-
-    def save_notify_setting(
-        self,
-        user_id: str,
-        daily_time: str,
-        start_date: date,
-        now: datetime,
-    ) -> None:
-        if not isinstance(daily_time, str) or not NOTIFY_TIME_PATTERN.fullmatch(
-            daily_time
-        ):
-            raise ValueError("daily_time must use strict HH:MM (24-hour).")
-        if not isinstance(start_date, date):
-            raise ValueError("start_date must be a date.")
-        with self._lock:
-            self._connection.execute(
-                """
-                INSERT INTO user_notify_settings(
-                    user_id, enabled, daily_time, start_date, updated_at
-                ) VALUES (?, 1, ?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    enabled = 1,
-                    daily_time = excluded.daily_time,
-                    start_date = excluded.start_date,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    user_id,
-                    daily_time,
-                    start_date.isoformat(),
-                    now.isoformat(),
-                ),
-            )
-
-    def disable_notify(
-        self, user_id: str, now: datetime | None = None
-    ) -> None:
-        """Turn off daily push and clear its time; keeps today's push state."""
-        with self._lock:
-            self._connection.execute(
-                "DELETE FROM user_notify_settings WHERE user_id = ?",
-                (user_id,),
-            )
-
-    def clear_notify_setting(
-        self,
-        user_id: str,
-        local_date: date,
-        now: datetime | None = None,
-    ) -> None:
-        """/reset: clear notify setting and today's daily push state."""
-        with self._lock:
-            self._connection.execute("BEGIN IMMEDIATE")
-            try:
-                self._connection.execute(
-                    "DELETE FROM user_notify_settings WHERE user_id = ?",
-                    (user_id,),
-                )
-                self._connection.execute(
-                    """
-                    DELETE FROM user_daily_push_state
-                    WHERE user_id = ? AND local_date = ?
-                    """,
-                    (user_id, local_date.isoformat()),
-                )
-                self._connection.execute("COMMIT")
-            except Exception:
-                self._connection.execute("ROLLBACK")
-                raise
 
     def claim_due_notify_users(
         self,

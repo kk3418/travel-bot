@@ -28,6 +28,7 @@ from tests.helpers import (
     FakeLineClient,
     make_date_result,
     make_offer,
+    seed_notify_setting,
 )
 from travelbot.api import create_app
 from travelbot.bot.message import CarouselMessage
@@ -539,8 +540,8 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                     app.state.store.get_notify_setting("line:U-c").enabled
                 )
                 for key in ("line:U-a", "line:U-c"):
-                    app.state.store.save_notify_setting(
-                        key, "09:00", NOW.date(), NOW
+                    seed_notify_setting(
+                        app.state.store, key, "09:00", NOW.date(), NOW
                     )
 
                 # Daily push is not blocked by the short limit but still

@@ -17,6 +17,8 @@ from tests.helpers import (
     make_date_result,
     make_offer,
     make_settings,
+    remove_notify_setting,
+    seed_notify_setting,
 )
 from travelbot.api import (
     QUERY_NO_RESULTS_MESSAGE,
@@ -988,8 +990,8 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
             airlines=("9C",),
         )
         self.store.save_user_search_settings("line:U-allowed", saved, NOW)
-        self.store.save_notify_setting(
-            "line:U-allowed", "09:00", NOW.date(), NOW
+        seed_notify_setting(
+            self.store, "line:U-allowed", "09:00", NOW.date(), NOW
         )
         response = await self.client.get(QUERY_PATH, headers=self._auth_headers())
         self.assertEqual(response.status_code, 200)
@@ -1012,8 +1014,8 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_notify_settings_do_not_change_api_contract_or_push(
         self,
     ) -> None:
-        self.store.save_notify_setting(
-            "line:U-allowed", "09:00", date(2026, 12, 14), NOW
+        seed_notify_setting(
+            self.store, "line:U-allowed", "09:00", date(2026, 12, 14), NOW
         )
         response = await self.client.get(
             QUERY_PATH, headers=self._auth_headers()
@@ -1033,7 +1035,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.line.replies, [])
         self.assertEqual(len(self.provider.plans), 1)
 
-        self.store.disable_notify("line:U-allowed", NOW)
+        remove_notify_setting(self.store, "line:U-allowed")
         second = await self.client.get(
             QUERY_PATH,
             headers=self._auth_headers(),

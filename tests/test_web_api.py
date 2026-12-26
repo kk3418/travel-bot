@@ -20,6 +20,7 @@ from tests.helpers import (
     make_date_result,
     make_offer,
     make_settings,
+    seed_notify_setting,
 )
 from travelbot.api import create_app
 from travelbot.bot.message import CarouselMessage, StatusMessage
@@ -341,9 +342,15 @@ class LineWebAuthApiTests(LineWebApiTestBase):
         token_a = await self.long_token("U-a")
         token_b = await self.long_token("U-b")
         response = await self.client.put(
-            "/api/line-web/settings/destination",
+            "/api/line-web/settings",
             headers=self.bearer(token_a),
-            json={"destination": "KIX"},
+            json={
+                "destination": "KIX",
+                "date_start": DEFAULT_START.isoformat(),
+                "date_end": DEFAULT_END.isoformat(),
+                "airlines": sorted(self.settings.airlines),
+                "notify": {"enabled": False},
+            },
         )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["destination"], "KIX")
@@ -361,9 +368,15 @@ class LineWebAuthApiTests(LineWebApiTestBase):
         self.assertEqual(b.json()["destination"], "FUK")
 
         await self.client.put(
-            "/api/line-web/settings/destination",
+            "/api/line-web/settings",
             headers=self.bearer(token_a),
-            json={"destination": "NRT"},
+            json={
+                "destination": "NRT",
+                "date_start": DEFAULT_START.isoformat(),
+                "date_end": DEFAULT_END.isoformat(),
+                "airlines": sorted(self.settings.airlines),
+                "notify": {"enabled": False},
+            },
         )
         self.assertEqual(
             self.store.get_user_search_settings("line:U-b").destination,
@@ -442,8 +455,8 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
             ),
             NOW,
         )
-        self.store.save_notify_setting(
-            "line:U-user", "10:30", TODAY, NOW
+        seed_notify_setting(
+            self.store, "line:U-user", "10:30", TODAY, NOW
         )
         response = await self.client.get(
             "/api/line-web/settings", headers=self.bearer(token)
@@ -854,325 +867,31 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
         self.assertEqual(stored.date_end, old_end)
         self.assertEqual(stored.destination, "KIX")
 
-    async def test_AC3_destination_update_normalizes_validates_and_persists(
-        self,
-    ) -> None:
+    async def test_AC2_removed_per_field_endpoints_return_404(self) -> None:
+        """The settings page only uses the bundle PUT; the six removed
+        per-field/reset routes must no longer exist (Starlette's default 404,
+        no custom handler)."""
         token = await self.long_token()
         headers = self.bearer(token)
-        response = await self.client.put(
-            "/api/line-web/settings/destination",
-            headers=headers,
-            json={"destination": " kix "},
-        )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["destination"], "KIX")
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-user").destination,
-            "KIX",
-        )
-        self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(TODAY), 0)
-
-        for body in (
-            {"destination": "XX"},
-            {"destination": "TPE"},
-            {"destination": 123},
-            {"destination": "FUK "},
+        for method, path in (
+            ("PUT", "/api/line-web/settings/destination"),
+            ("PUT", "/api/line-web/settings/dates"),
+            ("PUT", "/api/line-web/settings/airlines"),
+            ("POST", "/api/line-web/settings/airlines/reset"),
+            ("PUT", "/api/line-web/notify"),
+            ("POST", "/api/line-web/reset"),
         ):
-            with self.subTest(body=body):
-                invalid = await self.client.put(
-                    "/api/line-web/settings/destination",
-                    headers=headers,
-                    json=body,
+            with self.subTest(f"{method} {path}"):
+                response = await self.client.request(
+                    method, path, headers=headers, json={}
                 )
-                if body["destination"] == "FUK ":
-                    self.assertEqual(invalid.status_code, 200)
-                    self.assertEqual(invalid.json()["destination"], "FUK")
-                else:
-                    self.assertEqual(invalid.status_code, 400)
-                    self.assertEqual(invalid.json()["error"], "invalid_request")
-                    self.assertEqual(invalid.json()["field"], "destination")
-        malformed = await self.client.put(
-            "/api/line-web/settings/destination",
-            headers=headers,
-            content=b"[]",
-        )
-        self.assertEqual(malformed.status_code, 400)
-        self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(TODAY), 0)
-
-    async def test_AC2_ADD4_dates_validation_has_no_upper_range_cap(self) -> None:
-        token = await self.long_token()
-        headers = self.bearer(token)
-        same_day = await self.client.put(
-            "/api/line-web/settings/dates",
-            headers=headers,
-            json={"date_start": TODAY.isoformat(), "date_end": TODAY.isoformat()},
-        )
-        self.assertEqual(same_day.status_code, 200)
-        self.assertEqual(same_day.json()["date_start"], TODAY.isoformat())
-        self.assertEqual(same_day.json()["date_end"], TODAY.isoformat())
-
-        long_range = await self.client.put(
-            "/api/line-web/settings/dates",
-            headers=headers,
-            json={"date_start": "2030-01-01", "date_end": "2030-02-15"},
-        )
-        self.assertEqual(long_range.status_code, 200)
-        self.assertEqual(long_range.json()["date_start"], "2030-01-01")
-        self.assertEqual(long_range.json()["date_end"], "2030-02-15")
-        saved = self.store.get_user_search_settings("line:U-user")
-        self.assertEqual(saved.date_start, date(2030, 1, 1))
-        self.assertEqual(saved.date_end, date(2030, 2, 15))
-
-        for body, field in (
-            (
-                {
-                    "date_start": (TODAY - timedelta(days=1)).isoformat(),
-                    "date_end": TODAY.isoformat(),
-                },
-                "date_start",
-            ),
-            (
-                {"date_start": "2027-02-10", "date_end": "2027-02-09"},
-                "date_start",
-            ),
-            ({"date_start": "2027-2-8", "date_end": "2027-02-09"}, "date_start"),
-            (
-                {"date_start": "2027-02-08", "date_end": "2027-02-30"},
-                "date_end",
-            ),
-            ({"date_start": "2027-02-08"}, "date_end"),
-            ({"date_start": 1, "date_end": "2027-02-09"}, "date_start"),
-        ):
-            with self.subTest(body=body):
-                invalid = await self.client.put(
-                    "/api/line-web/settings/dates",
-                    headers=headers,
-                    json=body,
-                )
-                self.assertEqual(invalid.status_code, 400)
-                self.assertEqual(invalid.json()["error"], "invalid_request")
-                self.assertEqual(invalid.json()["field"], field)
+                self.assertEqual(response.status_code, 404)
+                self.assertEqual(response.json(), {"detail": "Not Found"})
         self.assertEqual(
-            self.store.get_user_search_settings("line:U-user").date_start,
-            date(2030, 1, 1),
-        )
-        self.assertEqual(self.provider.plans, [])
-
-    async def test_AC4_airlines_update_custom_add_reset_and_validation(self) -> None:
-        token = await self.long_token()
-        headers = self.bearer(token)
-        response = await self.client.put(
-            "/api/line-web/settings/airlines",
-            headers=headers,
-            json={"airlines": [" ci ", "br", "CI"]},
-        )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["airlines"], ["BR", "CI"])
-
-        added = await self.client.put(
-            "/api/line-web/settings/airlines",
-            headers=headers,
-            json={"airlines": ["BR", "CI", "zz"]},
-        )
-        self.assertEqual(added.status_code, 200)
-        self.assertEqual(added.json()["airlines"], ["BR", "CI", "ZZ"])
-
-        await self.client.put(
-            "/api/line-web/settings/destination",
-            headers=headers,
-            json={"destination": "KIX"},
-        )
-        reset = await self.client.post(
-            "/api/line-web/settings/airlines/reset", headers=headers
-        )
-        self.assertEqual(reset.status_code, 200)
-        self.assertEqual(
-            reset.json()["airlines"], sorted(self.settings.airlines)
-        )
-        self.assertEqual(reset.json()["destination"], "KIX")
-        self.assertIsNone(
-            self.store.get_user_search_settings("line:U-user").airlines
-        )
-
-        for body in (
-            {"airlines": []},
-            {"airlines": ["C"]},
-            {"airlines": ["CI", "!!"]},
-            {"airlines": ["CI", 123]},
-            {"airlines": "CI"},
-            {},
-        ):
-            with self.subTest(body=body):
-                invalid = await self.client.put(
-                    "/api/line-web/settings/airlines",
-                    headers=headers,
-                    json=body,
-                )
-                self.assertEqual(invalid.status_code, 400)
-                self.assertEqual(invalid.json()["error"], "invalid_request")
-                self.assertEqual(invalid.json()["field"], "airlines")
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-user").airlines, None
-        )
-        self.assertEqual(self.provider.plans, [])
-
-    async def test_AC5_notify_rules_disable_preserves_push_state_and_validation(
-        self,
-    ) -> None:
-        token = await self.long_token()
-        headers = self.bearer(token)
-        later = await self.client.put(
-            "/api/line-web/notify",
-            headers=headers,
-            json={"enabled": True, "time": "10:30"},
-        )
-        self.assertEqual(later.status_code, 200)
-        self.assertEqual(later.json()["notify"], {"enabled": True, "time": "10:30"})
-        self.assertEqual(
-            self.store.get_notify_setting("line:U-user").start_date, TODAY
-        )
-
-        for time_value, expected_start in (
-            ("09:00", TODAY + timedelta(days=1)),
-            ("08:00", TODAY + timedelta(days=1)),
-            ("23:59", TODAY),
-        ):
-            with self.subTest(time=time_value):
-                response = await self.client.put(
-                    "/api/line-web/notify",
-                    headers=headers,
-                    json={"enabled": True, "time": time_value},
-                )
-                self.assertEqual(response.status_code, 200)
-                self.assertEqual(
-                    self.store.get_notify_setting(
-                        "line:U-user"
-                    ).start_date,
-                    expected_start,
-                )
-
-        before_invalid = self.store.get_notify_setting("line:U-user")
-        for body, field in (
-            ({"enabled": True, "time": "9:00"}, "time"),
-            ({"enabled": True, "time": "24:00"}, "time"),
-            ({"enabled": True, "time": "23:60"}, "time"),
-            ({"enabled": True, "time": "09:00:00"}, "time"),
-            ({"enabled": True, "time": ""}, "time"),
-            ({"enabled": True}, "time"),
-            ({"enabled": True, "time": 900}, "time"),
-            ({"enabled": "true", "time": "10:00"}, "enabled"),
-            ({"time": "10:00"}, "enabled"),
-        ):
-            with self.subTest(body=body):
-                invalid = await self.client.put(
-                    "/api/line-web/notify", headers=headers, json=body
-                )
-                self.assertEqual(invalid.status_code, 400)
-                self.assertEqual(invalid.json()["field"], field)
-                self.assertEqual(
-                    self.store.get_notify_setting("line:U-user"),
-                    before_invalid,
-                )
-
-        self.store.record_daily_push_state(
-            "line:U-user", TODAY, "claimed", NOW
-        )
-        disabled = await self.client.put(
-            "/api/line-web/notify",
-            headers=headers,
-            json={"enabled": False},
-        )
-        self.assertEqual(disabled.status_code, 200)
-        self.assertEqual(
-            disabled.json()["notify"], {"enabled": False, "time": None}
-        )
-        self.assertFalse(
-            self.store.get_notify_setting("line:U-user").enabled
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-user", TODAY), "claimed"
-        )
-        self.assertEqual(self.provider.plans, [])
-
-    async def test_AC6_reset_clears_personal_settings_and_only_today_state(
-        self,
-    ) -> None:
-        token_a = await self.long_token("U-a")
-        token_b = await self.long_token("U-b")
-        headers_a = self.bearer(token_a)
-        headers_b = self.bearer(token_b)
-        self.store.save_user_search_settings(
-            "line:U-a",
-            UserSearchSettings(
-                destination="KIX",
-                date_start=date(2030, 1, 1),
-                date_end=date(2030, 1, 10),
-                airlines=("CI",),
-            ),
-            NOW,
-        )
-        self.store.save_notify_setting("line:U-a", "10:30", TODAY, NOW)
-        self.store.record_daily_push_state("line:U-a", TODAY, "claimed", NOW)
-        self.store.record_daily_push_state(
-            "line:U-a", TODAY - timedelta(days=1), "claimed", NOW
-        )
-        self.store.save_user_search_settings(
-            "line:U-b",
-            UserSearchSettings(destination="NRT"),
-            NOW,
-        )
-        self.store.save_notify_setting("line:U-b", "11:00", TODAY, NOW)
-
-        response = await self.client.post(
-            "/api/line-web/reset", headers=headers_a
-        )
-        self.assertEqual(response.status_code, 200)
-        data = response.json()
-        self.assertEqual(data["destination"], "FUK")
-        self.assertEqual(data["date_start"], DEFAULT_START.isoformat())
-        self.assertEqual(data["date_end"], DEFAULT_END.isoformat())
-        self.assertEqual(data["airlines"], sorted(self.settings.airlines))
-        self.assertEqual(data["notify"], {"enabled": False, "time": None})
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-a"),
+            self.store.get_user_search_settings("line:U-user"),
             UserSearchSettings(),
         )
-        self.assertFalse(self.store.get_notify_setting("line:U-a").enabled)
-        self.assertIsNone(
-            self.store.get_daily_push_state("line:U-a", TODAY)
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state(
-                "line:U-a", TODAY - timedelta(days=1)
-            ),
-            "claimed",
-        )
-        self.assertEqual(
-            self.store.get_user_search_settings("line:U-b").destination,
-            "NRT",
-        )
-        self.assertTrue(
-            self.store.get_notify_setting("line:U-b").enabled
-        )
-        self.assertEqual(
-            (
-                await self.client.get(
-                    "/api/line-web/settings", headers=headers_b
-                )
-            ).json()["destination"],
-            "NRT",
-        )
-        self.assertEqual(
-            (
-                await self.client.get(
-                    "/api/line-web/settings", headers=headers_a
-                )
-            ).status_code,
-            200,
-        )
-        self.assertEqual(self.provider.plans, [])
+        self.assertFalse(self.store.get_notify_setting("line:U-user").enabled)
 
 
 class LineWebQueryTests(LineWebApiTestBase):
@@ -1370,11 +1089,14 @@ class LineWebQueryTests(LineWebApiTestBase):
                             self.assertEqual(first.status_code, 200)
                             self.assertEqual(first.json()["status"], "results")
                             updated = await client.put(
-                                "/api/line-web/settings/dates",
+                                "/api/line-web/settings",
                                 headers=headers,
                                 json={
+                                    "destination": "KIX",
                                     "date_start": "2027-02-08",
                                     "date_end": "2027-02-13",
+                                    "airlines": sorted(settings.airlines),
+                                    "notify": {"enabled": False},
                                 },
                             )
                             self.assertEqual(updated.status_code, 200)

@@ -17,11 +17,14 @@ from tests.helpers import (
     FakeLineClient,
     FakeTelegramClient,
     expected_line_quick_reply_items,
+    clear_notify_and_today_push_state,
     make_date_result,
     make_offer,
     make_settings,
     register_recipients,
+    remove_notify_setting,
     render_line_message,
+    seed_notify_setting,
 )
 from travelbot.api import _line_event_to_inbound, create_app
 from travelbot.bot.base import (
@@ -1840,7 +1843,7 @@ class MultiChannelDailyPushTests(unittest.IsolatedAsyncioTestCase):
                 ),
                 NOW,
             )
-            store.save_notify_setting(key, "09:00", NOW.date(), NOW)
+            seed_notify_setting(store, key, "09:00", NOW.date(), NOW)
         provider = FakeFlightProvider(
             (make_date_result(date(2027, 2, 8), offers=(make_offer(),)),)
         )
@@ -1941,7 +1944,7 @@ class MultiChannelDailyPushTests(unittest.IsolatedAsyncioTestCase):
                     ),
                     NOW,
                 )
-                store.save_notify_setting(key, "09:00", NOW.date(), NOW)
+                seed_notify_setting(store, key, "09:00", NOW.date(), NOW)
             provider = FakeFlightProvider(
                 (make_date_result(date(2027, 2, 8), offers=(make_offer(),)),)
             )
@@ -1990,7 +1993,7 @@ class MultiChannelDailyPushTests(unittest.IsolatedAsyncioTestCase):
                 ),
                 NOW,
             )
-            store.save_notify_setting(key, "09:00", NOW.date(), NOW)
+            seed_notify_setting(store, key, "09:00", NOW.date(), NOW)
         provider = FakeFlightProvider(
             (make_date_result(date(2027, 2, 8), offers=(make_offer(),)),)
         )
@@ -2023,7 +2026,7 @@ class MultiChannelDailyPushTests(unittest.IsolatedAsyncioTestCase):
             ),
             NOW,
         )
-        store.save_notify_setting("telegram:123", "09:00", NOW.date(), NOW)
+        seed_notify_setting(store, "telegram:123", "09:00", NOW.date(), NOW)
         offers = make_offers(20)
         provider = FakeFlightProvider(
             (make_date_result(date(2027, 2, 8), offers=offers),)
@@ -2090,7 +2093,7 @@ class MultiChannelDailyPushTests(unittest.IsolatedAsyncioTestCase):
                 ),
                 NOW,
             )
-            store.save_notify_setting(key, "09:00", NOW.date(), NOW)
+            seed_notify_setting(store, key, "09:00", NOW.date(), NOW)
         provider = FakeFlightProvider(
             (
                 make_date_result(
@@ -2232,7 +2235,8 @@ class _NotifyTestBase(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         current = self.clock_value
         store.register_recipient("line", user, current)
-        store.save_notify_setting(
+        seed_notify_setting(
+            store,
             f"line:{user}",
             time_value,
             notify_start_date(time_value, current),
@@ -2247,7 +2251,8 @@ class _NotifyTestBase(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         current = self.clock_value
         store.register_recipient("telegram", chat_id, current)
-        store.save_notify_setting(
+        seed_notify_setting(
+            store,
             f"telegram:{chat_id}",
             time_value,
             notify_start_date(time_value, current),
@@ -2257,15 +2262,15 @@ class _NotifyTestBase(unittest.IsolatedAsyncioTestCase):
     def _disable_line_notify(
         self, store: NotificationStore, user: str
     ) -> None:
-        store.disable_notify(f"line:{user}", self.clock_value)
+        remove_notify_setting(store, f"line:{user}")
 
     def _reset_line_settings(
         self, store: NotificationStore, user: str
     ) -> None:
         key = f"line:{user}"
         current = self.clock_value
-        store.clear_user_search_settings(key)
-        store.clear_notify_setting(key, current.date(), current)
+        store.save_user_search_settings(key, UserSearchSettings(), current)
+        clear_notify_and_today_push_state(store, key, current.date())
 
 
 class NotifyDailyPushTests(_NotifyTestBase):
@@ -2659,7 +2664,7 @@ class NotifyDailyPushTests(_NotifyTestBase):
             "quota_exhausted",
         )
 
-        store.disable_notify("line:U-a", self.clock_value)
+        remove_notify_setting(store, "line:U-a")
         self.clock_value = datetime(2026, 12, 15, 9, 0, tzinfo=tz)
         result = await service.run_daily_search()
         self.assertEqual(result.status, "notified")
