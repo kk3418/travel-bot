@@ -22,6 +22,7 @@ from tests.helpers import (
     make_offer,
     make_settings,
     message_text_content,
+    clear_notify_and_today_push_state,
     seed_notify_setting,
 )
 from travelbot.bot.base import (
@@ -2152,6 +2153,12 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         self.store.save_user_search_settings(
             "line:U-a", UserSearchSettings(), NOW
         )
+        # Also clear the notify row: the original scenario reset both, and
+        # depending on "no notify was seeded" would silently break if this
+        # test later gains a notify seed.
+        clear_notify_and_today_push_state(
+            self.store, "line:U-a", NOW.date()
+        )
         criteria = service.effective_criteria(line_recipient("U-a"))
         self.assertEqual(criteria.destination, "FUK")
         self.assertEqual(criteria.date_start, date(2026, 12, 15))
@@ -2348,6 +2355,12 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         self.store.save_user_search_settings(
             "line:U-a", UserSearchSettings(), NOW
         )
+        # Also clear the notify row: the original scenario reset both, and
+        # depending on "no notify was seeded" would silently break if this
+        # test later gains a notify seed.
+        clear_notify_and_today_push_state(
+            self.store, "line:U-a", NOW.date()
+        )
         criteria = service.effective_criteria(line_recipient("U-a"))
         self.assertEqual(criteria.date_start, date(2026, 12, 17))
         self.assertEqual(criteria.date_end, date(2026, 12, 24))
@@ -2391,6 +2404,12 @@ class SearchSettingsPersonalizationTests(ServiceTestsBase):
         # Clearing overrides restores the dynamic default dates.
         self.store.save_user_search_settings(
             "line:U-a", UserSearchSettings(), NOW
+        )
+        # Also clear the notify row: the original scenario reset both, and
+        # depending on "no notify was seeded" would silently break if this
+        # test later gains a notify seed.
+        clear_notify_and_today_push_state(
+            self.store, "line:U-a", NOW.date()
         )
         criteria = service.effective_criteria(line_recipient("U-a"))
         self.assertEqual(criteria.date_start, date(2027, 1, 3))

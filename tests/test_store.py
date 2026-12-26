@@ -913,6 +913,13 @@ class WebSettingsBundleStoreTests(unittest.TestCase):
 
         self.store.close()
         self.store = NotificationStore(self.path)
+        # The first bundle's notify opt-in must survive the reopen before
+        # the disable save overwrites it: this pins the cross-restart
+        # persistence the removed save_notify_setting test used to cover.
+        persisted = self.store.get_notify_setting("line:U-1")
+        self.assertTrue(persisted.enabled)
+        self.assertEqual(persisted.daily_time, "10:30")
+        self.assertEqual(persisted.start_date, self.now.date())
         self.store.save_web_settings_bundle(
             "line:U-1",
             destination="NRT",
