@@ -2,13 +2,12 @@ from __future__ import annotations
 
 from datetime import date
 
+from .bot.compose import MAX_COMPOSED_OFFERS as MAX_RESULT_OFFERS
 from .models import (
     DateSearchResult,
     FlightOffer,
     SearchOutcome,
 )
-
-MAX_RESULT_OFFERS = 20
 
 
 def select_outcome(
