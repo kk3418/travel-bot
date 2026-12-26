@@ -1306,6 +1306,86 @@ class WebSettingsJsTests(unittest.TestCase):
 """)
 
 
+    def test_AC5_web_results_show_codeshare_tag_and_compact_fallback_parts(self) -> None:
+        self._run(r"""
+(async () => {
+  const calls = [];
+  const savedBodies = [];
+  const baseOffer = {
+    origin: "TPE",
+    destination: "FUK",
+    departure_date: "2026-12-24",
+    return_date: "2026-12-31",
+    departure_time: "08:30:00",
+    arrival_time: "12:00:00",
+    duration_minutes: 210,
+    total_price_twd: 16780,
+    booking_url: "https://www.google.com/travel/flights/search?x=1",
+    source: "Google Flights（fast-flights）",
+    queried_at: "2026-12-23T09:00:00+08:00",
+    airline: "台灣虎航",
+    airline_code: "IT",
+  };
+  const env = makeEnv(
+    bootstrapFetch(calls, savedBodies, {
+      queryImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: "results",
+          offers: [
+            Object.assign({}, baseOffer, { airline_tag: "" }),
+            Object.assign({}, baseOffer, {
+              airline: "全日空航空",
+              airline_code: "NH",
+              airline_tag: "承攬：長榮航空",
+              total_price_twd: 15980,
+            }),
+            Object.assign({}, baseOffer, {
+              airline: "法國航空",
+              airline_code: "AF",
+              airline_tag: "承攬：中華航空",
+              stops: 1,
+              total_price_twd: 14980,
+            }),
+          ],
+          failed_dates: [],
+        }),
+      }),
+    }),
+    { stored: "long-token" }
+  );
+  await env.fire();
+  env.elements.queryButton.click();
+  await flush(10);
+  const cards = env.elements.resultsList.children;
+  assert.strictEqual(cards.length, 3);
+  function tags(card) {
+    return card.children.filter((child) => child.className.includes("offer-tag"));
+  }
+  assert.strictEqual(tags(cards[0]).length, 0);
+  assert.strictEqual(cards[0].children[0].textContent, "台灣虎航（IT）");
+
+  const sharedTags = tags(cards[1]);
+  assert.strictEqual(sharedTags.length, 1);
+  assert.match(sharedTags[0].className, /offer-tag-codeshare/);
+  assert.strictEqual(sharedTags[0].children[0].textContent, "承攬");
+  assert.strictEqual(sharedTags[0].children[0].className, "offer-tag-prefix");
+  assert.strictEqual(sharedTags[0].children[1].textContent, "：長榮航空");
+  assert.strictEqual(sharedTags[0].children[1].className, "offer-tag-detail");
+  assert.strictEqual(cards[1].children[0].textContent, "全日空航空（NH）");
+  assert.ok(!cards[1].children[0].textContent.includes("承攬："));
+
+  const bothTags = tags(cards[2]);
+  assert.strictEqual(bothTags.length, 2);
+  assert.strictEqual(bothTags[0].textContent, "轉機 1 次");
+  assert.strictEqual(bothTags[1].children[0].textContent, "承攬");
+  assert.strictEqual(bothTags[1].children[1].textContent, "：中華航空");
+  assert.strictEqual(cards[2].children[0].textContent, "法國航空（AF）");
+  console.log("OK");
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
     def test_AC4_AC5_limit_checkbox_shows_airline_section_and_validates(
         self,
     ) -> None:

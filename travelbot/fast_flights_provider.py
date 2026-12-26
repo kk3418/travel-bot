@@ -24,6 +24,7 @@ from fast_flights.model import (
 from fast_flights.parser import ResultList
 from selectolax.lexbor import LexborHTMLParser
 
+from .bot.texts import CODESHARE_TAG_PREFIX
 from .codes import AIRLINE_PATTERN as _AIRLINE_CODE
 from .models import DateSearchResult, FlightOffer, SearchCriteria
 
@@ -343,10 +344,12 @@ class FastFlightsProvider:
                 arrival_time, time
             ):
                 continue
+            raw_details, raw_state = _segment_raw_details(segment_details)
             if allowed:
                 identity, drop_reason = self._restricted_airline_identity(
                     item,
-                    segment_details,
+                    raw_details,
+                    raw_state,
                     allowed=allowed,
                     name_to_code=name_to_code,
                     code_to_name=code_to_name,
@@ -360,11 +363,15 @@ class FastFlightsProvider:
                         getattr(item, "airlines", None),
                     )
                     continue
-                airline_code, airline = identity
+                airline_code, airline, airline_tag = identity
             else:
-                identity = _unrestricted_airline_identity(
-                    item, name_to_code, code_to_name
-                )
+                if raw_state == "valid":
+                    assert raw_details is not None
+                    identity = _raw_airline_identity(raw_details, code_to_name)
+                else:
+                    identity = _unrestricted_airline_identity(
+                        item, name_to_code, code_to_name
+                    )
                 if identity is None:
                     logger.warning(
                         "Dropping itinerary without any airline identity for %s on %s: %s",
@@ -373,7 +380,7 @@ class FastFlightsProvider:
                         getattr(item, "airlines", None),
                     )
                     continue
-                airline_code, airline = identity
+                airline_code, airline, airline_tag = identity
             key = (airline_code or airline, departure_time, arrival_time, price)
             if key in seen:
                 continue
@@ -386,6 +393,7 @@ class FastFlightsProvider:
                     return_date=return_date,
                     airline=airline,
                     airline_code=airline_code,
+                    airline_tag=airline_tag,
                     departure_time=departure_time,
                     arrival_time=arrival_time,
                     duration_minutes=total_duration,
@@ -408,59 +416,40 @@ class FastFlightsProvider:
     def _restricted_airline_identity(
         self,
         item: Any,
-        segment_details: list[dict[str, object]],
+        raw_details: list[_SegmentAirlineDetails] | None,
+        raw_state: str,
         *,
         allowed: set[str],
         name_to_code: dict[str, str],
         code_to_name: dict[str, str],
-    ) -> tuple[tuple[str, str] | None, str]:
-        raw_details = [entry.get("airline_details") for entry in segment_details]
-        if any(detail is not None for detail in raw_details):
-            if not all(
-                isinstance(detail, _SegmentAirlineDetails)
+    ) -> tuple[tuple[str, str, str] | None, str]:
+        if raw_state == "valid":
+            assert raw_details is not None
+            matched = any(
+                any(carrier.code in allowed for carrier in detail.marketing)
+                or detail.operating is not None
+                and detail.operating.code in allowed
                 for detail in raw_details
-            ):
-                return None, "unverifiable marketing/operating carrier data"
-            marketing_lists: list[tuple[_Carrier, ...]] = []
-            shared_operators: list[_Carrier] = []
-            for detail in raw_details:
-                assert isinstance(detail, _SegmentAirlineDetails)
-                if not detail.valid or not detail.marketing or detail.operating is None:
-                    return None, "unverifiable marketing/operating carrier data"
-                codes = {carrier.code for carrier in detail.marketing}
-                missing = sorted(codes - allowed)
-                if missing:
-                    return None, f"marketing carriers outside allowlist {missing}"
-                marketing_lists.append(detail.marketing)
-                if detail.operating.code not in codes:
-                    shared_operators.append(detail.operating)
-            if not marketing_lists:
-                return None, "no marketing carriers"
-            primary = marketing_lists[0][0]
-            primary_name = _carrier_display_name(primary, code_to_name)
-            if shared_operators:
-                operator_names: list[str] = []
-                seen_operator_codes: set[str] = set()
-                for operating in shared_operators:
-                    if operating.code in seen_operator_codes:
-                        continue
-                    seen_operator_codes.add(operating.code)
-                    operator_names.append(
-                        _carrier_display_name(operating, code_to_name)
-                    )
-                airline = f"{primary_name}（承攬：{'、'.join(operator_names)}）"
-            else:
-                airline = primary_name
-            return (primary.code, airline), ""
+            )
+            if not matched:
+                return (
+                    None,
+                    f"no marketing/operating carriers in allowlist {sorted(allowed)}",
+                )
+            return _raw_airline_identity(raw_details, code_to_name), ""
+        if raw_state == "malformed":
+            return None, "unverifiable marketing/operating carrier data"
 
         visible_codes = self._visible_airline_codes(item, name_to_code)
         if visible_codes is None:
             return None, "unverifiable airlines"
         if not visible_codes:
             return None, "no visible airlines"
-        outside = sorted(visible_codes - allowed)
-        if outside:
-            return None, f"airlines outside allowlist {outside}"
+        if not (visible_codes & allowed):
+            return (
+                None,
+                f"airlines outside allowlist {sorted(visible_codes)}",
+            )
         airline_code = _primary_code(item, visible_codes, name_to_code)
         airline = code_to_name.get(airline_code)
         if not airline:
@@ -468,7 +457,7 @@ class FastFlightsProvider:
             airline = (
                 names[0] if isinstance(names, list) and names else airline_code
             )
-        return (airline_code, airline), ""
+        return (airline_code, airline, ""), ""
 
     @staticmethod
     def _visible_airline_codes(
@@ -513,7 +502,10 @@ def build_query(
 ) -> Query:
     if max_stops not in (0, 1):
         raise ValueError("max_stops must be 0 (direct) or 1 (one stop).")
-    airlines = list(criteria.airlines) if criteria.airlines else None
+    # Airline restrictions are applied locally after parsing every Google
+    # result (marketing OR operating carrier on any segment). Sending a
+    # Google airline filter would hide operating-carrier matches because
+    # Google's filter follows the marketing carrier.
     return create_query(
         flights=[
             FlightQuery(
@@ -521,14 +513,14 @@ def build_query(
                 from_airport=criteria.origin,
                 to_airport=criteria.destination,
                 max_stops=max_stops,
-                airlines=airlines,
+                airlines=None,
             ),
             FlightQuery(
                 date=return_date.isoformat(),
                 from_airport=criteria.destination,
                 to_airport=criteria.origin,
                 max_stops=max_stops,
-                airlines=airlines,
+                airlines=None,
             ),
         ],
         seat="economy",
@@ -540,12 +532,63 @@ def build_query(
     )
 
 
+def _segment_raw_details(
+    segment_details: list[dict[str, object]],
+) -> tuple[list[_SegmentAirlineDetails] | None, str]:
+    """Classify parsed per-segment marketing/operating carrier details.
+
+    Returns (details, "valid"), (None, "missing") when no segment carries raw
+    details (legacy fixtures), or (None, "malformed") when any segment is
+    incomplete or invalid.
+    """
+    raw_details = [entry.get("airline_details") for entry in segment_details]
+    if not any(detail is not None for detail in raw_details):
+        return None, "missing"
+    if not all(
+        isinstance(detail, _SegmentAirlineDetails) for detail in raw_details
+    ):
+        return None, "malformed"
+    details: list[_SegmentAirlineDetails] = [
+        detail for detail in raw_details if isinstance(detail, _SegmentAirlineDetails)
+    ]
+    for detail in details:
+        if not detail.valid or not detail.marketing or detail.operating is None:
+            return None, "malformed"
+    return details, "valid"
+
+
+def _raw_airline_identity(
+    details: list[_SegmentAirlineDetails],
+    code_to_name: dict[str, str],
+) -> tuple[str, str, str]:
+    """Marketing primary carrier and shared operating tag from raw details."""
+    primary = details[0].marketing[0]
+    primary_name = _carrier_display_name(primary, code_to_name)
+    shared_operators: list[_Carrier] = []
+    for detail in details:
+        assert detail.operating is not None
+        marketing_codes = {carrier.code for carrier in detail.marketing}
+        if detail.operating.code not in marketing_codes:
+            shared_operators.append(detail.operating)
+    if not shared_operators:
+        return primary.code, primary_name, ""
+    operator_names: list[str] = []
+    seen_operator_codes: set[str] = set()
+    for operating in shared_operators:
+        if operating.code in seen_operator_codes:
+            continue
+        seen_operator_codes.add(operating.code)
+        operator_names.append(_carrier_display_name(operating, code_to_name))
+    tag = f"{CODESHARE_TAG_PREFIX}{'、'.join(operator_names)}"
+    return primary.code, primary_name, tag
+
+
 def _unrestricted_airline_identity(
     item: Any,
     name_to_code: dict[str, str],
     code_to_name: dict[str, str],
-) -> tuple[str, str] | None:
-    """Best-effort (airline_code, airline_name) for unrestricted searches.
+) -> tuple[str, str, str] | None:
+    """Best-effort identity for unrestricted searches without valid raw data.
 
     Accepts airlines outside the repository catalog and multi-carrier
     itineraries whose names cannot all be mapped to metadata codes. Returns
@@ -576,7 +619,7 @@ def _unrestricted_airline_identity(
         airline = code
     if not code and not airline:
         return None
-    return code, airline
+    return code, airline, ""
 
 
 def _primary_code(

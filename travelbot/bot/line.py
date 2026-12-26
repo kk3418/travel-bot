@@ -17,6 +17,7 @@ from .compose import (
     OFFERS_PER_MESSAGE as CAROUSEL_OFFERS_PER_MESSAGE,
     _format_duration,
     _format_time,
+    compact_offer_airline_tag,
     paginate_with_tail_degradation,
 )
 from .message import (
@@ -172,6 +173,26 @@ def _bubble_text(text: str, **options: object) -> dict[str, object]:
     return {"type": "text", "text": text, "wrap": True, **options}
 
 
+def _offer_tag_box(text: str) -> dict[str, object]:
+    return {
+        "type": "box",
+        "layout": "vertical",
+        "cornerRadius": "4px",
+        "backgroundColor": "#FFF3CD",
+        "paddingAll": "2px",
+        "paddingStart": "6px",
+        "paddingEnd": "6px",
+        "contents": [
+            _bubble_text(
+                text,
+                size="xs",
+                color="#8A5A00",
+                weight="bold",
+            )
+        ],
+    }
+
+
 def build_offer_bubble(offer: FlightOffer) -> dict[str, object]:
     """One Flex bubble per offer, carrying every text-layout field."""
     (
@@ -182,40 +203,22 @@ def build_offer_bubble(offer: FlightOffer) -> dict[str, object]:
         disclaimer,
         source_line,
     ) = _offer_detail_lines(offer)
+    tags: list[str] = []
+    if offer.stops == 1:
+        tags.append(TRANSFER_TAG_TEXT)
+    if offer.airline_tag:
+        tags.append(offer.airline_tag)
     header_contents: list[dict[str, object]] = [
         _bubble_text("✈️ 低價機票提醒", weight="bold", size="lg"),
     ]
-    if offer.stops == 1:
-        header_contents = [
+    for tag in tags:
+        header_contents.append(
             {
                 "type": "box",
                 "layout": "horizontal",
-                "alignItems": "center",
-                "spacing": "sm",
-                "contents": [
-                    _bubble_text(
-                        "✈️ 低價機票提醒", weight="bold", size="lg"
-                    ),
-                    {
-                        "type": "box",
-                        "layout": "vertical",
-                        "cornerRadius": "4px",
-                        "backgroundColor": "#FFF3CD",
-                        "paddingAll": "2px",
-                        "paddingStart": "6px",
-                        "paddingEnd": "6px",
-                        "contents": [
-                            _bubble_text(
-                                TRANSFER_TAG_TEXT,
-                                size="xs",
-                                color="#8A5A00",
-                                weight="bold",
-                            )
-                        ],
-                    },
-                ],
+                "contents": [_offer_tag_box(tag)],
             }
-        ]
+        )
     return {
         "type": "bubble",
         "header": {
@@ -461,6 +464,7 @@ def compose_carousel(outcome: SearchOutcome) -> tuple[Message, ...]:
         per_page=CAROUSEL_OFFERS_PER_MESSAGE,
         max_pages=CAROUSEL_MAX_MESSAGES,
         page_fits=flex_page_fits,
+        degrade_item=compact_offer_airline_tag,
     )
     dropped += loop_dropped
 

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import TypeVar
+
+from ..models import FlightOffer
+from .texts import CODESHARE_COMPACT_TAG_TEXT
 
 ItemT = TypeVar("ItemT")
 
@@ -30,21 +34,30 @@ def _format_duration(minutes: int) -> str:
     return f"{remainder} 分"
 
 
+def compact_offer_airline_tag(offer: FlightOffer) -> FlightOffer:
+    """Return a copy with the compact shared-flight tag ("承攬")."""
+    if not offer.airline_tag or offer.airline_tag == CODESHARE_COMPACT_TAG_TEXT:
+        return offer
+    return replace(offer, airline_tag=CODESHARE_COMPACT_TAG_TEXT)
+
+
 def paginate_with_tail_degradation(
     items: Sequence[ItemT],
     *,
     per_page: int,
     max_pages: int,
     page_fits: Callable[[tuple[ItemT, ...]], bool],
+    degrade_item: Callable[[ItemT], ItemT] | None = None,
 ) -> tuple[list[tuple[ItemT, ...]], int]:
     """Split items into pages, dropping tail items when a page overflows.
 
     Walks ``items`` in ``per_page`` chunks for at most ``max_pages`` pages.
-    When a chunk does not fit, items are popped from the tail until it
-    does; the first page that had to drop ends pagination so the result
-    stays a cheapest-first prefix. Returns ``(pages, dropped)`` where
-    ``dropped`` counts the popped items plus everything after the
-    degraded page.
+    When a chunk does not fit and ``degrade_item`` is provided, the whole
+    chunk is retried in degraded form before any item is dropped. Items are
+    then popped from the tail until the page fits; the first page that had
+    to drop ends pagination so the result stays a cheapest-first prefix.
+    Returns ``(pages, dropped)`` where ``dropped`` counts the popped items
+    plus everything after the degraded page.
     """
     pages: list[tuple[ItemT, ...]] = []
     dropped = 0
@@ -52,7 +65,14 @@ def paginate_with_tail_degradation(
         if len(pages) >= max_pages:
             break
         original = list(items[start : start + per_page])
-        chunk = list(original)
+        page = tuple(original)
+        if degrade_item is not None and not page_fits(page):
+            degraded = tuple(degrade_item(item) for item in original)
+            if page_fits(degraded):
+                pages.append(degraded)
+                continue
+            page = degraded
+        chunk = list(page)
         while chunk and not page_fits(tuple(chunk)):
             chunk.pop()
             dropped += 1
