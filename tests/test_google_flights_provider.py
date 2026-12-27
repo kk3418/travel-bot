@@ -2296,5 +2296,23 @@ class GoogleFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("逾時", results[0].error_message or "")
 
 
+    async def test_AC7_chrome_no_results_page_without_rpc_is_no_results(self) -> None:
+        calls = 0
+
+        def fetch(_):
+            nonlocal calls
+            calls += 1
+            return GoogleFlightsPage(html="", rpc_responses=(), no_results=True)
+
+        provider = GoogleFlightsProvider(
+            fetch_page=fetch,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(CRITERIA, now=NOW)
+        self.assertEqual(results[0].status, "no_results")
+        self.assertEqual(calls, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

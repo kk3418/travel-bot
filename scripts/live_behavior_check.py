@@ -13,6 +13,11 @@ offers each, max 20 offers) for two registered users (seeded through the
 one-time legacy env import), and verifies the same-day cache without sending a
 real LINE message. The query-endpoint check serves GET /explore-flights-price
 over a real HTTP socket with the real provider.
+
+Requires local Google Chrome (headless Chrome transport; override with
+TRAVEL_BOT_CHROME_PATH) and network access to Google Flights. If Chrome is
+missing or Google serves a verification page, the provider returns an error
+(not no_results); this script reports the failed live check.
 """
 
 from __future__ import annotations

@@ -323,6 +323,52 @@ class PageRunnerTests(unittest.TestCase):
             runner.run(self.query)
 
 
+    def test_AC8_non_200_rpc_response_raises_error(self) -> None:
+        cdp = FakeCdp(
+            state_fn=lambda _: make_state(found=46, has_button=False),
+            bodies={"r1": "initial-body"},
+        )
+        cdp.events.extend(rpc_events("r1"))
+        cdp.events.extend(rpc_events("r2", status=500))
+        runner = _PageRunner(cdp, deadline=time.monotonic() + 5.0)
+        with self.assertRaises(GoogleFlightsBrowserError) as raised:
+            runner.run(self.query)
+        self.assertIn("HTTP 500", str(raised.exception))
+
+    def test_AC8_non_aborted_rpc_failure_raises_error(self) -> None:
+        cdp = FakeCdp(
+            state_fn=lambda _: make_state(found=46, has_button=False),
+            bodies={"r1": "initial-body"},
+        )
+        cdp.events.extend(rpc_events("r1"))
+        cdp.events.extend(
+            [
+                {
+                    "method": "Network.requestWillBeSent",
+                    "params": {
+                        "requestId": "r2",
+                        "type": "Fetch",
+                        "request": {
+                            "url": "https://www.google.com/x/GetShoppingResults?f.sid=2",
+                            "method": "POST",
+                        },
+                    },
+                },
+                {
+                    "method": "Network.loadingFailed",
+                    "params": {
+                        "requestId": "r2",
+                        "errorText": "net::ERR_CONNECTION_REFUSED",
+                    },
+                },
+            ]
+        )
+        runner = _PageRunner(cdp, deadline=time.monotonic() + 5.0)
+        with self.assertRaises(GoogleFlightsBrowserError) as raised:
+            runner.run(self.query)
+        self.assertIn("ERR_CONNECTION_REFUSED", str(raised.exception))
+
+
 class ChromeLaunchAndPipeTests(unittest.TestCase):
     def test_find_chrome_executable_override_env_and_missing(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

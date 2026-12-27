@@ -452,6 +452,7 @@ class _PageRunner:
         self._requests: dict[str, dict[str, Any]] = {}
         self._pending_rpc: set[str] = set()
         self._rpc_bodies: list[str] = []
+        self._rpc_failures: list[str] = []
         self._session_id: str | None = None
         self._result_count: int | None = None
 
@@ -491,6 +492,14 @@ class _PageRunner:
                 request["url"] = str(response.get("url", request.get("url", "")))
                 request["status"] = response.get("status")
                 request["type"] = params.get("type", request.get("type"))
+                if (
+                    "GetShoppingResults" in str(request.get("url", ""))
+                    and request.get("status") != 200
+                ):
+                    self._rpc_failures.append(
+                        "Google Flights RPC returned HTTP "
+                        f"{request.get('status')}."
+                    )
             elif method == "Network.loadingFinished":
                 request_id = params.get("requestId")
                 if not isinstance(request_id, str):
@@ -498,10 +507,7 @@ class _PageRunner:
                 self._pending_rpc.discard(request_id)
                 request = self._requests.get(request_id, {})
                 url = str(request.get("url", ""))
-                if (
-                    "GetShoppingResults" in url
-                    and request.get("status") == 200
-                ):
+                if "GetShoppingResults" in url and request.get("status") == 200:
                     body = self._cdp.send(
                         "Network.getResponseBody",
                         {"requestId": request_id},
@@ -518,8 +524,19 @@ class _PageRunner:
                     self._rpc_bodies.append(text)
             elif method == "Network.loadingFailed":
                 request_id = params.get("requestId")
+                error_text = str(params.get("errorText", ""))
                 if isinstance(request_id, str):
                     self._pending_rpc.discard(request_id)
+                    request = self._requests.get(request_id, {})
+                    url = str(request.get("url", ""))
+                    if (
+                        "GetShoppingResults" in url
+                        and "ERR_ABORTED" not in error_text
+                    ):
+                        self._rpc_failures.append(
+                            "Google Flights RPC failed: "
+                            f"{error_text or 'network error'}."
+                        )
 
     def _drain_events(self, timeout: float = 0.15) -> None:
         self._process_events(self._cdp.take_events(timeout=timeout))
@@ -700,6 +717,8 @@ class _PageRunner:
             raise GoogleFlightsBrowserError(
                 "Google Flights RPC did not finish before completion."
             )
+        if self._rpc_failures:
+            raise GoogleFlightsBrowserError(self._rpc_failures[0])
         if not self._rpc_bodies:
             state = self._state()
             if bool(state.get("nores")):
@@ -725,26 +744,32 @@ def fetch_page_with_chrome(
     executable = find_chrome_executable(chrome_path)
     profile_dir = tempfile.mkdtemp(prefix="travelbot-chrome-")
     port = _free_port()
-    process = subprocess.Popen(
-        [
-            executable,
-            "--headless=new",
-            f"--remote-debugging-port={port}",
-            f"--user-data-dir={profile_dir}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-gpu",
-            "--lang=zh-TW",
-            "--window-size=1280,2400",
-            "about:blank",
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    process: subprocess.Popen[bytes] | None = None
     cdp: _CdpConnection | None = None
     try:
+        try:
+            process = subprocess.Popen(
+                [
+                    executable,
+                    "--headless=new",
+                    f"--remote-debugging-port={port}",
+                    f"--user-data-dir={profile_dir}",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-gpu",
+                    "--lang=zh-TW",
+                    "--window-size=1280,2400",
+                    "about:blank",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError as error:
+            raise GoogleFlightsBrowserError(
+                f"無法啟動 Google Chrome：{error}"
+            ) from error
         ws_url, version_product = _wait_for_page_websocket(
             port, process, deadline=deadline
         )
@@ -759,16 +784,17 @@ def fetch_page_with_chrome(
     finally:
         if cdp is not None:
             cdp.close()
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-            process.wait(timeout=1.0)
-        except Exception:
+        if process is not None:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except Exception:
-                pass
-            try:
+                os.killpg(process.pid, signal.SIGTERM)
                 process.wait(timeout=1.0)
             except Exception:
-                pass
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except Exception:
+                    pass
+                try:
+                    process.wait(timeout=1.0)
+                except Exception:
+                    pass
         shutil.rmtree(profile_dir, ignore_errors=True)
