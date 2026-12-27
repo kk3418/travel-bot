@@ -3,10 +3,10 @@
 Google's ``GetShoppingResults`` RPC requires a browser-signed
 ``x-goog-batchexecute-bgr`` header, so plain HTTP clients are rejected with
 HTTP 200 payload-less ``ErrorResponse`` code 13.  This module drives a local
-headless Chrome through the DevTools Protocol over ``--remote-debugging-pipe``
-(Python stdlib only), loads the public search page with a desktop Chrome user
-agent, clicks "查看更多航班" until the list is complete, and captures the
-``GetShoppingResults`` response bodies for the existing parser.
+headless Chrome through the DevTools Protocol on a loopback port with a small
+Python stdlib WebSocket client, loads the public search page with a desktop
+Chrome user agent, clicks "查看更多航班" until the list is complete, and
+captures the ``GetShoppingResults`` response bodies for the existing parser.
 """
 
 from __future__ import annotations
@@ -17,10 +17,14 @@ import os
 import re
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -130,86 +134,165 @@ def _desktop_user_agent(product_version: str | None) -> str:
     )
 
 
-class _PipeCdp:
-    def __init__(
-        self,
-        executable: str,
-        profile_dir: str,
-        *,
-        deadline: float,
-    ) -> None:
+def _encode_client_frame(payload: bytes, opcode: int = 0x1) -> bytes:
+    header = bytearray([0x80 | opcode])
+    length = len(payload)
+    if length < 126:
+        header.append(0x80 | length)
+    elif length < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", length))
+    mask = os.urandom(4)
+    header.extend(mask)
+    masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
+    return bytes(header) + masked
+
+
+class _WebSocket:
+    def __init__(self, url: str, *, deadline: float) -> None:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme != "ws" or not parsed.hostname:
+            raise GoogleFlightsBrowserError(
+                "Invalid Chrome DevTools WebSocket URL."
+            )
+        port = parsed.port or 80
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
         self._deadline = deadline
-        env = dict(os.environ)
-        env["CHROME_BIN"] = executable
-        shell = 'exec 3<&0 4>&1; exec "$CHROME_BIN" "$@"'
-        args = [
-            "/bin/sh",
-            "-c",
-            shell,
-            "chrome",
-            "--headless=new",
-            "--remote-debugging-pipe",
-            f"--user-data-dir={profile_dir}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-gpu",
-            "--disable-extensions",
-            "--disable-component-update",
-            "--disable-background-networking",
-            "--lang=zh-TW",
-            "--accept-lang=zh-TW,zh,en",
-            "--window-size=1280,2400",
-            "about:blank",
-        ]
-        self._proc = subprocess.Popen(
-            args,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env=env,
-            start_new_session=True,
+        self._buffer = b""
+        self._send_lock = threading.Lock()
+        self._socket = socket.create_connection(
+            (parsed.hostname, port), timeout=self._remaining()
         )
+        self._socket.settimeout(self._remaining())
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        request = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {parsed.hostname}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self._socket.sendall(request.encode("ascii"))
+        response = b""
+        while b"\r\n\r\n" not in response:
+            try:
+                chunk = self._socket.recv(4096)
+            except socket.timeout as error:
+                raise TimeoutError(
+                    "Chrome DevTools WebSocket handshake timed out."
+                ) from error
+            if not chunk:
+                raise GoogleFlightsBrowserError(
+                    "Chrome DevTools WebSocket handshake failed."
+                )
+            response += chunk
+        header, self._buffer = response.split(b"\r\n\r\n", 1)
+        status_line = header.split(b"\r\n", 1)[0].decode("latin-1")
+        if " 101 " not in status_line:
+            raise GoogleFlightsBrowserError(
+                f"Chrome DevTools WebSocket upgrade rejected: {status_line}"
+            )
+        self._socket.settimeout(None)
+
+    def _remaining(self) -> float:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Google Flights Chrome request timed out.")
+        return remaining
+
+    def _recv_exact(self, size: int) -> bytes:
+        while len(self._buffer) < size:
+            chunk = self._socket.recv(max(4096, size - len(self._buffer)))
+            if not chunk:
+                raise GoogleFlightsBrowserError(
+                    "Chrome DevTools WebSocket closed unexpectedly."
+                )
+            self._buffer += chunk
+        data = self._buffer[:size]
+        self._buffer = self._buffer[size:]
+        return data
+
+    def send_text(self, text: str) -> None:
+        payload = _encode_client_frame(text.encode("utf-8"))
+        with self._send_lock:
+            self._socket.sendall(payload)
+
+    def recv_text(self) -> str:
+        fragments = bytearray()
+        started = False
+        while True:
+            first, second = self._recv_exact(2)
+            fin = bool(first & 0x80)
+            opcode = first & 0x0F
+            masked = bool(second & 0x80)
+            length = second & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._recv_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._recv_exact(8))[0]
+            mask = self._recv_exact(4) if masked else None
+            data = self._recv_exact(length)
+            if mask is not None:
+                data = bytes(
+                    byte ^ mask[index % 4] for index, byte in enumerate(data)
+                )
+            if opcode == 0x8:
+                raise GoogleFlightsBrowserError(
+                    "Chrome DevTools WebSocket closed."
+                )
+            if opcode == 0x9:
+                with self._send_lock:
+                    self._socket.sendall(_encode_client_frame(data, 0xA))
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode in (0x1, 0x2):
+                fragments = bytearray(data)
+                started = True
+                if fin:
+                    return fragments.decode("utf-8")
+            elif opcode == 0x0 and started:
+                fragments.extend(data)
+                if fin:
+                    return fragments.decode("utf-8")
+
+    def close(self) -> None:
+        try:
+            with self._send_lock:
+                self._socket.sendall(_encode_client_frame(b"", 0x8))
+        except Exception:
+            pass
+        try:
+            self._socket.close()
+        except Exception:
+            pass
+
+
+class _CdpConnection:
+    def __init__(self, websocket_url: str, *, deadline: float) -> None:
+        self._deadline = deadline
+        self._websocket = _WebSocket(websocket_url, deadline=deadline)
         self._condition = threading.Condition()
         self._next_id = 0
         self._responses: dict[int, dict[str, Any]] = {}
         self._events: list[dict[str, Any]] = []
         self._closed = False
-        self._buffer = b""
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
 
-    def _remaining(self, timeout: float | None = None) -> float:
-        remaining = self._deadline - time.monotonic()
-        if timeout is not None:
-            remaining = min(remaining, timeout)
-        if remaining <= 0:
-            raise TimeoutError("Google Flights Chrome request timed out.")
-        return remaining
-
     def _read_loop(self) -> None:
-        stdout = self._proc.stdout
-        if stdout is None:
-            return
-        fd = stdout.fileno()
-        while True:
-            try:
-                chunk = os.read(fd, 65536)
-            except OSError:
-                break
-            if not chunk:
-                break
-            self._buffer += chunk
+        try:
             while True:
-                separator = self._buffer.find(b"\0")
-                if separator < 0:
-                    break
-                raw = self._buffer[:separator]
-                self._buffer = self._buffer[separator + 1 :]
-                if not raw.strip():
-                    continue
+                raw = self._websocket.recv_text()
                 try:
-                    message = json.loads(raw.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                    message = json.loads(raw)
+                except json.JSONDecodeError:
                     continue
                 with self._condition:
                     if "id" in message:
@@ -217,9 +300,12 @@ class _PipeCdp:
                     elif "method" in message:
                         self._events.append(message)
                     self._condition.notify_all()
-        with self._condition:
-            self._closed = True
-            self._condition.notify_all()
+        except Exception:
+            pass
+        finally:
+            with self._condition:
+                self._closed = True
+                self._condition.notify_all()
 
     def send(
         self,
@@ -229,31 +315,30 @@ class _PipeCdp:
         session_id: str | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
+        del session_id
         with self._condition:
             self._next_id += 1
             message_id = self._next_id
         message: dict[str, Any] = {"id": message_id, "method": method}
         if params:
             message["params"] = params
-        if session_id is not None:
-            message["sessionId"] = session_id
-        payload = json.dumps(message, separators=(",", ":")).encode("utf-8") + b"\0"
-        stdin = self._proc.stdin
-        if stdin is None:
-            raise GoogleFlightsBrowserError("Chrome CDP stdin is closed.")
         try:
-            stdin.write(payload)
-            stdin.flush()
-        except (BrokenPipeError, OSError) as error:
+            self._websocket.send_text(json.dumps(message, separators=(",", ":")))
+        except OSError as error:
             raise GoogleFlightsBrowserError(
-                "Chrome closed the CDP pipe before the command was sent."
+                "Chrome closed the DevTools WebSocket before the command was sent."
             ) from error
-        call_deadline = time.monotonic() + self._remaining(timeout)
+        remaining = self._deadline - time.monotonic()
+        if timeout is not None:
+            remaining = min(remaining, timeout)
+        if remaining <= 0:
+            raise TimeoutError("Google Flights Chrome request timed out.")
+        call_deadline = time.monotonic() + remaining
         with self._condition:
             while message_id not in self._responses:
                 if self._closed:
                     raise GoogleFlightsBrowserError(
-                        "Chrome closed the CDP pipe unexpectedly."
+                        "Chrome closed the DevTools WebSocket unexpectedly."
                     )
                 left = call_deadline - time.monotonic()
                 if left <= 0:
@@ -270,7 +355,10 @@ class _PipeCdp:
         return result if isinstance(result, dict) else {}
 
     def take_events(self, timeout: float = 0.0) -> list[dict[str, Any]]:
-        wait = min(max(0.0, timeout), max(0.0, self._deadline - time.monotonic()))
+        wait = min(
+            max(0.0, timeout),
+            max(0.0, self._deadline - time.monotonic()),
+        )
         with self._condition:
             if not self._events and wait > 0:
                 self._condition.wait(wait)
@@ -280,40 +368,60 @@ class _PipeCdp:
 
     def close(self) -> None:
         try:
-            if self._proc.poll() is None:
-                try:
-                    self.send("Browser.close", timeout=1.5)
-                except Exception:
-                    pass
-        finally:
-            try:
-                self._proc.terminate()
-            except Exception:
-                pass
-            try:
-                self._proc.wait(timeout=1.5)
-            except Exception:
-                try:
-                    os.killpg(self._proc.pid, signal.SIGKILL)
-                except Exception:
-                    try:
-                        self._proc.kill()
-                    except Exception:
-                        pass
-                try:
-                    self._proc.wait(timeout=1.0)
-                except Exception:
-                    pass
-            for stream in (self._proc.stdin, self._proc.stdout):
-                try:
-                    if stream is not None:
-                        stream.close()
-                except Exception:
-                    pass
-            self._reader.join(timeout=0.5)
+            self._websocket.close()
+        except Exception:
+            pass
+        self._reader.join(timeout=0.5)
 
 
-def _evaluate(cdp: _PipeCdp, session_id: str, expression: str) -> Any:
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _wait_for_page_websocket(
+    port: int, process: subprocess.Popen[bytes], *, deadline: float
+) -> tuple[str, str]:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    list_url = f"http://127.0.0.1:{port}/json/list"
+    version_url = f"http://127.0.0.1:{port}/json/version"
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise GoogleFlightsBrowserError(
+                "Chrome exited before its DevTools endpoint was ready."
+            )
+        try:
+            with opener.open(list_url, timeout=0.5) as response:
+                targets = json.load(response)
+            with opener.open(version_url, timeout=0.5) as response:
+                version_data = json.load(response)
+            if isinstance(targets, list) and isinstance(version_data, dict):
+                page = next(
+                    (
+                        target
+                        for target in targets
+                        if isinstance(target, dict)
+                        and target.get("type") == "page"
+                        and isinstance(target.get("webSocketDebuggerUrl"), str)
+                    ),
+                    None,
+                )
+                if page is not None:
+                    product = str(
+                        version_data.get("Browser")
+                        or version_data.get("User-Agent")
+                        or ""
+                    )
+                    return str(page["webSocketDebuggerUrl"]), product
+        except Exception:
+            time.sleep(0.1)
+    raise GoogleFlightsBrowserError(
+        "Chrome DevTools endpoint did not become ready."
+    )
+
+
+def _evaluate(cdp: _CdpConnection, session_id: str, expression: str) -> Any:
     result = cdp.send(
         "Runtime.evaluate",
         {
@@ -331,9 +439,16 @@ def _evaluate(cdp: _PipeCdp, session_id: str, expression: str) -> Any:
 
 
 class _PageRunner:
-    def __init__(self, cdp: _PipeCdp, *, deadline: float) -> None:
+    def __init__(
+        self,
+        cdp: _CdpConnection,
+        *,
+        deadline: float,
+        product_version: str = "",
+    ) -> None:
         self._cdp = cdp
         self._deadline = deadline
+        self._product_version = product_version
         self._requests: dict[str, dict[str, Any]] = {}
         self._pending_rpc: set[str] = set()
         self._rpc_bodies: list[str] = []
@@ -427,34 +542,9 @@ class _PageRunner:
             )
 
     def run(self, query: GoogleFlightsQuery) -> BrowserFetchResult:
-        targets = self._cdp.send(
-            "Target.getTargets", timeout=self._remaining()
-        ).get("targetInfos", [])
-        page = next(
-            (
-                target
-                for target in targets
-                if isinstance(target, dict) and target.get("type") == "page"
-            ),
-            None,
-        )
-        if page is None or not isinstance(page.get("targetId"), str):
-            raise GoogleFlightsBrowserError(
-                "Chrome did not expose a page target."
-            )
-        attached = self._cdp.send(
-            "Target.attachToTarget",
-            {"targetId": page["targetId"], "flatten": True},
-            timeout=self._remaining(),
-        )
-        session_id = attached.get("sessionId")
-        if not isinstance(session_id, str):
-            raise GoogleFlightsBrowserError("Chrome did not attach to the page.")
+        session_id = "page"
         self._session_id = session_id
-        version = self._cdp.send(
-            "Browser.getVersion", timeout=self._remaining()
-        )
-        user_agent = _desktop_user_agent(str(version.get("product", "")))
+        user_agent = _desktop_user_agent(self._product_version)
         self._cdp.send(
             "Network.enable",
             {
@@ -634,11 +724,34 @@ def fetch_page_with_chrome(
     deadline = time.monotonic() + max(0.05, timeout_seconds)
     executable = find_chrome_executable(chrome_path)
     profile_dir = tempfile.mkdtemp(prefix="travelbot-chrome-")
-    cdp: _PipeCdp | None = None
+    port = _free_port()
+    process = subprocess.Popen(
+        [
+            executable,
+            "--headless=new",
+            f"--remote-debugging-port={port}",
+            f"--user-data-dir={profile_dir}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-gpu",
+            "--lang=zh-TW",
+            "--window-size=1280,2400",
+            "about:blank",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    cdp: _CdpConnection | None = None
     try:
-        cdp = _PipeCdp(executable, profile_dir, deadline=deadline)
-        runner = _PageRunner(cdp, deadline=deadline)
-        return runner.run(query)
+        ws_url, version_product = _wait_for_page_websocket(
+            port, process, deadline=deadline
+        )
+        cdp = _CdpConnection(ws_url, deadline=deadline)
+        return _PageRunner(
+            cdp, deadline=deadline, product_version=version_product
+        ).run(query)
     except TimeoutError as error:
         raise GoogleFlightsBrowserError(
             "Google Flights Chrome request timed out."
@@ -646,4 +759,16 @@ def fetch_page_with_chrome(
     finally:
         if cdp is not None:
             cdp.close()
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=1.0)
+        except Exception:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except Exception:
+                pass
+            try:
+                process.wait(timeout=1.0)
+            except Exception:
+                pass
         shutil.rmtree(profile_dir, ignore_errors=True)

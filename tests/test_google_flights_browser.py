@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import stat
-import sys
 import tempfile
 import time
 import unittest
@@ -16,11 +16,12 @@ from unittest.mock import patch
 from travelbot.google_flights_browser import (
     BrowserFetchResult,
     GoogleFlightsBrowserError,
+    _CdpConnection,
     _LOAD_MORE_JS,
-    _PipeCdp,
     _PageRunner,
     _STATE_JS,
     _desktop_user_agent,
+    _encode_client_frame,
     fetch_page_with_chrome,
     find_chrome_executable,
 )
@@ -114,12 +115,6 @@ class FakeCdp:
         timeout: float | None = None,
     ) -> dict:
         self.sent.append((method, params, session_id))
-        if method == "Target.getTargets":
-            return {"targetInfos": [{"type": "page", "targetId": "T1"}]}
-        if method == "Target.attachToTarget":
-            return {"sessionId": "S1"}
-        if method == "Browser.getVersion":
-            return {"product": "HeadlessChrome/159.0.8154.113"}
         if method == "Runtime.evaluate":
             expression = (params or {}).get("expression")
             if expression == _STATE_JS:
@@ -174,7 +169,11 @@ class PageRunnerTests(unittest.TestCase):
             bodies={"r1": "body-initial", "r2": "body-loadmore"},
         )
         cdp.events.extend(rpc_events("r1"))
-        runner = _PageRunner(cdp, deadline=time.monotonic() + 5.0)
+        runner = _PageRunner(
+            cdp,
+            deadline=time.monotonic() + 5.0,
+            product_version="Chrome/159.0.8154.113",
+        )
         result = runner.run(self.query)
         self.assertEqual(
             result, BrowserFetchResult(rpc_responses=("body-initial", "body-loadmore"))
@@ -198,7 +197,7 @@ class PageRunnerTests(unittest.TestCase):
         body_calls = [
             params["requestId"]
             for method, params, session_id in cdp.sent
-            if method == "Network.getResponseBody" and session_id == "S1"
+            if method == "Network.getResponseBody"
         ]
         self.assertEqual(body_calls, ["r1", "r2"])
 
@@ -352,51 +351,76 @@ class ChromeLaunchAndPipeTests(unittest.TestCase):
         )
         self.assertIn("Chrome/120.0.0.0", _desktop_user_agent(""))
 
-    def test_pipe_cdp_reads_nul_delimited_responses_and_events(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            fake = Path(temp_dir) / "fake_cdp.py"
-            fake.write_text(
-                f"#!{sys.executable}\n"
-                "import json, os, sys\n"
-                "buf = b''\n"
-                "while True:\n"
-                "    chunk = os.read(0, 4096)\n"
-                "    if not chunk:\n"
-                "        break\n"
-                "    buf += chunk\n"
-                "    while b'\\0' in buf:\n"
-                "        raw, buf = buf.split(b'\\0', 1)\n"
-                "        if not raw.strip():\n"
-                "            continue\n"
-                "        msg = json.loads(raw)\n"
-                "        method = msg.get('method')\n"
-                "        if method == 'Test.command':\n"
-                "            event = {'method': 'Test.event', 'params': {'x': 1}}\n"
-                "            os.write(1, json.dumps(event).encode() + b'\\0')\n"
-                "            result = {'ok': True, 'params': msg.get('params')}\n"
-                "        elif method == 'Browser.close':\n"
-                "            result = {}\n"
-                "        else:\n"
-                "            result = {'echo': msg.get('params')}\n"
-                "        reply = {'id': msg['id'], 'result': result}\n"
-                "        os.write(1, json.dumps(reply).encode() + b'\\0')\n"
-                "        if method == 'Browser.close':\n"
-                "            raise SystemExit(0)\n"
-            )
-            fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
-            cdp = _PipeCdp(
-                str(fake), temp_dir, deadline=time.monotonic() + 5.0
+    def test_cdp_connection_handles_commands_and_events(self) -> None:
+        class FakeWebSocket:
+            def __init__(self, url: str, *, deadline: float) -> None:
+                self.url = url
+                self.incoming: queue.Queue[str | None] = queue.Queue()
+                self.sent: list[dict] = []
+                self.closed = False
+
+            def send_text(self, text: str) -> None:
+                message = json.loads(text)
+                self.sent.append(message)
+                if message.get("method") == "Test.command":
+                    self.incoming.put(
+                        json.dumps(
+                            {"method": "Test.event", "params": {"x": 1}}
+                        )
+                    )
+                    self.incoming.put(
+                        json.dumps(
+                            {
+                                "id": message["id"],
+                                "result": {
+                                    "ok": True,
+                                    "params": message.get("params"),
+                                },
+                            }
+                        )
+                    )
+                else:
+                    self.incoming.put(
+                        json.dumps({"id": message["id"], "result": {}})
+                    )
+
+            def recv_text(self) -> str:
+                item = self.incoming.get()
+                if item is None:
+                    raise GoogleFlightsBrowserError("closed")
+                return item
+
+            def close(self) -> None:
+                self.closed = True
+                self.incoming.put(None)
+
+        with patch(
+            "travelbot.google_flights_browser._WebSocket", FakeWebSocket
+        ):
+            connection = _CdpConnection(
+                "ws://fake/devtools/page/1",
+                deadline=time.monotonic() + 5.0,
             )
             try:
-                result = cdp.send("Test.command", {"x": 1})
+                result = connection.send("Test.command", {"x": 1})
                 self.assertEqual(result, {"ok": True, "params": {"x": 1}})
-                events = cdp.take_events(0.5)
                 self.assertEqual(
-                    events,
+                    connection.take_events(0.5),
                     [{"method": "Test.event", "params": {"x": 1}}],
                 )
             finally:
-                cdp.close()
+                connection.close()
+
+    def test_encode_client_frame_masks_payload_and_length(self) -> None:
+        frame = _encode_client_frame(b"abc", 0x1)
+        self.assertEqual(frame[0], 0x81)
+        self.assertTrue(frame[1] & 0x80)
+        self.assertEqual(frame[1] & 0x7F, 3)
+        self.assertEqual(len(frame), 2 + 4 + 3)
+        large = _encode_client_frame(b"x" * 130, 0x2)
+        self.assertEqual(large[0], 0x82)
+        self.assertEqual(large[1] & 0x7F, 126)
+        self.assertEqual(int.from_bytes(large[2:4], "big"), 130)
 
     def test_fetch_page_with_chrome_cleans_up_on_transport_error(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -404,7 +428,16 @@ class ChromeLaunchAndPipeTests(unittest.TestCase):
             profile.mkdir()
             closed: list[bool] = []
 
-            class FakePipe:
+            class FakeProcess:
+                pid = 999999
+
+                def poll(self):
+                    return None
+
+                def wait(self, timeout=None):
+                    return 0
+
+            class FakeConnection:
                 def __init__(self, *args, **kwargs) -> None:
                     pass
 
@@ -425,9 +458,18 @@ class ChromeLaunchAndPipeTests(unittest.TestCase):
                 "travelbot.google_flights_browser.tempfile.mkdtemp",
                 return_value=str(profile),
             ), patch(
-                "travelbot.google_flights_browser._PipeCdp", FakePipe
+                "travelbot.google_flights_browser.subprocess.Popen",
+                return_value=FakeProcess(),
+            ), patch(
+                "travelbot.google_flights_browser._wait_for_page_websocket",
+                return_value=("ws://fake", "Chrome/159.0.8154.113"),
+            ), patch(
+                "travelbot.google_flights_browser._CdpConnection",
+                FakeConnection,
             ), patch(
                 "travelbot.google_flights_browser._PageRunner", FakeRunner
+            ), patch(
+                "travelbot.google_flights_browser.os.killpg"
             ):
                 with self.assertRaises(GoogleFlightsBrowserError):
                     fetch_page_with_chrome(self.query_for_test(), timeout_seconds=1.0)
@@ -435,7 +477,16 @@ class ChromeLaunchAndPipeTests(unittest.TestCase):
             self.assertFalse(profile.exists())
 
     def test_fetch_page_with_chrome_converts_timeout_and_cleans_up(self) -> None:
-        class TimeoutPipe:
+        class FakeProcess:
+            pid = 999999
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+        class TimeoutConnection:
             def close(self) -> None:
                 pass
 
@@ -453,11 +504,19 @@ class ChromeLaunchAndPipeTests(unittest.TestCase):
                 "travelbot.google_flights_browser.tempfile.mkdtemp",
                 return_value=str(profile),
             ), patch(
-                "travelbot.google_flights_browser._PipeCdp",
-                return_value=TimeoutPipe(),
+                "travelbot.google_flights_browser.subprocess.Popen",
+                return_value=FakeProcess(),
+            ), patch(
+                "travelbot.google_flights_browser._wait_for_page_websocket",
+                return_value=("ws://fake", "Chrome/159.0.8154.113"),
+            ), patch(
+                "travelbot.google_flights_browser._CdpConnection",
+                return_value=TimeoutConnection(),
             ), patch(
                 "travelbot.google_flights_browser._PageRunner",
                 return_value=TimeoutRunner(),
+            ), patch(
+                "travelbot.google_flights_browser.os.killpg"
             ):
                 with self.assertRaises(GoogleFlightsBrowserError) as raised:
                     fetch_page_with_chrome(self.query_for_test(), timeout_seconds=1.0)
