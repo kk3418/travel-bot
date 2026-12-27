@@ -120,10 +120,16 @@ async def deliver_claimed_users(
     failure_kinds: list[str] = []
 
     for criteria, overrides, members in groups.values():
+        max_stops_label = (
+            "unlimited"
+            if criteria.max_stops is None
+            else str(criteria.max_stops)
+        )
         group_label = (
             f"daily push {criteria.destination} "
             f"{criteria.date_start.isoformat()}..{criteria.date_end.isoformat()} "
-            f"airlines={','.join(criteria.airlines)}"
+            f"airlines={','.join(criteria.airlines)} "
+            f"max_stops={max_stops_label}"
         )
         try:
             outcome = await actions.search(

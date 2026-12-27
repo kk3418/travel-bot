@@ -174,15 +174,22 @@ class TravelBotService:
             recovered = recover_effective_criteria(
                 self.settings, overrides, today=today
             )
+            recovered_max_stops = (
+                "unlimited"
+                if recovered.max_stops is None
+                else str(recovered.max_stops)
+            )
             logger.warning(
                 "Stored settings for %s conflict with current config (%s); "
-                "recovered criteria: destination=%s dates=%s..%s airlines=%s.",
+                "recovered criteria: destination=%s dates=%s..%s "
+                "airlines=%s max_stops=%s.",
                 mask_user_id(user_id) if user_id else "daily group",
                 error,
                 recovered.destination,
                 recovered.date_start.isoformat(),
                 recovered.date_end.isoformat(),
                 ",".join(recovered.airlines),
+                recovered_max_stops,
             )
             return recovered
 

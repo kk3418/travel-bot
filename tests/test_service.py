@@ -4841,6 +4841,78 @@ class MaxStopsSearchTests(ServiceTestsBase):
         )
 
 
+class MaxStopsLoggingTests(ServiceTestsBase):
+    async def test_AC9_daily_push_log_label_includes_max_stops(self) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    return_date=date(2027, 2, 13),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, _, line = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+        )
+        self.store.save_user_search_settings(
+            "line:U-allowed",
+            UserSearchSettings(
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 13),
+                max_stops=1,
+            ),
+            NOW,
+        )
+        self.seed_notify("line:U-allowed")
+        line.fail_push_request_at = 1
+        with self.assertLogs("travelbot.service", level="WARNING") as logs:
+            result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "delivery_error")
+        messages = [record.getMessage() for record in logs.records]
+        self.assertTrue(
+            any("max_stops=1" in message and "push failed" in message for message in messages),
+            messages,
+        )
+
+    async def test_AC5_recovery_warning_includes_max_stops(self) -> None:
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    return_date=date(2027, 2, 13),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, _, _ = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+        )
+        self.store.save_user_search_settings(
+            "line:U-allowed",
+            UserSearchSettings(
+                destination="TPE",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 13),
+                max_stops=2,
+            ),
+            NOW,
+        )
+        with self.assertLogs("travelbot.service", level="WARNING") as logs:
+            criteria = service.effective_criteria(
+                line_recipient("U-allowed"), today=NOW.date()
+            )
+        self.assertEqual(criteria.max_stops, 2)
+        self.assertTrue(
+            any("max_stops=2" in record.getMessage() for record in logs.records),
+            [record.getMessage() for record in logs.records],
+        )
+
+
 class MaxStopsPushGroupingTests(ServiceTestsBase):
     async def test_AC9_daily_push_groups_same_minute_by_max_stops(self) -> None:
         direct_result = (
