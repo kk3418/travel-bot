@@ -40,7 +40,7 @@ PUBLIC_BASE_URL=https://<your-public-domain>
 - 使用者登記：接受的文字訊息、`/result`、`/help`、follow 會把 `(line, userId)` 寫入 SQLite 登記名單（重複不重複、保留首次登記順序、重啟保留）；postback 不登記。`follow` 即使缺 `replyToken`（不送歡迎、記 warning）仍會登記。LINE `unfollow` 會靜默移除該 userId 的推播登記（不推播、不回覆、保留個人搜尋設定、航空公司 override 與每日推播設定）；重新 follow 會重新登記並排在名單末端，若每日推播仍開啟即恢復到點推播（仍不補推、每日最多一次）。
 - 所有使用者共用 config 的 `origin` 與 `destination` 預設；查詢**預設不限航空公司**，僅在共用設定網頁勾選「僅限特定航空」並選取清單時才限制航空公司（`config.json` 已無 `airlines`）。可透過共用設定網頁各自覆寫 `destination`／日期／航空公司限制／每日推播；LINE 與 Telegram 設定 key 為 `channel:user_id`，互不影響。
 - 每日推播對象為「每日推播已開啟且目前在登記名單內」的使用者；只登記未開啟或已 unfollow 者不推播；沒有符合者 `run_daily_search` 回 `no_due_users`、不搜尋。
-- LINE push 訊息額度以收件人數計；`/result` 需要爬蟲時多送結果 push（ACK 是 reply；結果可能 1～4 則訊息物件同批送出），也會計入 push 額度。使用者變多時請注意 LINE push 額度。
+- LINE push 訊息額度以收件人數計；`/result` 需要爬蟲時多送結果 push（ACK 是 reply；結果可能 1～5 則訊息物件同批送出），也會計入 push 額度。使用者變多時請注意 LINE push 額度。
 
 ## 個人設定與 token 儲存
 

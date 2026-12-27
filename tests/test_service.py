@@ -4863,6 +4863,72 @@ class MaxStopsSearchTests(ServiceTestsBase):
         )
 
 
+class PrePushRecheckStatusTests(ServiceTestsBase):
+    async def test_AC6_all_skipped_group_existing_notified_partial_status(
+        self,
+    ) -> None:
+        departure = date(2027, 2, 8)
+        return_date = date(2027, 2, 13)
+        store = self.store
+
+        class DisablingProvider:
+            configured = True
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def search(self, criteria, *, now, max_stops=None):
+                self.calls += 1
+                if criteria.destination == "KIX":
+                    store._connection.execute(
+                        "DELETE FROM user_notify_settings WHERE user_id = ?",
+                        ("line:U-b",),
+                    )
+                return (
+                    make_date_result(
+                        criteria.date_start,
+                        return_date=criteria.date_end,
+                        offers=(
+                            make_offer(
+                                departure_date=criteria.date_start,
+                                return_date=criteria.date_end,
+                            ),
+                        ),
+                    ),
+                )
+
+        provider = DisablingProvider()
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            line_user_ids=("U-a", "U-b"),
+            date_start=departure,
+            date_end=return_date,
+        )
+        self.store.save_user_search_settings(
+            "line:U-b",
+            UserSearchSettings(
+                destination="KIX",
+                date_start=departure,
+                date_end=return_date,
+            ),
+            NOW,
+        )
+        self.seed_notify("line:U-a", "line:U-b")
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified_partial")
+        self.assertEqual(
+            self.store.get_daily_push_state("line:U-a", NOW.date()),
+            "notified",
+        )
+        self.assertEqual(
+            self.store.get_daily_push_state("line:U-b", NOW.date()),
+            None,
+        )
+        self.assertEqual(
+            [recipient for recipient, _ in line.push_requests], ["U-a"]
+        )
+
+
 class PushResultLimitTests(ServiceTestsBase):
     async def test_AC2_AC3_AC7_daily_push_default_and_each_limit_shares_search(
         self,

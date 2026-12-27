@@ -214,9 +214,19 @@ async def deliver_claimed_users(
 
         for channel, channel_members in _group_by_channel(members).items():
             for recipient in channel_members:
+                setting = actions.store.get_notify_setting(recipient.key)
+                # Compose before the pre-push re-check to preserve the
+                # existing group-level failure/partial status semantics when
+                # every recipient in a group became ineligible mid-search.
+                composed = compose_for(channel, setting.result_limit)
+                if isinstance(composed, str):
+                    if composed not in failure_kinds:
+                        failure_kinds.append(composed)
+                    actions.finish_states([recipient.key], local_date, composed)
+                    continue
+                messages = composed
                 # Pre-push re-check: unfollow/reset/disable/time/limit
                 # changes may happen while the provider search is in flight.
-                setting = actions.store.get_notify_setting(recipient.key)
                 state = actions.store.get_daily_push_state(
                     recipient.key, local_date
                 )
@@ -236,13 +246,6 @@ async def deliver_claimed_users(
                         recipient.key, local_date
                     )
                     continue
-                composed = compose_for(channel, setting.result_limit)
-                if isinstance(composed, str):
-                    if composed not in failure_kinds:
-                        failure_kinds.append(composed)
-                    actions.finish_states([recipient.key], local_date, composed)
-                    continue
-                messages = composed
                 push_now = actions.now()
                 if not actions.store.update_daily_push_state(
                     recipient.key, local_date, "pushing", push_now

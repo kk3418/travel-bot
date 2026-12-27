@@ -1379,6 +1379,42 @@ class LineWebQueryTests(LineWebApiTestBase):
         self.assertEqual(existing.json(), data)
         self.assertEqual(len(self.provider.plans), 1)
 
+    async def test_AC1_AC4_line_web_query_caps_at_25_and_ignores_personal_result_limit(
+        self,
+    ) -> None:
+        offers = tuple(
+            make_offer(
+                departure_date=DEFAULT_START,
+                return_date=DEFAULT_END,
+                total_price_twd=50000 - index,
+            )
+            for index in range(30)
+        )
+        self.provider.results = default_results(offers=offers)
+        seed_notify_setting(
+            self.store,
+            "line:U-user",
+            "09:00",
+            TODAY,
+            NOW,
+            result_limit=5,
+        )
+        token = await self.long_token()
+        response = await self.client.post(
+            "/api/line-web/query", headers=self.bearer(token)
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["status"], "results")
+        self.assertEqual(len(data["offers"]), 25)
+        self.assertEqual(
+            [offer["total_price_twd"] for offer in data["offers"]],
+            list(range(49971, 49996)),
+        )
+        self.assertEqual(
+            self.store.get_notify_setting("line:U-user").result_limit, 5
+        )
+
     async def test_AC7_no_results_message_is_web_copy(self) -> None:
         self.provider.results = (
             make_date_result(

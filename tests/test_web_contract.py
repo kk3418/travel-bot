@@ -130,7 +130,7 @@ class WebContractTests(unittest.TestCase):
         if node is None:
             self.skipTest("node is required for JS contract tests")
         expectations = {
-            "maxOffers": 25,
+            "maxOffers": MAX_COMPOSED_OFFERS,
             "defaultPushResultLimit": str(DEFAULT_PUSH_RESULT_LIMIT),
             "pushResultLimits": [str(value) for value in PUSH_RESULT_LIMIT_VALUES],
             "transferTags": {
