@@ -35,7 +35,6 @@ import time
 import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -158,10 +157,21 @@ def _desktop_user_agent(product_version: str | None) -> str:
     )
 
 
-@lru_cache(maxsize=2)
+_PLAYWRIGHT_EXECUTABLE_CACHE: dict[str, str] = {}
+_PLAYWRIGHT_EXECUTABLE_LOCK = threading.Lock()
+
+
 def _discover_playwright_executable_path(browsers_path: str | None) -> str | None:
-    """Return Playwright's managed full Chromium executable when installed."""
-    del browsers_path  # part of the cache key only
+    """Return Playwright's managed full Chromium executable when installed.
+
+    Only successful paths are cached, so installing Chromium later does not
+    require a process restart (a cached ``None`` would never recover).
+    """
+    cache_key = browsers_path or ""
+    with _PLAYWRIGHT_EXECUTABLE_LOCK:
+        cached = _PLAYWRIGHT_EXECUTABLE_CACHE.get(cache_key)
+    if _is_executable(cached):
+        return cached
     try:
         from playwright.sync_api import sync_playwright
     except Exception:
@@ -171,7 +181,9 @@ def _discover_playwright_executable_path(browsers_path: str | None) -> str | Non
             executable = playwright.chromium.executable_path
     except Exception:
         return None
-    if executable and Path(executable).is_file() and os.access(executable, os.X_OK):
+    if _is_executable(executable):
+        with _PLAYWRIGHT_EXECUTABLE_LOCK:
+            _PLAYWRIGHT_EXECUTABLE_CACHE[cache_key] = executable
         return executable
     return None
 
@@ -221,7 +233,8 @@ def find_chrome_executable(override: str | None = None) -> str:
             return candidate
     raise GoogleFlightsBrowserError(
         "找不到可用的瀏覽器執行檔；請執行 `python -m playwright install chromium`，"
-        "或安裝 Google Chrome／Chromium，或設定 TRAVEL_BOT_CHROME_PATH。"
+        "或安裝 Google Chrome／Chromium，或設定 TRAVEL_BOT_CHROME_PATH；"
+        "安裝後請重新啟動服務。"
     )
 
 
@@ -373,7 +386,19 @@ def _raw_browser_session(
             raise GoogleFlightsBrowserError(
                 f"無法透過 Playwright 控制瀏覽器：{error}"
             ) from error
-        yield browser
+        try:
+            yield browser
+        except Exception as error:
+            if watchdog is not None and watchdog.timed_out:
+                raise GoogleFlightsBrowserError(
+                    "Google Flights browser request timed out."
+                ) from error
+            raise
+        else:
+            if watchdog is not None and watchdog.timed_out:
+                raise GoogleFlightsBrowserError(
+                    "Google Flights browser request timed out."
+                )
     finally:
         if watchdog is not None:
             watchdog.stop()

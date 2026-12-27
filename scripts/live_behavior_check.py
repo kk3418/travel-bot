@@ -24,9 +24,10 @@ If the browser/signing path is unavailable or Google serves a verification
 page, the provider returns an error (not no_results); this script reports the
 failed live check rather than claiming success.
 
-`--check-fallback` additionally forces the offline signer to fail once (with
-dynamic dates) to verify the provider refreshes and falls back to a Playwright
-full-page fetch; it may be skipped when Google is rate-limiting live requests.
+`--check-fallback` additionally forces the offline signer to keep failing (both
+before and after the refresh attempt, with dynamic dates) to verify the provider
+refreshes and falls back to a Playwright full-page fetch; it may be skipped when
+Google is rate-limiting live requests.
 """
 
 from __future__ import annotations

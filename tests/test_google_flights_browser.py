@@ -630,14 +630,15 @@ class WatchdogAndDeadlineTests(unittest.TestCase):
                 side_effect=killpg,
             ):
                 started = time.monotonic()
-                with self.assertRaises(RuntimeError):
+                with self.assertRaises(GoogleFlightsBrowserError) as raised:
                     with _raw_browser_session(
                         "/fake/chrome", deadline=time.monotonic() + 0.05
                     ) as browser:
                         self.assertIs(browser, fake_browser)
                         self.assertTrue(blocked.wait(2.0))
-                        raise RuntimeError("unblocked by watchdog")
+                        raise RuntimeError("Target page, context or browser has been closed")
                 elapsed = time.monotonic() - started
+            self.assertIn("timed out", str(raised.exception))
             self.assertLess(elapsed, 1.0)
             self.assertIn(signal.SIGKILL, signals)
             self.assertFalse(profile.exists())
