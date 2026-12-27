@@ -5018,6 +5018,46 @@ class PushResultLimitTests(ServiceTestsBase):
         self.assertEqual([len(m.offers) for m in daily], [5])
         self.assertEqual(provider.calls, 1)
 
+    async def test_AC3_AC8_raw_prefix_limit_applied_before_channel_filtering(
+        self,
+    ) -> None:
+        departure = date(2027, 2, 8)
+        return_date = date(2027, 2, 13)
+        offers = tuple(
+            make_offer(
+                departure_date=departure,
+                return_date=return_date,
+                total_price_twd=10000 + index,
+                booking_url=(
+                    "https://www.google.com/travel/flights/search?tfs=oversized-"
+                    + "x" * 10000
+                    if index == 0
+                    else f"https://www.google.com/travel/flights/search?tfs=ok-{index}"
+                ),
+            )
+            for index in range(6)
+        )
+        provider = FakeFlightProvider(
+            (make_date_result(departure, return_date=return_date, offers=offers),)
+        )
+        service, _, line = self.make_service(
+            provider,
+            line_user_ids=("U-a",),
+            date_start=departure,
+            date_end=return_date,
+        )
+        self.seed_notify("line:U-a", result_limit=5)
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified")
+        messages = line.push_requests[0][1]
+        delivered = [
+            offer for message in messages for offer in message.offers  # type: ignore[union-attr]
+        ]
+        self.assertEqual(
+            [offer.total_price_twd for offer in delivered],
+            [10001, 10002, 10003, 10004],
+        )
+
     async def test_AC3_pre_push_recheck_uses_latest_result_limit(self) -> None:
         departure = date(2027, 2, 8)
         return_date = date(2027, 2, 13)
