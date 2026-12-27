@@ -4,31 +4,23 @@ import asyncio
 import json
 import logging
 import random
-import re
 import time
-import urllib.parse
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as datetime_time
 from typing import Any, Callable, Iterable
 
-import primp
 from selectolax.lexbor import LexborHTMLParser
 
 from .bot.texts import CODESHARE_TAG_PREFIX
 from .codes import AIRLINE_PATTERN as _AIRLINE_CODE
+from .google_flights_browser import fetch_page_with_chrome
 from .google_flights_query import FlightLegQuery, GoogleFlightsQuery
 from .models import DateSearchResult, FlightOffer, SearchCriteria
 
 logger = logging.getLogger(__name__)
 
 GOOGLE_FLIGHTS_URL = "https://www.google.com/travel/flights"
-GOOGLE_FLIGHTS_RPC_URL = (
-    "https://www.google.com/_/FlightsFrontendUi/data/"
-    "travel.frontend.flights.FlightsFrontendService/GetShoppingResults"
-)
 SOURCE = "Google Flights"
-_RPC_MORE_FLAG = 1
-_RPC_JSPB_HEADER = '["zh-TW","TW","TWD",1,null,[-480],null,null,7,[]]'
 
 FetchPage = Callable[[GoogleFlightsQuery], "GoogleFlightsPage"]
 ParsePage = Callable[["GoogleFlightsPage"], "ParsedResultList"]
@@ -51,8 +43,10 @@ class _SegmentAirlineDetails:
 class GoogleFlightsPage:
     """A fetched Google Flights search page and its shopping RPC responses."""
 
-    html: str
+    html: str = ""
     rpc_responses: tuple[str, ...] = ()
+    no_results: bool = False
+    result_count: int | None = None
 
 
 @dataclass
@@ -374,6 +368,8 @@ def _decode_html_payload(data: str) -> list[Any]:
         raise GoogleFlightsSourceError(
             "Google Flights result payload is malformed."
         ) from error
+    if payload is None or payload == []:
+        raise _NoFlightsFound("Google Flights reported no flights found.")
     if not isinstance(payload, list):
         raise GoogleFlightsSourceError(
             "Google Flights result payload has an unexpected shape."
@@ -583,20 +579,39 @@ def _convert_raw_item(item: list[Any], price: int) -> ParsedFlight | None:
 
 
 def parse_google_flights_page(page: GoogleFlightsPage) -> ParsedResultList:
-    """Parse the search page and every shopping RPC batch into one result list.
+    """Parse HTML and every shopping RPC response into one result list.
 
-    Google's initial HTML payload only holds a small subset of results; the
-    shopping RPC batches carry the complete list (and load-more results).
-    All payloads are merged, metadata is combined across frames, and any
-    malformed/error RPC batch fails the whole parse so partial results are
-    never presented as complete.
+    Each RPC response is a streaming batch: its ``wrb.fr`` payloads are
+    incremental updates (stale then updated prices).  For each response only
+    the last payload that contains results is authoritative; metadata is
+    merged across all payloads.  Results from the initial and load-more
+    responses are merged and later deduplicated by ``_parse_offers``.  Any
+    malformed/error batch fails the whole parse so partial results are never
+    presented as complete.
     """
     if not isinstance(page, GoogleFlightsPage):
         raise GoogleFlightsSourceError("Google Flights page payload is invalid.")
-    html_payload = _decode_html_payload(_extract_script_data(page.html))
-    payloads: list[list[Any]] = [html_payload]
+    if page.no_results and not page.rpc_responses and not page.html:
+        result = ParsedResultList()
+        result.metadata = ParsedMetadata()
+        return result
+    payloads: list[list[Any]] = []
+    if page.html:
+        payloads.append(_decode_html_payload(_extract_script_data(page.html)))
+    elif not page.rpc_responses:
+        raise GoogleFlightsSourceError("Google Flights page payload is empty.")
+    authoritative_items: list[list[list[Any]]] = []
     for response_text in page.rpc_responses:
-        payloads.extend(_parse_rpc_payloads(response_text))
+        response_payloads = _parse_rpc_payloads(response_text)
+        payloads.extend(response_payloads)
+        selected_items: list[list[Any]] | None = None
+        for payload in reversed(response_payloads):
+            items = list(_payload_items(payload))
+            if items:
+                selected_items = items
+                break
+        if selected_items:
+            authoritative_items.append(selected_items)
 
     metadata_airlines: dict[str, str] = {}
     for payload in payloads:
@@ -609,146 +624,34 @@ def parse_google_flights_page(page: GoogleFlightsPage) -> ParsedResultList:
     )
     result = ParsedResultList()
     result.metadata = metadata
-    for payload in payloads:
-        for item in _payload_items(payload):
-            price = _item_price(item)
-            if price is None:
-                continue
-            parsed_flight = _convert_raw_item(item, price)
-            if parsed_flight is not None:
-                result.append(parsed_flight)
+    html_payload = payloads[0] if page.html else None
+    items_to_parse: list[list[Any]] = []
+    if html_payload is not None:
+        items_to_parse.extend(_payload_items(html_payload))
+    for items in authoritative_items:
+        items_to_parse.extend(items)
+    for item in items_to_parse:
+        price = _item_price(item)
+        if price is None:
+            continue
+        parsed_flight = _convert_raw_item(item, price)
+        if parsed_flight is not None:
+            result.append(parsed_flight)
     return result
-
-
-def _extract_session_params(html: str) -> tuple[str, str]:
-    sid_match = re.search(r'"FdrFJe"\s*:\s*"(-?\d+)"', html)
-    bl_match = re.search(r'"cfb2h"\s*:\s*"([^"]+)"', html)
-    if sid_match is None or bl_match is None:
-        raise GoogleFlightsSourceError(
-            "Google Flights response is missing session parameters."
-        )
-    return sid_match.group(1), bl_match.group(1)
-
-
-def _build_rpc_inner(query: GoogleFlightsQuery, *, more_flag: int = 1) -> list[Any]:
-    legs: list[list[Any]] = []
-    for leg in query.legs:
-        max_stops = 0 if leg.max_stops is None else leg.max_stops
-        legs.append(
-            [
-                [[[leg.from_airport, 0]]],
-                [[[leg.to_airport, 0]]],
-                None,
-                max_stops + 1,
-                None,
-                None,
-                leg.date.isoformat(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                3,
-            ]
-        )
-    return [
-        [],
-        [
-            None,
-            None,
-            1,
-            None,
-            [],
-            1,
-            [1, 0, 0, 0],
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            legs,
-            None,
-            None,
-            None,
-            1,
-        ],
-        0,
-        more_flag,
-        0,
-        1,
-    ]
 
 
 def _default_fetch_page(
     query: GoogleFlightsQuery, *, timeout_seconds: float = 30.0
 ) -> GoogleFlightsPage:
-    deadline = time.monotonic() + max(0.1, timeout_seconds)
-
-    def remaining() -> float:
-        left = deadline - time.monotonic()
-        if left <= 0:
-            raise TimeoutError("Google Flights request timed out.")
-        return max(0.1, min(20.0, left))
-
-    client = primp.Client(
-        impersonate="chrome_145",
-        impersonate_os="macos",
-        referer=True,
-        timeout=max(0.1, min(20.0, timeout_seconds)),
+    fetched = fetch_page_with_chrome(
+        query, timeout_seconds=timeout_seconds
     )
-    response = client.get(
-        GOOGLE_FLIGHTS_URL,
-        params=query.params(),
-        timeout=remaining(),
+    return GoogleFlightsPage(
+        html="",
+        rpc_responses=fetched.rpc_responses,
+        no_results=fetched.no_results,
+        result_count=fetched.result_count,
     )
-    if response.status_code != 200:
-        raise GoogleFlightsSourceError(
-            f"Google Flights returned HTTP {response.status_code}."
-        )
-    html = response.text
-    _ensure_usable_html(html)
-    sid, bl = _extract_session_params(html)
-    inner = _build_rpc_inner(query, more_flag=_RPC_MORE_FLAG)
-    body = urllib.parse.urlencode(
-        {
-            "f.req": json.dumps(
-                [None, json.dumps(inner, separators=(",", ":"))],
-                separators=(",", ":"),
-            )
-        }
-    )
-    rpc_params = {
-        "f.sid": sid,
-        "bl": bl,
-        "hl": query.language,
-        "soc-app": "162",
-        "soc-platform": "1",
-        "soc-device": "1",
-        "_reqid": str(random.randrange(1000, 9000) * 2),
-        "rt": "c",
-    }
-    rpc_headers = {
-        "content-type": "application/x-www-form-urlencoded;charset=utf-8",
-        "x-same-domain": "1",
-        "x-goog-ext-259736195-jspb": _RPC_JSPB_HEADER,
-        "origin": "https://www.google.com",
-        "referer": query.url(),
-    }
-    rpc_response = client.post(
-        GOOGLE_FLIGHTS_RPC_URL,
-        params=rpc_params,
-        headers=rpc_headers,
-        content=body.encode("utf-8"),
-        timeout=remaining(),
-    )
-    if rpc_response.status_code != 200:
-        raise GoogleFlightsSourceError(
-            f"Google Flights RPC returned HTTP {rpc_response.status_code}."
-        )
-    return GoogleFlightsPage(html=html, rpc_responses=(rpc_response.text,))
 
 
 def _ensure_usable_html(html: str) -> None:
@@ -758,6 +661,10 @@ def _ensure_usable_html(html: str) -> None:
         raise GoogleFlightsSourceError("Google Flights served a verification page.")
     if "sgsync" in html:
         raise GoogleFlightsSourceError("Google Flights served an unusual traffic page.")
+    if "搜尋全球便宜航班並預訂機票" in html:
+        raise GoogleFlightsSourceError(
+            "Google Flights served a landing page instead of search results."
+        )
     if 'class="ds:1"' not in html:
         raise GoogleFlightsSourceError(
             "Google Flights response has no result payload (possible challenge)."
@@ -787,12 +694,15 @@ class GoogleFlightsProvider:
         self._jitter_factor = jitter_factor or (
             lambda: random.uniform(2.0 / 3.0, 4.0 / 3.0)
         )
-        self._fetch_page = fetch_page or (
-            lambda query: _default_fetch_page(
-                query, timeout_seconds=per_request_timeout_seconds
-            )
-        )
+        self._fetch_page = fetch_page
         self._parse_page = parse_page or parse_google_flights_page
+
+    def _invoke_fetch(
+        self, query: GoogleFlightsQuery, timeout_seconds: float
+    ) -> GoogleFlightsPage:
+        if self._fetch_page is not None:
+            return self._fetch_page(query)
+        return _default_fetch_page(query, timeout_seconds=timeout_seconds)
 
     def _wait_seconds(self, base: float) -> float:
         if base <= 0:
@@ -835,14 +745,25 @@ class GoogleFlightsProvider:
         query = build_query(
             criteria, departure_date, return_date, max_stops=max_stops
         )
+        overall_timeout = max(0.01, float(self._per_request_timeout_seconds))
+        overall_deadline = time.monotonic() + overall_timeout
+        timeout_message = (
+            f"Google Flights 查詢逾時（超過 {overall_timeout:g} 秒）。"
+        )
         last_error: Exception | None = None
         for attempt in range(self._max_attempts):
+            remaining = overall_deadline - time.monotonic()
+            if remaining <= 0:
+                if last_error is None:
+                    last_error = TimeoutError(timeout_message)
+                break
             try:
                 page = await asyncio.wait_for(
-                    asyncio.to_thread(self._fetch_page, query),
-                    timeout=self._per_request_timeout_seconds,
+                    asyncio.to_thread(self._invoke_fetch, query, remaining),
+                    timeout=remaining,
                 )
-                _ensure_usable_html(page.html)
+                if page.html:
+                    _ensure_usable_html(page.html)
                 try:
                     parsed = self._parse_page(page)
                 except _NoFlightsFound:
@@ -872,26 +793,45 @@ class GoogleFlightsProvider:
                     return_date=return_date,
                     status="no_results",
                 )
+            except asyncio.TimeoutError:
+                last_error = TimeoutError(timeout_message)
             except Exception as error:  # noqa: BLE001 - classify then retry
                 last_error = error
-                if attempt + 1 < self._max_attempts:
-                    logger.warning(
-                        "Google Flights attempt %s/%s failed for %s on %s: %s",
-                        attempt + 1,
-                        self._max_attempts,
-                        criteria.origin,
-                        departure_date,
-                        error,
-                    )
-                    if self._retry_delay_seconds > 0:
-                        await asyncio.sleep(
-                            self._wait_seconds(self._retry_delay_seconds)
-                        )
+            if attempt + 1 < self._max_attempts:
+                remaining_after = overall_deadline - time.monotonic()
+                if remaining_after <= 0:
+                    break
+                delay = (
+                    self._wait_seconds(self._retry_delay_seconds)
+                    if self._retry_delay_seconds > 0
+                    else 0.0
+                )
+                if delay >= remaining_after:
+                    break
+                logger.warning(
+                    "Google Flights attempt %s/%s failed for %s on %s: %s",
+                    attempt + 1,
+                    self._max_attempts,
+                    criteria.origin,
+                    departure_date,
+                    last_error,
+                )
+                if delay > 0:
+                    await asyncio.sleep(delay)
+        error_message = (
+            str(last_error) if last_error is not None else "unknown error"
+        ).strip()
+        if not error_message:
+            error_message = (
+                type(last_error).__name__
+                if last_error is not None
+                else "unknown error"
+            )
         return DateSearchResult(
             departure_date=departure_date,
             return_date=return_date,
             status="error",
-            error_message=str(last_error) if last_error is not None else "unknown error",
+            error_message=error_message,
         )
 
     def _parse_offers(

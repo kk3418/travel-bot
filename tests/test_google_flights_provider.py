@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import time as time_module
 import unittest
-import urllib.parse
 from datetime import date, time
 from unittest.mock import patch
 
@@ -21,8 +20,6 @@ from travelbot.google_flights_provider import (
     ParsedMetadata,
     ParsedResultList,
     ParsedSegment,
-    _build_rpc_inner,
-    _default_fetch_page,
     build_query,
     parse_google_flights_page,
 )
@@ -284,45 +281,6 @@ def make_no_results_html(
         [[], [[code, name] for code, name in metadata_airlines]],
     ]
     return make_payload_html(payload)
-
-
-class FakePrimpResponse:
-    def __init__(self, status_code: int = 200, text: str = "") -> None:
-        self.status_code = status_code
-        self.text = text
-
-
-class FakePrimpClient:
-    def __init__(
-        self,
-        *,
-        get_response: object,
-        post_response: object = None,
-    ) -> None:
-        self.get_response = get_response
-        self.post_response = post_response
-        self.calls: list[tuple[str, str, dict[str, object]]] = []
-
-    def get(self, url: str, **kwargs: object) -> FakePrimpResponse:
-        self.calls.append(("GET", url, kwargs))
-        if isinstance(self.get_response, Exception):
-            raise self.get_response
-        assert isinstance(self.get_response, FakePrimpResponse)
-        return self.get_response
-
-    def post(self, url: str, **kwargs: object) -> FakePrimpResponse:
-        self.calls.append(("POST", url, kwargs))
-        if isinstance(self.post_response, Exception):
-            raise self.post_response
-        assert isinstance(self.post_response, FakePrimpResponse)
-        return self.post_response
-
-
-LIVE_LIKE_HTML = (
-    "<html><head><script>window.WIZ_global_data = "
-    '{"FdrFJe":"-2246684446208165502","cfb2h":"bl_test"};</script>'
-    '<script class="ds:1">data:[], x</script></head></html>'
-)
 
 
 class GoogleFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
@@ -1995,7 +1953,8 @@ class GoogleFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         page = GoogleFlightsPage(
             html=html,
             rpc_responses=(
-                make_rpc_response([frame1, frame2], length_prefixes=True),
+                make_rpc_response([frame1], length_prefixes=True),
+                make_rpc_response([frame2], length_prefixes=True),
             ),
         )
         parsed = parse_google_flights_page(page)
@@ -2176,188 +2135,8 @@ class GoogleFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         results = await provider.search(CRITERIA, now=NOW)
         self.assertEqual(results[0].status, "error")
         self.assertEqual(calls, 1)
-
-    def test_AC4_rpc_inner_uses_more_flag_one_and_stop_field(self) -> None:
-        direct = build_query(
-            CRITERIA, date(2027, 2, 8), date(2027, 2, 13), max_stops=0
-        )
-        inner = _build_rpc_inner(direct, more_flag=1)
-        self.assertEqual(inner[3], 1)
-        legs = inner[1][13]
-        self.assertEqual(legs[0][3], 1)
-        self.assertEqual(legs[1][3], 1)
-        self.assertEqual(legs[0][6], "2027-02-08")
-        self.assertEqual(legs[0][0], [[["TPE", 0]]])
-        self.assertEqual(legs[0][1], [[["FUK", 0]]])
-        self.assertEqual(legs[1][6], "2027-02-13")
-        one_stop = build_query(
-            CRITERIA, date(2027, 2, 8), date(2027, 2, 13), max_stops=1
-        )
-        inner_one = _build_rpc_inner(one_stop, more_flag=1)
-        legs_one = inner_one[1][13]
-        self.assertEqual(legs_one[0][3], 2)
-        self.assertEqual(legs_one[1][3], 2)
-
-    def test_default_fetch_page_get_and_rpc_request_contract(self) -> None:
-        flight = make_raw_flight([make_raw_segment()])
-        rpc_text = make_rpc_response(
-            [
-                make_payload(
-                    payload3=[(flight, 16780)],
-                    metadata_airlines=DEFAULT_METADATA_AIRLINES,
-                )
-            ]
-        )
-        client = FakePrimpClient(
-            get_response=FakePrimpResponse(200, LIVE_LIKE_HTML),
-            post_response=FakePrimpResponse(200, rpc_text),
-        )
-        plan = SearchCriteria(
-            origin="TPE",
-            destination="FCO",
-            date_start=date(2027, 7, 5),
-            date_end=date(2027, 7, 15),
-            airlines=(),
-        )
-        query = build_query(
-            plan, date(2027, 7, 5), date(2027, 7, 15), max_stops=1
-        )
-        with patch(
-            "travelbot.google_flights_provider.primp.Client",
-            return_value=client,
-        ):
-            page = _default_fetch_page(query, timeout_seconds=5.0)
-
-        self.assertEqual(len(client.calls), 2)
-        method, url, get_kwargs = client.calls[0]
-        self.assertEqual(method, "GET")
-        self.assertEqual(
-            url, "https://www.google.com/travel/flights"
-        )
-        self.assertEqual(get_kwargs["params"], query.params())
-        self.assertIn("timeout", get_kwargs)
-
-        method, url, post_kwargs = client.calls[1]
-        self.assertEqual(method, "POST")
-        self.assertEqual(
-            url,
-            "https://www.google.com/_/FlightsFrontendUi/data/"
-            "travel.frontend.flights.FlightsFrontendService/GetShoppingResults",
-        )
-        params = post_kwargs["params"]
-        self.assertEqual(params["f.sid"], "-2246684446208165502")
-        self.assertEqual(params["bl"], "bl_test")
-        self.assertEqual(params["hl"], "zh-TW")
-        self.assertEqual(params["soc-app"], "162")
-        self.assertEqual(params["soc-platform"], "1")
-        self.assertEqual(params["soc-device"], "1")
-        self.assertEqual(params["rt"], "c")
-        self.assertTrue(str(params["_reqid"]).isdigit())
-        headers = post_kwargs["headers"]
-        self.assertEqual(
-            headers["content-type"],
-            "application/x-www-form-urlencoded;charset=utf-8",
-        )
-        self.assertEqual(headers["x-same-domain"], "1")
-        self.assertEqual(
-            headers["x-goog-ext-259736195-jspb"],
-            '["zh-TW","TW","TWD",1,null,[-480],null,null,7,[]]',
-        )
-        self.assertEqual(headers["origin"], "https://www.google.com")
-        self.assertEqual(headers["referer"], query.url())
-        content = post_kwargs["content"]
-        self.assertIsInstance(content, bytes)
-        form = urllib.parse.parse_qs(content.decode("utf-8"))
-        request_json = json.loads(form["f.req"][0])
-        self.assertIsNone(request_json[0])
-        inner = json.loads(request_json[1])
-        self.assertEqual(inner[3], 1)
-        legs = inner[1][13]
-        self.assertEqual(legs[0][3], 2)
-        self.assertEqual(legs[1][3], 2)
-        self.assertEqual(page.html, LIVE_LIKE_HTML)
-        self.assertEqual(page.rpc_responses, (rpc_text,))
-        parsed = parse_google_flights_page(page)
-        self.assertEqual(len(parsed), 1)
-
-    def test_default_fetch_page_failure_modes(self) -> None:
-        flight = make_raw_flight([make_raw_segment()])
-        rpc_text = make_rpc_response(
-            [
-                make_payload(
-                    payload3=[(flight, 16780)],
-                    metadata_airlines=DEFAULT_METADATA_AIRLINES,
-                )
-            ]
-        )
-        query = build_query(
-            CRITERIA, date(2027, 2, 8), date(2027, 2, 13),
-            max_stops=0,
-        )
-        cases = (
-            ("get-status", FakePrimpResponse(500, ""), None),
-            ("empty-html", FakePrimpResponse(200, ""), None),
-            (
-                "verifying",
-                FakePrimpResponse(200, "<html><title>Verifying...</title></html>"),
-                None,
-            ),
-            (
-                "sgsync",
-                FakePrimpResponse(200, "<html>sgsync traffic check</html>"),
-                None,
-            ),
-            (
-                "no-ds1",
-                FakePrimpResponse(200, "<html><title>Google Flights</title></html>"),
-                None,
-            ),
-            (
-                "missing-sid",
-                FakePrimpResponse(
-                    200,
-                    '<html><script>{"cfb2h":"bl"};</script>'
-                    '<script class="ds:1"></script></html>',
-                ),
-                None,
-            ),
-            (
-                "missing-bl",
-                FakePrimpResponse(
-                    200,
-                    '<html><script>{"FdrFJe":"123"};</script>'
-                    '<script class="ds:1"></script></html>',
-                ),
-                None,
-            ),
-            (
-                "post-status",
-                FakePrimpResponse(200, LIVE_LIKE_HTML),
-                FakePrimpResponse(500, ""),
-            ),
-        )
-        for label, get_response, post_response in cases:
-            with self.subTest(label=label):
-                client = FakePrimpClient(
-                    get_response=get_response,
-                    post_response=post_response
-                    or FakePrimpResponse(200, rpc_text),
-                )
-                with patch(
-                    "travelbot.google_flights_provider.primp.Client",
-                    return_value=client,
-                ):
-                    with self.assertRaises(GoogleFlightsSourceError):
-                        _default_fetch_page(query, timeout_seconds=5.0)
-                if label != "post-status":
-                    self.assertTrue(
-                        all(call[0] == "GET" for call in client.calls),
-                        client.calls,
-                    )
-                else:
-                    self.assertEqual(
-                        [call[0] for call in client.calls], ["GET", "POST"]
-                    )
+        self.assertTrue(results[0].error_message)
+        self.assertIn("逾時", results[0].error_message or "")
 
     async def test_source_and_search_log_use_google_flights_name(self) -> None:
         provider = GoogleFlightsProvider(
@@ -2374,6 +2153,147 @@ class GoogleFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         joined = "\n".join(logs.output)
         self.assertIn("Google Flights search", joined)
         self.assertNotIn("fast-flights", joined.lower())
+
+
+    async def test_AC3_streaming_rpc_uses_last_nonempty_payload(self) -> None:
+        old_flight = make_raw_flight(
+            [
+                make_raw_segment(
+                    to_code="FCO",
+                    date_tuple=(2027, 7, 5),
+                    departure_time=(1, 30),
+                    arrival_time=(14, 10),
+                    duration=1120,
+                    marketing=None,
+                    operating=("EK", "阿聯酋航空"),
+                )
+            ],
+            type_code="EK",
+            airline_names=("阿聯酋航空",),
+        )
+        new_flight = make_raw_flight(
+            [
+                make_raw_segment(
+                    to_code="FCO",
+                    date_tuple=(2027, 7, 5),
+                    departure_time=(1, 30),
+                    arrival_time=(14, 10),
+                    duration=1120,
+                    marketing=None,
+                    operating=("EK", "阿聯酋航空"),
+                )
+            ],
+            type_code="EK",
+            airline_names=("阿聯酋航空",),
+        )
+        metadata = (("EK", "阿聯酋航空"),)
+        old_payload = make_payload(
+            payload3=[(old_flight, 31303)], metadata_airlines=metadata
+        )
+        new_payload = make_payload(
+            payload3=[(new_flight, 29448)], metadata_airlines=metadata
+        )
+        empty_payload = make_payload(metadata_airlines=metadata)
+        plan = SearchCriteria(
+            origin="TPE",
+            destination="FCO",
+            date_start=date(2027, 7, 5),
+            date_end=date(2027, 7, 15),
+            airlines=(),
+        )
+        page = GoogleFlightsPage(
+            html="",
+            rpc_responses=(
+                make_rpc_response([old_payload, new_payload, empty_payload]),
+            ),
+        )
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: page,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(plan, now=NOW, max_stops=1)
+        self.assertEqual(results[0].status, "ok")
+        self.assertEqual(
+            [offer.total_price_twd for offer in results[0].offers], [29448]
+        )
+        self.assertEqual(
+            results[0].offers[0].airline, "阿聯酋航空"
+        )
+
+    async def test_AC7_data_null_html_payload_is_no_results_without_retry(
+        self,
+    ) -> None:
+        html = (
+            '<html><body><script class="ds:1">'
+            "AF_initDataCallback({key: 'ds:1', data:null, sideChannel: {}});"
+            "</script></body></html>"
+        )
+        calls = 0
+
+        def fetch(_):
+            nonlocal calls
+            calls += 1
+            return GoogleFlightsPage(html=html)
+
+        provider = GoogleFlightsProvider(
+            fetch_page=fetch,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(CRITERIA, now=NOW)
+        self.assertEqual(results[0].status, "no_results")
+        self.assertEqual(calls, 1)
+
+    async def test_AC7_non_list_html_payload_is_error(self) -> None:
+        html = make_payload_html({"unexpected": "shape"})
+        calls = 0
+
+        def fetch(_):
+            nonlocal calls
+            calls += 1
+            return GoogleFlightsPage(html=html)
+
+        provider = GoogleFlightsProvider(
+            fetch_page=fetch,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+            max_attempts=2,
+        )
+        results = await provider.search(CRITERIA, now=NOW)
+        self.assertEqual(results[0].status, "error")
+        self.assertEqual(calls, 2)
+        self.assertTrue(results[0].error_message)
+
+    async def test_AC7_AC8_total_timeout_is_bounded_across_retries(
+        self,
+    ) -> None:
+        calls = 0
+
+        def fetch(_):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("first attempt failed fast")
+            time_module.sleep(0.2)
+            return GoogleFlightsPage(html=FAKE_HTML)
+
+        provider = GoogleFlightsProvider(
+            fetch_page=fetch,
+            parse_page=lambda _: make_result_list([]),
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+            per_request_timeout_seconds=0.05,
+            max_attempts=2,
+        )
+        started = time_module.monotonic()
+        results = await provider.search(CRITERIA, now=NOW)
+        elapsed = time_module.monotonic() - started
+        self.assertEqual(results[0].status, "error")
+        self.assertEqual(calls, 2)
+        self.assertLess(elapsed, 0.18)
+        self.assertTrue(results[0].error_message)
+        self.assertIn("逾時", results[0].error_message or "")
 
 
 if __name__ == "__main__":
