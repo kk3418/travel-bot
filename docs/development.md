@@ -40,16 +40,6 @@ TRAVEL_BOT_CONFIG=config.json nohup .venv/bin/python -m travelbot >> travelbot.l
 
 此腳本建立暫存 config 與 SQLite、以動態預設日期跑一次每日搜尋、檢查記錄的 LINE payload（最多 4 則、每則最多 5 筆、最多 20 筆；quick reply 2 顆）與同日快取（不送真 LINE 訊息），並以真 HTTP socket 驗證 `GET /explore-flights-price`。
 
-新爬蟲完整結果驗證（需 Chrome＋連網；重現 TPE→FCO／TPE→MXP 2027-07-05～15、`max_stops=1`、不限航空，確認 headless Chrome 載入完整頁面（含「查看更多航班」）並擷取 RPC 回應、含 CI／DE 以外航空公司、最便宜排序正確，並印出頁面結果數與最便宜航班供與 Google Flights 頁面對照；若 Google 限流會明確報錯）：
-
-```sh
-PYTHONPATH=. .venv/bin/python scripts/live_google_flights_results_check.py
-```
-
-多航空公司聯營（`MULTI`）與共享班號（行銷／承攬）在限制與不限模式下的顯示，以及「查詢不帶 Google airline filter、本地以任一段行銷或承攬任一符合篩選」規則，可用獨立的真 Google Flights 腳本驗證（需連網，涵蓋 FCO／MXP／CDG／JFK／LAX、NH 行銷／BR 承攬案例、只選承攬 BR 仍接受 NH 行銷／BR 承攬、只選無關 ZZ 全部拒絕與 `airline_tag` 檢查；不帶航空公司 filter 的不限模式另由 unit tests／`scripts/live_behavior_check.py` 覆蓋）：
-
-```sh
-PYTHONPATH=. .venv/bin/python scripts/live_google_flights_multi_check.py
-```
+完整結果、航空公司限制與共享班號規則不使用固定日期／航線的 live 腳本：Google Flights 的庫存、班表與票價會變，寫死航線／日期／航空公司或特定共享班號的 live 檢查會頻繁誤報；腳本另寫一套 DOM／payload 比對也容易和產品 parser 漂移。這些規則由 unit tests（fake CDP／fake transport、captured fixtures）覆蓋；live smoke 只保留使用動態日期的 `scripts/live_behavior_check.py`。若需要手動對照 Google Flights 完整結果或特定航線，使用當時擷取的 fixtures／一次性本機查詢，不將固定案例腳本納入 repo。
 
 新爬蟲需要本機 Google Chrome（不需新 Python／Node 套件）；`pyproject.toml` 已移除 `fast-flights`、`primp`、`protobuf`；部署更新後執行 `pip install -e .`（可選 `pip uninstall fast-flights primp protobuf` 清除舊套件），不變更 DB schema／config／`.env`。

@@ -27,7 +27,7 @@ cp .env.example .env
 .venv/bin/python -m pip check
 ```
 
-`tests/test_web_logic.py` 與 `tests/test_web_settings_js.py` 會以本機 `node` 檢查前端純函式（`travelbot/web/logic.js`）與 `settings.js` 的草稿／套用／還原／toast／查詢防護／目的地完整名稱與代碼解析／「僅限特定航空」checkbox 與航空公司觸發列多選／datepicker 行為；`tests/test_settings_transfer_behavior.py` 以真 HTTP socket＋暫存 SQLite 驗證設定持久化（含不限航空 null 與限制清單）、直飛優先／轉機 fallback 計次與推播 tag；`tests/test_store.py` 驗證舊個人航空公司清單一次性清除且不變更 schema；未安裝 Node 時該些測試會 skip。Google Flights 真實網路呼叫不在 unit test（unit tests 使用 fake CDP／fake transport 與離線 fixtures，不需 Chrome 或網路）；需要時另跑 live smoke tests（`scripts/live_behavior_check.py`、`scripts/live_google_flights_results_check.py`、`scripts/live_google_flights_multi_check.py`，會自行以暫存設定與 SQLite 執行，需本機 Chrome 與可連網；可能受 Google 限流／驗證頁影響）。
+`tests/test_web_logic.py` 與 `tests/test_web_settings_js.py` 會以本機 `node` 檢查前端純函式（`travelbot/web/logic.js`）與 `settings.js` 的草稿／套用／還原／toast／查詢防護／目的地完整名稱與代碼解析／「僅限特定航空」checkbox 與航空公司觸發列多選／datepicker 行為；`tests/test_settings_transfer_behavior.py` 以真 HTTP socket＋暫存 SQLite 驗證設定持久化（含不限航空 null 與限制清單）、直飛優先／轉機 fallback 計次與推播 tag；`tests/test_store.py` 驗證舊個人航空公司清單一次性清除且不變更 schema；未安裝 Node 時該些測試會 skip。Google Flights 真實網路呼叫不在 unit test（unit tests 使用 fake CDP／fake transport 與離線 fixtures，不需 Chrome 或網路）；需要時另跑 live smoke test `scripts/live_behavior_check.py`（動態日期、以暫存設定與 SQLite 跑真服務；需本機 Chrome 與可連網，可能受 Google 限流／驗證頁影響）。固定日期／航線／航空公司庫存的 live 腳本不納入 repo，避免 Google 庫存／班表變動造成誤報；完整結果與航空公司／共享班號規則由 unit tests 與 fixtures 覆蓋。
 
 ## 文件
 
