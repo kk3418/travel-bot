@@ -14,10 +14,14 @@ one-time legacy env import), and verifies the same-day cache without sending a
 real LINE message. The query-endpoint check serves GET /explore-flights-price
 over a real HTTP socket with the real provider.
 
-Requires local Google Chrome (headless Chrome transport; override with
-TRAVEL_BOT_CHROME_PATH) and network access to Google Flights. If Chrome is
-missing or Google serves a verification page, the provider returns an error
-(not no_results); this script reports the failed live check.
+Requires Playwright Chromium (`python -m playwright install chromium`; an
+optional `TRAVEL_BOT_CHROME_PATH` override is supported) and network access to
+Google Flights. The default transport signs requests with a short-lived raw
+offline browser subprocess then uses pure HTTP RPCs; signature rejection or
+signing failure refreshes once and falls back to a Playwright full-page fetch.
+If the browser/signing path is unavailable or Google serves a verification
+page, the provider returns an error (not no_results); this script reports the
+failed live check rather than claiming success.
 """
 
 from __future__ import annotations
