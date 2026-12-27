@@ -58,6 +58,7 @@
       "addAirlineButton",
       "notifyEnabled",
       "notifyTime",
+      "notifyResultLimit",
       "applySettingsButton",
       "revertSettingsButton",
       "queryButton",
@@ -217,6 +218,14 @@
       data.max_stops === 0 || data.max_stops === 1 || data.max_stops === 2
         ? String(data.max_stops)
         : "";
+    const rawResultLimit =
+      typeof notify.result_limit === "number" &&
+      Number.isInteger(notify.result_limit)
+        ? String(notify.result_limit)
+        : "";
+    const resultLimit = Logic.isValidPushResultLimit(rawResultLimit)
+      ? rawResultLimit
+      : Logic.DEFAULT_PUSH_RESULT_LIMIT;
     return {
       origin: String(data.origin || ""),
       destination: String(data.destination || ""),
@@ -228,6 +237,7 @@
       notifyEnabled: enabled,
       notifyTime:
         enabled && typeof notify.time === "string" ? notify.time : "",
+      resultLimit: resultLimit,
       today: String(data.today || ""),
       startMin: String(bounds.start_min || data.today || ""),
       airports: Array.isArray(data.airports) ? data.airports : [],
@@ -303,6 +313,8 @@
   function renderNotify() {
     elements.notifyEnabled.checked = state.notifyEnabled;
     elements.notifyTime.value = state.notifyTime || "";
+    elements.notifyResultLimit.value =
+      state.resultLimit || Logic.DEFAULT_PUSH_RESULT_LIMIT;
   }
 
   function hideDestinationOptions() {
@@ -482,6 +494,7 @@
       limitAirlines: draftLimitAirlines,
       notifyEnabled: elements.notifyEnabled.checked,
       notifyTime: elements.notifyTime.value,
+      resultLimit: elements.notifyResultLimit.value,
       maxStops: elements.maxStops.value,
     };
   }
@@ -495,6 +508,7 @@
       limitAirlines: state.limitAirlines,
       notifyEnabled: state.notifyEnabled,
       notifyTime: state.notifyTime,
+      resultLimit: state.resultLimit,
       maxStops: state.maxStops,
     };
   }
@@ -513,6 +527,14 @@
       !Logic.isValidMaxStops(draft.maxStops)
     ) {
       return "轉機次數上限需為不限航班、直飛、最多轉機 1 次或最多轉機 2 次。";
+    }
+    if (
+      draft &&
+      typeof draft === "object" &&
+      draft.resultLimit !== undefined &&
+      !Logic.isValidPushResultLimit(draft.resultLimit)
+    ) {
+      return "回傳筆數需為 5、10、15、20 或 25。";
     }
     if (!Logic.isValidAirportCode(normalized.destination)) {
       return "目的地需為 3 碼 IATA 機場代碼。";
@@ -573,8 +595,12 @@
       airlines: normalized.limitAirlines ? normalized.airlines : null,
       max_stops: normalized.maxStops === "" ? null : Number(normalized.maxStops),
       notify: normalized.notifyEnabled
-        ? { enabled: true, time: normalized.notifyTime }
-        : { enabled: false },
+        ? {
+            enabled: true,
+            time: normalized.notifyTime,
+            result_limit: Number(normalized.resultLimit),
+          }
+        : { enabled: false, result_limit: Number(normalized.resultLimit) },
     };
     applyInFlight = true;
     setFormBusy(true);

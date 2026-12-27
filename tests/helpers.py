@@ -99,6 +99,8 @@ def seed_notify_setting(
     daily_time: str,
     start_date: date,
     now: datetime,
+    *,
+    result_limit: int | None = None,
 ) -> None:
     """Enable one user's stored notify setting without touching search settings.
 
@@ -122,6 +124,18 @@ def seed_notify_setting(
             """,
             (key, daily_time, start_date.isoformat(), now.isoformat()),
         )
+        if result_limit is not None:
+            store._connection.execute(
+                """
+                INSERT INTO user_push_settings(
+                    user_id, result_limit, updated_at
+                ) VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    result_limit = excluded.result_limit,
+                    updated_at = excluded.updated_at
+                """,
+                (key, result_limit, now.isoformat()),
+            )
 
 
 def remove_notify_setting(store: NotificationStore, key: str) -> None:

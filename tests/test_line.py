@@ -659,5 +659,39 @@ class LineResultCompositionTests(unittest.TestCase):
             )
 
 
+    def test_AC1_AC8_twenty_five_offers_split_into_five_messages(self) -> None:
+        offers = tuple(
+            make_offer(total_price_twd=15000 + index) for index in range(26)
+        )
+        messages = compose_carousel(
+            SearchOutcome(status="results", offers=offers)
+        )
+        self.assertEqual(len(messages), 5)
+        self.assertEqual(
+            [len(message.offers) for message in messages],
+            [5, 5, 5, 5, 5],
+        )
+        delivered = [offer for message in messages for offer in message.offers]
+        self.assertEqual(delivered, list(offers[:25]))
+        payloads = [
+            _message_objects(
+                (message,),
+                settings_url_factory=lambda: "https://example.test/settings",
+            )[0]
+            for message in messages
+        ]
+        self.assertEqual(len(payloads), 5)
+        for payload in payloads:
+            self.assertEqual(payload["type"], "flex")
+            self.assertLessEqual(
+                len(
+                    json.dumps(
+                        payload["contents"], ensure_ascii=False
+                    ).encode("utf-8")
+                ),
+                50 * 1024,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

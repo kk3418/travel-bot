@@ -95,7 +95,9 @@ class CriteriaValidationTests(unittest.TestCase):
 
 
 class SelectOutcomeTests(unittest.TestCase):
-    def test_AC11_returns_all_offers_sorted_and_capped_at_twenty(self) -> None:
+    def test_AC1_AC11_returns_all_offers_sorted_and_capped_at_twenty_five(
+        self,
+    ) -> None:
         departure = date(2027, 2, 8)
         offers = tuple(
             make_offer(
@@ -112,14 +114,36 @@ class SelectOutcomeTests(unittest.TestCase):
             (make_date_result(departure, offers=offers),)
         )
         self.assertEqual(outcome.status, "results")
-        self.assertEqual(len(outcome.offers), 20)
+        self.assertEqual(len(outcome.offers), 23)
         prices = [offer.total_price_twd for offer in outcome.offers]
         self.assertEqual(prices, sorted(prices))
         self.assertEqual(prices[0], 19978)
-        self.assertEqual(prices[-1], 19997)
+        self.assertEqual(prices[-1], 20000)
         self.assertEqual(outcome.failed_dates, ())
 
-    def test_AC11_default_limit_is_twenty_not_eight(self) -> None:
+    def test_AC1_AC11_caps_at_twenty_five_offers(self) -> None:
+        departure = date(2027, 2, 8)
+        offers = tuple(
+            make_offer(
+                departure_date=departure,
+                return_date=date(2027, 2, 15),
+                airline=f"Air {index}",
+                airline_code="CI",
+                total_price_twd=1000 + index,
+            )
+            for index in range(30)
+        )
+        outcome = select_outcome(
+            (make_date_result(departure, offers=offers),)
+        )
+        self.assertEqual(outcome.status, "results")
+        self.assertEqual(len(outcome.offers), 25)
+        self.assertEqual(
+            [offer.total_price_twd for offer in outcome.offers],
+            list(range(1000, 1025)),
+        )
+
+    def test_AC2_AC11_small_result_sets_are_not_padded(self) -> None:
         departure = date(2027, 2, 8)
         offers = tuple(
             make_offer(total_price_twd=16000 + index)

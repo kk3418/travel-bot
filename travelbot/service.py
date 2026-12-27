@@ -354,7 +354,7 @@ class TravelBotService:
     def format_push_messages(
         self, channel: str, outcome: SearchOutcome
     ) -> tuple[Message, ...]:
-        """Up to 4 carousel pages of offers (no failure-annotation page)."""
+        """Up to 5 carousel pages of offers (no failure-annotation page)."""
         if outcome.status != "results":
             return ()
         # Daily pushes only send carousels; a warning-only result means the
@@ -466,7 +466,7 @@ class TravelBotService:
                 context="immediate query fallback",
             )
             return
-        # A composed outcome is sent as a batch of 1-4 messages; one reply
+        # A composed outcome is sent as a batch of 1-5 messages; one reply
         # carries the whole result and nothing remains to be pushed.
 
     async def handle_help_command(

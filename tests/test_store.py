@@ -134,6 +134,7 @@ class NotificationStoreTests(unittest.TestCase):
                     "app_metadata",
                     "user_airline_settings",
                     "user_notify_settings",
+                    "user_push_settings",
                     "user_daily_push_state",
                     "line_web_short_tokens",
                     "line_web_long_tokens",
@@ -180,6 +181,7 @@ class NotificationStoreTests(unittest.TestCase):
                     "app_metadata",
                     "user_airline_settings",
                     "user_notify_settings",
+                    "user_push_settings",
                     "user_daily_push_state",
                     "line_web_short_tokens",
                     "line_web_long_tokens",
@@ -1412,6 +1414,176 @@ class MaxStopsStoreTests(unittest.TestCase):
             saved = store.get_user_search_settings("line:U-web")
             self.assertEqual(saved.destination, "KIX")
             self.assertEqual(saved.max_stops, 1)
+        finally:
+            store.close()
+
+
+class PushSettingsStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp_dir.name) / "state.sqlite3"
+        self.now = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def test_AC2_AC5_legacy_v3_gets_push_table_and_defaults_to_five(self) -> None:
+        connection = sqlite3.connect(self.path)
+        with connection:
+            connection.executescript(
+                """
+                CREATE TABLE user_notify_settings (
+                    user_id TEXT PRIMARY KEY,
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    daily_time TEXT,
+                    start_date TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO user_notify_settings(
+                    user_id, enabled, daily_time, start_date, updated_at
+                ) VALUES (
+                    'line:U-old', 1, '10:30', '2026-12-21',
+                    '2026-12-14T09:00:00+08:00'
+                );
+                PRAGMA user_version = 3;
+                """
+            )
+        connection.close()
+        store = NotificationStore(self.path)
+        try:
+            tables = {
+                row[0]
+                for row in store._connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            self.assertIn("user_push_settings", tables)
+            self.assertEqual(
+                store._connection.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0],
+                3,
+            )
+            setting = store.get_notify_setting("line:U-old")
+            self.assertTrue(setting.enabled)
+            self.assertEqual(setting.daily_time, "10:30")
+            self.assertEqual(setting.result_limit, 5)
+        finally:
+            store.close()
+        reopened = NotificationStore(self.path)
+        try:
+            self.assertEqual(
+                reopened.get_notify_setting("line:U-old").result_limit, 5
+            )
+        finally:
+            reopened.close()
+
+    def test_AC5_bundle_preserves_result_limit_when_disabled_and_validates(
+        self,
+    ) -> None:
+        store = NotificationStore(self.path)
+        try:
+            store.save_web_settings_bundle(
+                "line:U-push",
+                destination="KIX",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 15),
+                airlines=None,
+                notify_enabled=True,
+                notify_time="10:30",
+                notify_start_date=date(2026, 12, 21),
+                now=self.now,
+                result_limit=25,
+            )
+            self.assertEqual(
+                store.get_notify_setting("line:U-push").result_limit, 25
+            )
+            store.save_web_settings_bundle(
+                "line:U-push",
+                destination="KIX",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 15),
+                airlines=None,
+                notify_enabled=False,
+                notify_time=None,
+                notify_start_date=None,
+                now=self.now,
+                result_limit=25,
+            )
+            disabled = store.get_notify_setting("line:U-push")
+            self.assertFalse(disabled.enabled)
+            self.assertEqual(disabled.result_limit, 25)
+            store.save_web_settings_bundle(
+                "line:U-push",
+                destination="KIX",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 15),
+                airlines=None,
+                notify_enabled=True,
+                notify_time="10:30",
+                notify_start_date=date(2026, 12, 21),
+                now=self.now,
+                result_limit=10,
+            )
+            self.assertEqual(
+                store.get_notify_setting("line:U-push").result_limit, 10
+            )
+            with self.assertRaises(ValueError):
+                store.save_web_settings_bundle(
+                    "line:U-push",
+                    destination="NRT",
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 15),
+                    airlines=None,
+                    notify_enabled=False,
+                    notify_time=None,
+                    notify_start_date=None,
+                    now=self.now,
+                    result_limit=7,
+                )
+            saved = store.get_user_search_settings("line:U-push")
+            self.assertEqual(saved.destination, "KIX")
+            self.assertEqual(
+                store.get_notify_setting("line:U-push").result_limit, 10
+            )
+        finally:
+            store.close()
+        reopened = NotificationStore(self.path)
+        try:
+            self.assertEqual(
+                reopened.get_notify_setting("line:U-push").result_limit, 10
+            )
+        finally:
+            reopened.close()
+
+    def test_AC2_AC5_invalid_stored_result_limit_falls_back_to_five_with_warning(
+        self,
+    ) -> None:
+        store = NotificationStore(self.path)
+        try:
+            store.save_web_settings_bundle(
+                "line:U-bad",
+                destination="KIX",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 15),
+                airlines=None,
+                notify_enabled=True,
+                notify_time="10:30",
+                notify_start_date=date(2026, 12, 21),
+                now=self.now,
+                result_limit=20,
+            )
+            store._connection.execute(
+                "UPDATE user_push_settings SET result_limit = 7 WHERE user_id = ?",
+                ("line:U-bad",),
+            )
+            with self.assertLogs("travelbot.store", level="WARNING") as logs:
+                setting = store.get_notify_setting("line:U-bad")
+            self.assertTrue(setting.enabled)
+            self.assertEqual(setting.result_limit, 5)
+            self.assertTrue(
+                any("result_limit" in line for line in logs.output)
+            )
         finally:
             store.close()
 

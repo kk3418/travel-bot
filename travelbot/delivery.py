@@ -173,42 +173,49 @@ async def deliver_claimed_users(
             continue
 
         group_delivered = 0
-        group_offers = 0
+        group_delivered_offers: dict[str, int] = {}
         any_messages = False
+        composed_cache: dict[
+            tuple[str, int], tuple[Message, ...] | str
+        ] = {}
+
+        def compose_for(
+            channel: str, limit: int
+        ) -> tuple[Message, ...] | str:
+            nonlocal any_messages
+            cache_key = (channel, limit)
+            if cache_key not in composed_cache:
+                try:
+                    messages = actions.format_push_messages(
+                        channel, _limit_outcome(outcome, limit)
+                    )
+                except Exception:
+                    logger.exception(
+                        "%s formatting failed for %s (result_limit=%s).",
+                        group_label,
+                        channel,
+                        limit,
+                    )
+                    composed_cache[cache_key] = "failed"
+                else:
+                    if not messages:
+                        logger.error(
+                            "%s: no matching fare message fits the %s "
+                            "message limits (result_limit=%s).",
+                            group_label,
+                            channel,
+                            limit,
+                        )
+                        composed_cache[cache_key] = "message_too_long"
+                    else:
+                        composed_cache[cache_key] = messages
+                        any_messages = True
+            return composed_cache[cache_key]
+
         for channel, channel_members in _group_by_channel(members).items():
-            try:
-                messages = actions.format_push_messages(channel, outcome)
-            except Exception:
-                logger.exception(
-                    "%s formatting failed for %s.", group_label, channel
-                )
-                failure_kinds.append("failed")
-                actions.finish_states(
-                    [recipient.key for recipient in channel_members],
-                    local_date,
-                    "failed",
-                )
-                continue
-            if not messages:
-                logger.error(
-                    "%s: no matching fare message fits the %s message limits.",
-                    group_label,
-                    channel,
-                )
-                failure_kinds.append("message_too_long")
-                actions.finish_states(
-                    [recipient.key for recipient in channel_members],
-                    local_date,
-                    "message_too_long",
-                )
-                continue
-            any_messages = True
-            group_offers += sum(
-                len(message.offers) for message in messages
-            )
             for recipient in channel_members:
-                # Pre-push re-check: unfollow/reset/disable/time changes
-                # may happen while the provider search is in flight.
+                # Pre-push re-check: unfollow/reset/disable/time/limit
+                # changes may happen while the provider search is in flight.
                 setting = actions.store.get_notify_setting(recipient.key)
                 state = actions.store.get_daily_push_state(
                     recipient.key, local_date
@@ -229,6 +236,13 @@ async def deliver_claimed_users(
                         recipient.key, local_date
                     )
                     continue
+                composed = compose_for(channel, setting.result_limit)
+                if isinstance(composed, str):
+                    if composed not in failure_kinds:
+                        failure_kinds.append(composed)
+                    actions.finish_states([recipient.key], local_date, composed)
+                    continue
+                messages = composed
                 push_now = actions.now()
                 if not actions.store.update_daily_push_state(
                     recipient.key, local_date, "pushing", push_now
@@ -256,6 +270,10 @@ async def deliver_claimed_users(
                 if pushed:
                     group_delivered += 1
                     delivered_users += 1
+                    group_delivered_offers[channel] = max(
+                        group_delivered_offers.get(channel, 0),
+                        sum(len(message.offers) for message in messages),
+                    )
                     updated = actions.store.update_daily_push_state(
                         recipient.key,
                         local_date,
@@ -284,7 +302,7 @@ async def deliver_claimed_users(
         if group_delivered == 0 and any_messages:
             failure_kinds.append("delivery_error")
         elif group_delivered > 0:
-            delivered_offers += group_offers
+            delivered_offers += sum(group_delivered_offers.values())
             if outcome.failed_dates:
                 failed_dates_seen = True
 
@@ -317,6 +335,17 @@ async def deliver_claimed_users(
     else:
         status = "delivery_error"
     return RunResult(status=status, matches=delivered_offers)
+
+
+def _limit_outcome(outcome: SearchOutcome, limit: int) -> SearchOutcome:
+    if len(outcome.offers) <= limit:
+        return outcome
+    return SearchOutcome(
+        status=outcome.status,
+        offers=outcome.offers[:limit],
+        failed_dates=outcome.failed_dates,
+        error_message=outcome.error_message,
+    )
 
 
 def _recipient_from_key(key: str) -> Recipient | None:

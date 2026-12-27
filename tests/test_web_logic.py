@@ -352,6 +352,43 @@ assert.strictEqual(
   ),
   true
 );
+assert.strictEqual(L.MAX_RESULT_OFFERS, 25);
+assert.deepStrictEqual(L.PUSH_RESULT_LIMIT_VALUES, ["5", "10", "15", "20", "25"]);
+assert.strictEqual(L.DEFAULT_PUSH_RESULT_LIMIT, "5");
+for (const value of ["5", "10", "15", "20", "25"]) {
+  assert.strictEqual(L.isValidPushResultLimit(value), true);
+}
+for (const value of ["", "0", "1", "30", 5, null]) {
+  assert.strictEqual(L.isValidPushResultLimit(value), false);
+}
+assert.strictEqual(
+  L.normalizeDraft({ destination: "FUK" }, airports).resultLimit,
+  "5"
+);
+assert.strictEqual(
+  L.normalizeDraft({ destination: "FUK", resultLimit: "25" }, airports).resultLimit,
+  "25"
+);
+assert.strictEqual(
+  L.normalizeDraft({ destination: "FUK", resultLimit: "20" }, airports).resultLimit,
+  "20"
+);
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: "FUK", resultLimit: "5" },
+    { destination: "FUK", resultLimit: "25" },
+    airports
+  ),
+  false
+);
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: "FUK", resultLimit: "5" },
+    { destination: "FUK" },
+    airports
+  ),
+  true
+);
 console.log("OK");
 """
         result = subprocess.run(
@@ -386,6 +423,11 @@ console.log("OK");
         self.assertIn('<option value="0">直飛</option>', html)
         self.assertIn('<option value="1">最多轉機 1 次</option>', html)
         self.assertIn('<option value="2">最多轉機 2 次</option>', html)
+        self.assertIn('id="notifyResultLimit"', html)
+        self.assertIn("回傳筆數", html)
+        self.assertIn("僅影響每日自動推播", html)
+        for value in ("5", "10", "15", "20", "25"):
+            self.assertIn(f'<option value="{value}">{value} 筆</option>', html)
         self.assertIn('id="destinationClearButton"', html)
         self.assertIn('aria-label="清除目的地"', html)
         self.assertIn(

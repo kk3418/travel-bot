@@ -581,7 +581,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
                 offers=offers,
             ),
         )
-        expected_prices = sorted(prices)[:20]
+        expected_prices = sorted(prices)[:25]
         first = await self.client.get(
             QUERY_PATH,
             headers=self._auth_headers(),
@@ -596,7 +596,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["status"], "results")
         self.assertNotIn("message", payload)
         self.assertEqual(payload["failed_dates"], [])
-        self.assertEqual(len(payload["offers"]), 20)
+        self.assertEqual(len(payload["offers"]), 23)
         self.assertEqual(
             [offer["total_price_twd"] for offer in payload["offers"]],
             expected_prices,
@@ -1198,6 +1198,39 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.json()["field"], "max_stops")
         self.assertEqual(self.provider.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 0)
+
+
+    async def test_AC1_API_caps_results_at_twenty_five(self) -> None:
+        offers = tuple(
+            make_offer(
+                departure_date=EXPLICIT_START,
+                return_date=EXPLICIT_END,
+                total_price_twd=1000 + index,
+            )
+            for index in range(30)
+        )
+        self.provider.results = (
+            make_date_result(
+                EXPLICIT_START,
+                return_date=EXPLICIT_END,
+                offers=offers,
+            ),
+        )
+        response = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={
+                "date_start": "2027-02-08",
+                "date_end": "2027-02-13",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(len(payload["offers"]), 25)
+        self.assertEqual(
+            [offer["total_price_twd"] for offer in payload["offers"]],
+            list(range(1000, 1025)),
+        )
 
 
 class ExploreFlightsPriceCrossMidnightTests(unittest.IsolatedAsyncioTestCase):

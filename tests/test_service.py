@@ -252,12 +252,18 @@ class ServiceTestsBase(unittest.IsolatedAsyncioTestCase):
         daily_time: str = "09:00",
         start_date: date | None = None,
         now: datetime | None = None,
+        result_limit: int | None = None,
     ) -> None:
         seed_now = now or NOW
         seed_start = start_date or seed_now.date()
         for key in keys:
             seed_notify_setting(
-                self.store, key, daily_time, seed_start, seed_now
+                self.store,
+                key,
+                daily_time,
+                seed_start,
+                seed_now,
+                result_limit=result_limit,
             )
 
     async def drain_background_tasks(
@@ -3874,13 +3880,13 @@ class ResultCompositionServiceTests(ServiceTestsBase):
         )
         self.assertEqual(len(line.push_requests), 1)
         pushed = line.push_requests[0][1]
-        self.assertEqual(len(pushed), 4)
+        self.assertEqual(len(pushed), 5)
         self.assertTrue(all(isinstance(m, CarouselMessage) for m in pushed))
-        self.assertEqual([len(m.offers) for m in pushed], [5, 5, 5, 5])
+        self.assertEqual([len(m.offers) for m in pushed], [5, 5, 5, 5, 3])
         flattened = [offer for m in pushed for offer in m.offers]
         self.assertEqual(
             [offer.total_price_twd for offer in flattened],
-            list(range(10000, 10020)),
+            list(range(10000, 10023)),
         )
         self.assertTrue(
             all(
@@ -3890,7 +3896,7 @@ class ResultCompositionServiceTests(ServiceTestsBase):
             )
         )
         rendered = [render_line_message(message) for message in pushed]
-        self.assertEqual(len(rendered), 4)
+        self.assertEqual(len(rendered), 5)
         for page_index, (message, payload) in enumerate(zip(pushed, rendered)):
             self.assertEqual(payload["type"], "flex")
             self.assertEqual(
@@ -3899,15 +3905,16 @@ class ResultCompositionServiceTests(ServiceTestsBase):
             )
             self.assertEqual(len(payload["quickReply"]["items"]), 2)
             lowest = 10000 + page_index * 5
+            page_count = len(message.offers)  # type: ignore[union-attr]
             self.assertIn(
-                f"TPE ⇄ FUK 低價機票提醒：5 筆，最低 NT${lowest:,}",
+                f"TPE ⇄ FUK 低價機票提醒：{page_count} 筆，最低 NT${lowest:,}",
                 payload["altText"],
             )
             content = message_text_content(message)
             self.assertNotIn("部分日期查價失敗", content)
             self.assertNotIn("⚠️", content)
 
-        # Cache hit replies directly with the same four split messages.
+        # Cache hit replies directly with the same split messages.
         replies_before = len(line.reply_requests)
         await service.handle_immediate_query(
             ReplyTarget("q2"), line_recipient("U-a")
@@ -3915,15 +3922,22 @@ class ResultCompositionServiceTests(ServiceTestsBase):
         self.assertEqual(len(line.reply_requests), replies_before + 1)
         cached = line.reply_requests[-1][1]
         self.assertEqual(cached, pushed)
-        self.assertEqual([len(m.offers) for m in cached], [5, 5, 5, 5])
+        self.assertEqual([len(m.offers) for m in cached], [5, 5, 5, 5, 3])
         self.assertEqual(provider.calls, 1)
         self.assertEqual(len(line.push_requests), 1)
 
-        # Daily push reuses the same cache/top-20 composition.
+        # Daily push reuses the cache but defaults to the 5-offer result_limit.
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified")
+        self.assertEqual(result.matches, 5)
         self.assertEqual(len(line.push_requests), 2)
-        self.assertEqual(line.push_requests[1][1], pushed)
+        daily = line.push_requests[1][1]
+        self.assertEqual(len(daily), 1)
+        self.assertEqual([len(m.offers) for m in daily], [5])
+        self.assertEqual(
+            [offer.total_price_twd for offer in daily[0].offers],
+            list(range(10000, 10005)),
+        )
         self.assertEqual(provider.calls, 1)
         self.assertEqual(self.store.search_count(NOW.date()), 1)
 
@@ -3960,28 +3974,29 @@ class ResultCompositionServiceTests(ServiceTestsBase):
         )
         self.assertEqual(len(telegram.push_requests), 1)
         pushed = telegram.push_requests[0][1]
-        self.assertEqual(len(pushed), 4)
-        self.assertEqual([len(m.offers) for m in pushed], [5, 5, 5, 5])
+        self.assertEqual(len(pushed), 5)
+        self.assertEqual([len(m.offers) for m in pushed], [5, 5, 5, 5, 3])
         flattened = [offer for m in pushed for offer in m.offers]
         self.assertEqual(
             [offer.total_price_twd for offer in flattened],
-            list(range(10000, 10020)),
+            list(range(10000, 10023)),
         )
         payloads = message_payloads(pushed)
-        self.assertEqual(len(payloads), 4)
+        self.assertEqual(len(payloads), 5)
         for payload, message in zip(payloads, pushed):
             self.assertEqual(payload["parse_mode"], "HTML")
             self.assertNotIn("reply_markup", payload)
             text = str(payload["text"])
             self.assertLessEqual(len(text), 4096)
-            self.assertEqual(text.count("✈️ 低價機票提醒"), 5)
+            self.assertEqual(
+                text.count("✈️ 低價機票提醒"), len(message.offers)
+            )
             self.assertIn("<a href=", text)
             self.assertIn("<blockquote expandable>", text)
             self.assertNotIn("部分日期查價失敗", text)
             self.assertNotIn("⚠️", text)
-            self.assertEqual(len(message.offers), 5)
 
-        # Cache hit replies directly with the same four split messages.
+        # Cache hit replies directly with the same split messages.
         replies_before = len(telegram.reply_requests)
         await service.handle_immediate_query(target, recipient)
         self.assertEqual(len(telegram.reply_requests), replies_before + 1)
@@ -3992,8 +4007,15 @@ class ResultCompositionServiceTests(ServiceTestsBase):
 
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified")
+        self.assertEqual(result.matches, 5)
         self.assertEqual(len(telegram.push_requests), 2)
-        self.assertEqual(telegram.push_requests[1][1], pushed)
+        daily = telegram.push_requests[1][1]
+        self.assertEqual(len(daily), 1)
+        self.assertEqual([len(m.offers) for m in daily], [5])
+        self.assertEqual(
+            [offer.total_price_twd for offer in daily[0].offers],
+            list(range(10000, 10005)),
+        )
         self.assertEqual(provider.calls, 1)
         self.assertEqual(self.store.search_count(NOW.date()), 1)
 
@@ -4838,6 +4860,209 @@ class MaxStopsSearchTests(ServiceTestsBase):
                 NOW, service.settings.rate_limit.window_minutes
             ),
             1,
+        )
+
+
+class PushResultLimitTests(ServiceTestsBase):
+    async def test_AC2_AC3_AC7_daily_push_default_and_each_limit_shares_search(
+        self,
+    ) -> None:
+        departure = date(2027, 2, 8)
+        return_date = date(2027, 2, 13)
+        provider = PairOfferProvider(
+            lambda plan: make_offers_for(
+                26,
+                departure_date=plan.date_start,
+                return_date=plan.date_end,
+            )
+        )
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            line_user_ids=("U-def", "U-05", "U-10", "U-15", "U-20", "U-25"),
+            date_start=departure,
+            date_end=return_date,
+        )
+        for user_id in ("U-def", "U-05", "U-10", "U-15", "U-20", "U-25"):
+            self.store.save_user_search_settings(
+                f"line:{user_id}",
+                UserSearchSettings(
+                    date_start=departure, date_end=return_date
+                ),
+                NOW,
+            )
+        self.seed_notify("line:U-def")
+        for user_id, limit in (
+            ("U-05", 5),
+            ("U-10", 10),
+            ("U-15", 15),
+            ("U-20", 20),
+            ("U-25", 25),
+        ):
+            self.seed_notify(f"line:{user_id}", result_limit=limit)
+
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(provider.calls, 1)
+        self.assertEqual(result.matches, 25)
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(
+            self.store.recent_search_count(
+                NOW, service.settings.rate_limit.window_minutes
+            ),
+            1,
+        )
+        by_recipient = {
+            recipient: messages
+            for recipient, messages in line.push_requests
+        }
+        for user_id, limit in (
+            ("U-def", 5),
+            ("U-05", 5),
+            ("U-10", 10),
+            ("U-15", 15),
+            ("U-20", 20),
+            ("U-25", 25),
+        ):
+            with self.subTest(user_id=user_id, limit=limit):
+                messages = by_recipient[user_id]
+                self.assertEqual(len(messages), limit // 5)
+                self.assertEqual(
+                    [len(message.offers) for message in messages],  # type: ignore[union-attr]
+                    [5] * (limit // 5),
+                )
+                delivered = [
+                    offer for message in messages for offer in message.offers  # type: ignore[union-attr]
+                ]
+                self.assertEqual(
+                    [offer.total_price_twd for offer in delivered],
+                    list(range(10000, 10000 + limit)),
+                )
+                self.assertEqual(
+                    self.store.get_daily_push_state(
+                        f"line:{user_id}", NOW.date()
+                    ),
+                    "notified",
+                )
+
+    async def test_AC3_daily_push_sends_available_offers_when_fewer_than_limit(
+        self,
+    ) -> None:
+        departure = date(2027, 2, 8)
+        return_date = date(2027, 2, 13)
+        provider = PairOfferProvider(
+            lambda plan: make_offers_for(
+                7,
+                departure_date=plan.date_start,
+                return_date=plan.date_end,
+            )
+        )
+        service, _, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            line_user_ids=("U-a",),
+            date_start=departure,
+            date_end=return_date,
+        )
+        self.seed_notify("line:U-a", result_limit=20)
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(result.matches, 7)
+        messages = line.push_requests[0][1]
+        self.assertEqual(
+            [len(message.offers) for message in messages],  # type: ignore[union-attr]
+            [5, 2],
+        )
+        delivered = [
+            offer for message in messages for offer in message.offers  # type: ignore[union-attr]
+        ]
+        self.assertEqual(
+            [offer.total_price_twd for offer in delivered],
+            list(range(10000, 10007)),
+        )
+
+    async def test_AC1_AC4_result_limit_does_not_limit_immediate_query(
+        self,
+    ) -> None:
+        departure = date(2027, 2, 8)
+        return_date = date(2027, 2, 13)
+        provider = PairOfferProvider(
+            lambda plan: make_offers_for(
+                12,
+                departure_date=plan.date_start,
+                return_date=plan.date_end,
+            )
+        )
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            line_user_ids=("U-a",),
+            date_start=departure,
+            date_end=return_date,
+        )
+        self.seed_notify("line:U-a", result_limit=5)
+        await service.handle_immediate_query(
+            ReplyTarget("q1"), line_recipient("U-a")
+        )
+        pushed = line.push_requests[0][1]
+        self.assertEqual(
+            [len(message.offers) for message in pushed],  # type: ignore[union-attr]
+            [5, 5, 2],
+        )
+        self.assertEqual(
+            sum(len(message.offers) for message in pushed),  # type: ignore[union-attr]
+            12,
+        )
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(result.matches, 5)
+        daily = line.push_requests[1][1]
+        self.assertEqual(len(daily), 1)
+        self.assertEqual([len(m.offers) for m in daily], [5])
+        self.assertEqual(provider.calls, 1)
+
+    async def test_AC3_pre_push_recheck_uses_latest_result_limit(self) -> None:
+        departure = date(2027, 2, 8)
+        return_date = date(2027, 2, 13)
+        store = self.store
+
+        class UpdatingProvider:
+            configured = True
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def search(self, criteria, *, now, max_stops=None):
+                self.calls += 1
+                store._connection.execute(
+                    "UPDATE user_push_settings SET result_limit = 10 "
+                    "WHERE user_id = ?",
+                    ("line:U-a",),
+                )
+                return (
+                    make_date_result(
+                        criteria.date_start,
+                        return_date=criteria.date_end,
+                        offers=make_offers_for(
+                            20,
+                            departure_date=criteria.date_start,
+                            return_date=criteria.date_end,
+                        ),
+                    ),
+                )
+
+        provider = UpdatingProvider()
+        service, _, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            line_user_ids=("U-a",),
+            date_start=departure,
+            date_end=return_date,
+        )
+        self.seed_notify("line:U-a", result_limit=25)
+        result = await service.run_daily_search(NOW)
+        self.assertEqual(result.status, "notified")
+        self.assertEqual(result.matches, 10)
+        messages = line.push_requests[0][1]
+        self.assertEqual(
+            [len(message.offers) for message in messages],  # type: ignore[union-attr]
+            [5, 5],
         )
 
 
