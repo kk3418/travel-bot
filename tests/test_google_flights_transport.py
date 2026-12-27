@@ -67,18 +67,45 @@ def make_flight(code: str, name: str, *, price_time=("21", "15")) -> list[object
     )
 
 
+def make_unique_ek_payload(index: int, price: int) -> list[object]:
+    hour = index + 1
+    flight = make_raw_flight(
+        [
+            make_raw_segment(
+                from_code="TPE",
+                to_code="FCO",
+                date_tuple=(2027, 7, 5),
+                departure_time=(hour, 0),
+                arrival_time=(hour + 2, 0),
+                duration=1060,
+                marketing=None,
+                operating=("EK", "阿聯酋航空"),
+            )
+        ],
+        type_code="EK",
+        airline_names=("阿聯酋航空",),
+    )
+    return make_payload(
+        payload3=[(flight, price)], metadata_airlines=METADATA
+    )
+
+
 def make_page_html(
     *,
     token: str = "ds-token",
     f_sid: str = "-773902021903484408",
     bl: str = "boq_travel-frontend-flights-ui_20261218.01_p0",
+    mns_ubf: str = "%.@.[\"program\",null,\"token\"]",
     payload: object | None = None,
     script_body: str | None = None,
+    wiz_raw: str | None = None,
+    extra_head: str = "",
+    script_class: str = "ds:1",
 ) -> str:
     wiz = {
         "FdrFJe": f_sid,
         "cfb2h": bl,
-        "mnsUbf": "%.@.[\"program\",null,\"token\"]",
+        "mnsUbf": mns_ubf,
     }
     if payload is None:
         payload = make_payload(
@@ -88,10 +115,17 @@ def make_page_html(
         payload[0] = [None, None, None, None, token]
     if script_body is None:
         script_body = "data:" + json.dumps(payload, ensure_ascii=False) + ", x"
+    wiz_text = (
+        wiz_raw
+        if wiz_raw is not None
+        else "window.WIZ_global_data = " + json.dumps(wiz, ensure_ascii=False) + ";"
+    )
     return (
-        "<html><head><script>window.WIZ_global_data = "
-        + json.dumps(wiz, ensure_ascii=False)
-        + ";</script><script class=\"ds:1\">"
+        "<html><head><script>"
+        + wiz_text
+        + "</script>"
+        + extra_head
+        + f'<script class="{script_class}">'
         + script_body
         + "</script></head><body>找不到任何結果</body></html>"
     )
@@ -180,6 +214,7 @@ class RecordingSigner:
         *,
         fail_times: int = 0,
         error: Exception | None = None,
+        clock=None,
     ) -> None:
         self.fail_times = fail_times
         self.error = error
@@ -191,6 +226,7 @@ class RecordingSigner:
             if self.fail_times > 0:
                 self.fail_times -= 1
                 raise self.error or RuntimeError("signer failed")
+            self.counter += 1
             return [
                 SimpleNamespace(
                     name=name,
@@ -199,7 +235,10 @@ class RecordingSigner:
                 for name, _ in cases
             ]
 
-        self.signer = GoogleFlightsSigner(sign_func=sign_func)
+        signer_kwargs = {"sign_func": sign_func}
+        if clock is not None:
+            signer_kwargs["clock"] = clock
+        self.signer = GoogleFlightsSigner(**signer_kwargs)
 
     def __getattr__(self, item):
         return getattr(self.signer, item)
@@ -217,9 +256,10 @@ class TransportTests(unittest.TestCase):
         responses: list[object],
         signer: RecordingSigner | None = None,
         fallback=None,
+        clock=None,
     ):
         client = FakeHttpClient(responses)
-        fake_signer = signer or RecordingSigner()
+        fake_signer = signer or RecordingSigner(clock=clock)
         fallback_calls: list[tuple[object, float]] = []
 
         def fallback_fetch(query, remaining):
@@ -238,6 +278,7 @@ class TransportTests(unittest.TestCase):
             signer=fake_signer.signer,
             fallback_fetch=fallback_fetch,
             http_client=client,
+            clock=clock,
         )
         return transport, client, fake_signer, fallback_calls
 
@@ -300,7 +341,7 @@ class TransportTests(unittest.TestCase):
         self.assertIn("bl=boq_travel-frontend-flights-ui_20261218.01_p0", post_url)
         self.assertIn("_reqid=100001", post_url)
         headers = post_kwargs["headers"]
-        self.assertTrue(headers["x-goog-batchexecute-bgr"].startswith("header-initial-0-"))
+        self.assertTrue(headers["x-goog-batchexecute-bgr"].startswith("header-initial-"))
         self.assertEqual(
             headers["x-goog-ext-259736195-jspb"],
             '["zh-TW","TW","TWD",1,null,[-480],null,null,7,[]]',
@@ -602,16 +643,8 @@ class TransportTests(unittest.TestCase):
         )
         responses = [make_response(make_page_html(), url=self.query.url())]
         responses.append(make_response(make_rpc_response([initial_payload])))
-        for index in range(6):
-            payload = make_payload(
-                payload3=[
-                    (
-                        make_flight("EK", "阿聯酋航空", price_time=("01", "30")),
-                        38000 + index,
-                    )
-                ],
-                metadata_airlines=METADATA,
-            )
+        for index in range(7):
+            payload = make_unique_ek_payload(index, 38000 + index)
             responses.append(make_response(make_rpc_response([payload])))
         transport, client, _signer, fallback_calls = self.make_transport(
             responses=responses
@@ -620,7 +653,47 @@ class TransportTests(unittest.TestCase):
             transport.fetch(self.query, timeout_seconds=5.0)
         self.assertIn("more results", str(raised.exception))
         self.assertEqual(fallback_calls, [])
-        self.assertEqual(len(client.posts), 7)
+        # initial + 6 accepted load-more batches + the 7th new-batch probe
+        self.assertEqual(len(client.posts), 8)
+
+    def test_AC2_six_new_batches_then_finish_probe_ends_normally(self) -> None:
+        initial_payload = make_payload(
+            payload3=[(make_flight("TK", "土耳其航空"), 35593)],
+            metadata_airlines=METADATA,
+        )
+        responses = [make_response(make_page_html(), url=self.query.url())]
+        responses.append(make_response(make_rpc_response([initial_payload])))
+        for index in range(6):
+            payload = make_unique_ek_payload(index, 38000 + index)
+            responses.append(make_response(make_rpc_response([payload])))
+        responses.append(make_response(make_finish_response()))
+        transport, client, _signer, fallback_calls = self.make_transport(
+            responses=responses
+        )
+        page = transport.fetch(self.query, timeout_seconds=5.0)
+        self.assertEqual(len(page.rpc_responses), 7)
+        self.assertEqual(fallback_calls, [])
+        self.assertEqual(len(client.posts), 8)
+
+    def test_AC2_six_new_batches_then_duplicate_probe_ends_normally(self) -> None:
+        initial_payload = make_payload(
+            payload3=[(make_flight("TK", "土耳其航空"), 35593)],
+            metadata_airlines=METADATA,
+        )
+        responses = [make_response(make_page_html(), url=self.query.url())]
+        responses.append(make_response(make_rpc_response([initial_payload])))
+        last_payload = None
+        for index in range(6):
+            last_payload = make_unique_ek_payload(index, 38000 + index)
+            responses.append(make_response(make_rpc_response([last_payload])))
+        responses.append(make_response(make_rpc_response([last_payload])))
+        transport, client, _signer, fallback_calls = self.make_transport(
+            responses=responses
+        )
+        page = transport.fetch(self.query, timeout_seconds=5.0)
+        self.assertEqual(len(page.rpc_responses), 7)
+        self.assertEqual(fallback_calls, [])
+        self.assertEqual(len(client.posts), 8)
 
     def test_AC2_duplicate_load_more_batch_ends_normally_without_extra_response(self) -> None:
         initial_payload = make_payload(
@@ -661,6 +734,27 @@ class TransportTests(unittest.TestCase):
             [offer.total_price_twd for offer in results[0].offers],
             [35593, 38386],
         )
+
+    def test_AC2_duplicate_itinerary_with_price_update_ends_normally(self) -> None:
+        initial_payload = make_payload(
+            payload3=[(make_flight("TK", "土耳其航空"), 35593)],
+            metadata_airlines=METADATA,
+        )
+        updated_price_payload = make_payload(
+            payload3=[(make_flight("TK", "土耳其航空"), 35999)],
+            metadata_airlines=METADATA,
+        )
+        transport, client, _signer, fallback_calls = self.make_transport(
+            responses=[
+                make_response(make_page_html(), url=self.query.url()),
+                make_response(make_rpc_response([initial_payload])),
+                make_response(make_rpc_response([updated_price_payload])),
+            ]
+        )
+        page = transport.fetch(self.query, timeout_seconds=5.0)
+        self.assertEqual(len(page.rpc_responses), 1)
+        self.assertEqual(fallback_calls, [])
+        self.assertEqual(len(client.posts), 2)
 
     def test_AC2_first_load_more_duplicate_batch_ends_normally(self) -> None:
         initial_payload = make_payload(
@@ -778,6 +872,242 @@ class TransportTests(unittest.TestCase):
 
         asyncio.run(provider.close())
         self.assertTrue(client.closed)
+
+    def _search_responses(
+        self, *, f_sid: str = "-773902021903484408", include_get: bool = True
+    ) -> list[httpx.Response]:
+        initial_payload = make_payload(
+            payload3=[(make_flight("TK", "土耳其航空"), 35593)],
+            metadata_airlines=METADATA,
+        )
+        loadmore_payload = make_payload(
+            payload3=[(make_flight("EK", "阿聯酋航空", price_time=("01", "30")), 38386)],
+            metadata_airlines=METADATA,
+        )
+        responses: list[httpx.Response] = []
+        if include_get:
+            responses.append(
+                make_response(
+                    make_page_html(f_sid=f_sid), url=self.query.url()
+                )
+            )
+        responses.extend(
+            [
+                make_response(make_rpc_response([initial_payload])),
+                make_response(make_rpc_response([loadmore_payload])),
+                make_response(make_finish_response()),
+            ]
+        )
+        return responses
+
+    def test_AC1_AC3_same_query_reuses_session_and_signature_cache(self) -> None:
+        transport, client, signer, fallback_calls = self.make_transport(
+            responses=self._search_responses()
+            + self._search_responses(include_get=False)
+        )
+        first = transport.fetch(self.query, timeout_seconds=5.0)
+        second = transport.fetch(self.query, timeout_seconds=5.0)
+        self.assertEqual(len(first.rpc_responses), 2)
+        self.assertEqual(len(second.rpc_responses), 2)
+        self.assertEqual(len(client.gets), 1, "cached session must skip GET")
+        self.assertEqual(
+            len(signer.calls), 1, "same f.req must reuse cached signatures"
+        )
+        self.assertEqual(len(client.posts), 6)
+        self.assertEqual(fallback_calls, [])
+
+    def test_AC1_AC3_different_query_reuses_session_but_resigns_body(self) -> None:
+        transport, client, signer, fallback_calls = self.make_transport(
+            responses=self._search_responses()
+            + self._search_responses(include_get=False)
+        )
+        transport.fetch(self.query, timeout_seconds=5.0)
+        other_query = build_query(
+            SearchCriteria(
+                origin="TPE",
+                destination="NRT",
+                date_start=date(2027, 8, 1),
+                date_end=date(2027, 8, 8),
+                airlines=(),
+            ),
+            date(2027, 8, 1),
+            date(2027, 8, 8),
+            max_stops=None,
+        )
+        transport.fetch(other_query, timeout_seconds=5.0)
+        self.assertEqual(len(client.gets), 1, "session reused across queries")
+        self.assertEqual(len(signer.calls), 2)
+        first_body = signer.calls[0][2]
+        second_body = signer.calls[1][2]
+        self.assertNotEqual(
+            [freq for _, freq in first_body],
+            [freq for _, freq in second_body],
+        )
+        self.assertNotEqual(
+            client.posts[0][1]["headers"]["x-goog-batchexecute-bgr"],
+            client.posts[3][1]["headers"]["x-goog-batchexecute-bgr"],
+        )
+        self.assertEqual(fallback_calls, [])
+
+    def test_AC3_session_ttl_expiry_refetches_page_and_resigns(self) -> None:
+        now = [100.0]
+        clock = lambda: now[0]
+        transport, client, signer, fallback_calls = self.make_transport(
+            responses=self._search_responses()
+            + self._search_responses(f_sid="222", include_get=True),
+            clock=clock,
+        )
+        transport.fetch(self.query, timeout_seconds=400.0)
+        now[0] += 301.0
+        transport.fetch(self.query, timeout_seconds=400.0)
+        self.assertEqual(len(client.gets), 2)
+        self.assertEqual(len(signer.calls), 2)
+        self.assertEqual(fallback_calls, [])
+
+    def test_AC4_other_rpc_error_invalidates_cached_session(self) -> None:
+        transport, client, signer, fallback_calls = self.make_transport(
+            responses=self._search_responses()
+            + [make_response(make_other_error_response())]
+            + self._search_responses(f_sid="222", include_get=True)
+        )
+        transport.fetch(self.query, timeout_seconds=5.0)
+        with self.assertRaises(GoogleFlightsSourceError):
+            transport.fetch(self.query, timeout_seconds=5.0)
+        page = transport.fetch(self.query, timeout_seconds=5.0)
+        self.assertEqual(len(page.rpc_responses), 2)
+        self.assertEqual(len(client.gets), 2)
+        self.assertEqual(len(signer.calls), 2)
+        self.assertEqual(fallback_calls, [])
+
+    def test_AC4_metadata_or_token_failure_falls_back_to_playwright(self) -> None:
+        cases = [
+            ("missing-mns", make_page_html(mns_ubf="")),
+            ("malformed-wiz", make_page_html(wiz_raw="window.WIZ_global_data = {broken;")),
+            (
+                "missing-token",
+                make_page_html(
+                    payload=self._payload_without_token(),
+                ),
+            ),
+        ]
+        for label, html in cases:
+            with self.subTest(label=label):
+                transport, client, signer, fallback_calls = self.make_transport(
+                    responses=[
+                        make_response(html, url=self.query.url()),
+                        make_response(html, url=self.query.url()),
+                    ]
+                )
+                with self.assertLogs(
+                    "travelbot.google_flights_provider", level="INFO"
+                ) as logs:
+                    page = transport.fetch(self.query, timeout_seconds=5.0)
+                self.assertFalse(page.no_results)
+                self.assertEqual(len(fallback_calls), 1)
+                self.assertEqual(signer.calls, [])
+                self.assertEqual(len(client.posts), 0)
+                self.assertEqual(len(client.gets), 2)
+                self.assertIn("reason=signer_unavailable", "\n".join(logs.output))
+
+    @staticmethod
+    def _payload_without_token() -> list[object]:
+        payload = make_payload(
+            payload3=[(make_flight("CI", "中華航空"), 46851)],
+            metadata_airlines=METADATA,
+        )
+        payload[0] = None
+        return payload
+
+    def test_AC3_extra_script_class_and_embedded_sgsync_text_are_valid(self) -> None:
+        html = make_page_html(
+            script_class="ds:1 extra",
+            extra_head='<script>var template = "sgsync Verifying...";</script>',
+        )
+        transport, _client, _signer, fallback_calls = self.make_transport(
+            responses=self._search_responses_with_html(html)
+        )
+        page = transport.fetch(self.query, timeout_seconds=5.0)
+        self.assertFalse(page.no_results)
+        self.assertEqual(len(page.rpc_responses), 2)
+        self.assertEqual(fallback_calls, [])
+
+    def _search_responses_with_html(
+        self, html: str
+    ) -> list[httpx.Response]:
+        initial_payload = make_payload(
+            payload3=[(make_flight("TK", "土耳其航空"), 35593)],
+            metadata_airlines=METADATA,
+        )
+        loadmore_payload = make_payload(
+            payload3=[(make_flight("EK", "阿聯酋航空", price_time=("01", "30")), 38386)],
+            metadata_airlines=METADATA,
+        )
+        return [
+            make_response(html, url=self.query.url()),
+            make_response(make_rpc_response([initial_payload])),
+            make_response(make_rpc_response([loadmore_payload])),
+            make_response(make_finish_response()),
+        ]
+
+    def test_AC4_AC7_fallback_runs_at_most_once_per_provider_search(self) -> None:
+        def failing_fallback(query, remaining):
+            raise RuntimeError("browser unavailable")
+
+        signer = RecordingSigner(fail_times=4, error=RuntimeError("VM failed"))
+        transport, client, _signer, fallback_calls = self.make_transport(
+            responses=[
+                make_response(make_page_html(f_sid="111"), url=self.query.url()),
+                make_response(make_page_html(f_sid="222"), url=self.query.url()),
+            ],
+            signer=signer,
+            fallback=failing_fallback,
+        )
+        provider = GoogleFlightsProvider(
+            transport=transport,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+            max_attempts=2,
+        )
+        import asyncio
+
+        results = asyncio.run(provider.search(CRITERIA, now=NOW, max_stops=1))
+        self.assertEqual(results[0].status, "error")
+        self.assertEqual(len(fallback_calls), 1)
+        self.assertEqual(len(signer.calls), 2)
+        self.assertEqual(len(client.gets), 2)
+        self.assertEqual(len(client.posts), 0)
+        self.assertIn("browser unavailable", results[0].error_message or "")
+
+    def test_AC4_AC7_code13_fallback_failure_does_not_retry_second_attempt(
+        self,
+    ) -> None:
+        def failing_fallback(query, remaining):
+            raise GoogleFlightsSourceError("fallback browser failed")
+
+        transport, client, signer, fallback_calls = self.make_transport(
+            responses=[
+                make_response(make_page_html(f_sid="111"), url=self.query.url()),
+                make_response(make_rpc_response([ERROR_FRAME])),
+                make_response(make_page_html(f_sid="222"), url=self.query.url()),
+                make_response(make_rpc_response([ERROR_FRAME])),
+            ],
+            fallback=failing_fallback,
+        )
+        provider = GoogleFlightsProvider(
+            transport=transport,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+            max_attempts=2,
+        )
+        import asyncio
+
+        results = asyncio.run(provider.search(CRITERIA, now=NOW, max_stops=1))
+        self.assertEqual(results[0].status, "error")
+        self.assertEqual(len(fallback_calls), 1)
+        self.assertEqual(len(signer.calls), 2)
+        self.assertEqual(len(client.gets), 2)
+        self.assertEqual(len(client.posts), 2)
+        self.assertIn("fallback browser failed", results[0].error_message or "")
 
 
 class RpcInspectTests(unittest.TestCase):

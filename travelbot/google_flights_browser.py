@@ -30,10 +30,12 @@ import signal
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -156,8 +158,10 @@ def _desktop_user_agent(product_version: str | None) -> str:
     )
 
 
-def _playwright_executable_path() -> str | None:
+@lru_cache(maxsize=2)
+def _discover_playwright_executable_path(browsers_path: str | None) -> str | None:
     """Return Playwright's managed full Chromium executable when installed."""
+    del browsers_path  # part of the cache key only
     try:
         from playwright.sync_api import sync_playwright
     except Exception:
@@ -172,19 +176,39 @@ def _playwright_executable_path() -> str | None:
     return None
 
 
+def _playwright_executable_path() -> str | None:
+    return _discover_playwright_executable_path(
+        os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+    )
+
+
+def _is_executable(candidate: str | None) -> bool:
+    return bool(
+        candidate
+        and Path(candidate).is_file()
+        and os.access(candidate, os.X_OK)
+    )
+
+
 def find_chrome_executable(override: str | None = None) -> str:
     """Resolve the browser executable to launch for Playwright control.
 
     Priority: explicit override -> TRAVEL_BOT_CHROME_PATH -> Playwright-managed
-    full Chromium -> system Chrome/Chromium candidates.
+    full Chromium -> system Chrome/Chromium candidates.  Explicit overrides do
+    not start the Playwright driver eagerly; the managed path lookup is cached.
     """
-    candidates: list[str | None] = [override]
+    early_candidates: list[str | None] = [override]
     env_path = os.environ.get("TRAVEL_BOT_CHROME_PATH")
     if env_path:
-        candidates.append(env_path)
-    candidates.append(_playwright_executable_path())
-    candidates.extend(_CHROME_CANDIDATES)
-    candidates.extend(
+        early_candidates.append(env_path)
+    for candidate in early_candidates:
+        if _is_executable(candidate):
+            return candidate
+    playwright_path = _playwright_executable_path()
+    if _is_executable(playwright_path):
+        return playwright_path
+    system_candidates: list[str | None] = list(_CHROME_CANDIDATES)
+    system_candidates.extend(
         [
             shutil.which("google-chrome"),
             shutil.which("google-chrome-stable"),
@@ -192,12 +216,8 @@ def find_chrome_executable(override: str | None = None) -> str:
             shutil.which("chromium-browser"),
         ]
     )
-    for candidate in candidates:
-        if (
-            candidate
-            and Path(candidate).is_file()
-            and os.access(candidate, os.X_OK)
-        ):
+    for candidate in system_candidates:
+        if _is_executable(candidate):
             return candidate
     raise GoogleFlightsBrowserError(
         "找不到可用的瀏覽器執行檔；請執行 `python -m playwright install chromium`，"
@@ -242,6 +262,49 @@ def _wait_for_devtools(
     raise TimeoutError("Browser DevTools endpoint did not become ready.")
 
 
+class _BrowserDeadlineWatchdog:
+    """Kill the raw browser process group when the hard deadline expires.
+
+    Playwright's ``response.text()`` and ``page.evaluate()`` calls do not
+    accept a timeout (the driver uses ``NO_TIMEOUT``), so a stuck page or
+    body would otherwise block the worker thread forever.  Killing the browser
+    process group unblocks any pending driver call and lets the session's
+    ``finally`` cleanup run.
+    """
+
+    def __init__(self, process: Any, *, deadline: float) -> None:
+        self._process = process
+        self._deadline = deadline
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.timed_out = False
+
+    def start(self) -> None:
+        self._thread = threading.Thread(
+            target=self._run, name="travelbot-browser-deadline", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        wait_seconds = max(0.0, self._deadline - time.monotonic())
+        if self._stop_event.wait(wait_seconds):
+            return
+        self.timed_out = True
+        try:
+            os.killpg(self._process.pid, signal.SIGKILL)
+        except Exception:
+            try:
+                self._process.kill()
+            except Exception:
+                pass
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=0.5)
+
+
 @contextmanager
 def _raw_browser_session(
     executable: str,
@@ -254,6 +317,7 @@ def _raw_browser_session(
     process: subprocess.Popen[bytes] | None = None
     playwright_context: Any = None
     browser: Any = None
+    watchdog: _BrowserDeadlineWatchdog | None = None
     try:
         try:
             process = subprocess.Popen(
@@ -279,6 +343,8 @@ def _raw_browser_session(
             raise GoogleFlightsBrowserError(
                 f"無法啟動瀏覽器：{error}"
             ) from error
+        watchdog = _BrowserDeadlineWatchdog(process, deadline=deadline)
+        watchdog.start()
         try:
             ws_url = _wait_for_devtools(port, process, deadline=deadline)
         except TimeoutError as error:
@@ -309,6 +375,8 @@ def _raw_browser_session(
             ) from error
         yield browser
     finally:
+        if watchdog is not None:
+            watchdog.stop()
         if browser is not None:
             try:
                 browser.close()
@@ -383,8 +451,14 @@ class _PlaywrightPageAdapter:
     def has_pending(self) -> bool:
         return self._pending_count > 0
 
+    def _remaining(self) -> float:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Google Flights browser request timed out.")
+        return remaining
+
     def navigate(self, url: str) -> None:
-        timeout_ms = max(1000, int(_remaining(self._deadline) * 1000))
+        timeout_ms = max(1000, int(self._remaining() * 1000))
         try:
             self._page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
         except Exception as error:
@@ -393,10 +467,13 @@ class _PlaywrightPageAdapter:
             raise GoogleFlightsBrowserError(
                 f"Google Flights page navigation failed: {error}"
             ) from error
+        self._remaining()
 
     def poll(self, timeout: float) -> list[tuple[str, str]]:
+        self._remaining()
         if timeout > 0:
             self._page.wait_for_timeout(max(1, int(timeout * 1000)))
+            self._remaining()
         events: list[tuple[str, str]] = []
         while self._responses:
             response = self._responses.pop(0)
@@ -413,12 +490,14 @@ class _PlaywrightPageAdapter:
                     )
                 )
                 continue
+            self._remaining()
             try:
                 body = response.text()
             except Exception as error:
                 raise GoogleFlightsBrowserError(
                     f"Google Flights RPC body could not be read: {error}"
                 ) from error
+            self._remaining()
             if not isinstance(body, str) or not body:
                 raise GoogleFlightsBrowserError(
                     "Browser returned an empty Google Flights RPC body."
@@ -429,14 +508,16 @@ class _PlaywrightPageAdapter:
         return events
 
     def state(self) -> dict[str, Any]:
+        self._remaining()
         value = self._page.evaluate(_STATE_JS)
+        self._remaining()
         return value if isinstance(value, dict) else {}
 
     def click_load_more(self) -> bool:
-        return bool(self._page.evaluate(_LOAD_MORE_JS))
-
-    def close(self) -> None:
-        return None
+        self._remaining()
+        clicked = bool(self._page.evaluate(_LOAD_MORE_JS))
+        self._remaining()
+        return clicked
 
 
 class _PageRunner:
@@ -447,11 +528,9 @@ class _PageRunner:
         adapter: Any,
         *,
         deadline: float,
-        product_version: str = "",
     ) -> None:
         self._adapter = adapter
         self._deadline = deadline
-        self._product_version = product_version
         self._rpc_bodies: list[str] = []
         self._rpc_failures: list[str] = []
         self._result_count: int | None = None
@@ -696,11 +775,7 @@ def fetch_page_with_browser(
                 except Exception:
                     pass
                 adapter = _PlaywrightPageAdapter(page, deadline=deadline)
-                return _PageRunner(
-                    adapter,
-                    deadline=deadline,
-                    product_version=getattr(browser, "version", ""),
-                ).run(query)
+                return _PageRunner(adapter, deadline=deadline).run(query)
             except Exception as error:
                 raise _wrap_browser_operation(error) from error
     finally:
@@ -778,9 +853,11 @@ def sign_freqs_with_browser(
                     wait_until="domcontentloaded",
                     timeout=remaining_ms,
                 )
+                _remaining(deadline)
                 wait_ms = min(250, max(0, int(_remaining(deadline) * 1000)))
                 if wait_ms > 0:
                     page.wait_for_timeout(wait_ms)
+                _remaining(deadline)
                 timeout_ms = min(8000, max(1000, int(_remaining(deadline) * 1000)))
                 raw_results = page.evaluate(
                     _OFFLINE_SIGN_JS,
@@ -790,6 +867,7 @@ def sign_freqs_with_browser(
                         "timeoutMs": timeout_ms,
                     },
                 )
+                _remaining(deadline)
             except Exception as error:
                 raise _wrap_browser_operation(error) from error
     finally:
