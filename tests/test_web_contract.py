@@ -19,7 +19,7 @@ import unittest
 from pathlib import Path
 
 from travelbot.bot.compose import MAX_COMPOSED_OFFERS, _format_duration
-from travelbot.bot.texts import CODESHARE_COMPACT_TAG_TEXT, TRANSFER_TAG_TEXT
+from travelbot.bot.texts import CODESHARE_COMPACT_TAG_TEXT, transfer_tag_text
 from travelbot.codes import (
     AIRLINE_PATTERN,
     AIRPORT_PATTERN,
@@ -68,8 +68,15 @@ NOTIFY_TIME_SAMPLES = (
 CONTRACT_JS = r"""
 assert.strictEqual(L.MAX_RESULT_OFFERS, expected.maxOffers,
   "offer cap mirror");
-assert.strictEqual(L.TRANSFER_TAG_TEXT, expected.transferTag,
-  "transfer tag mirror");
+for (const [stops, text] of Object.entries(expected.transferTags)) {
+  assert.strictEqual(L.transferTagText(Number(stops)), text,
+    `transferTagText(${stops})`);
+}
+assert.strictEqual(L.isValidMaxStops(""), true, "max stops empty");
+assert.strictEqual(L.isValidMaxStops("0"), true, "max stops 0");
+assert.strictEqual(L.isValidMaxStops("1"), true, "max stops 1");
+assert.strictEqual(L.isValidMaxStops("2"), true, "max stops 2");
+assert.strictEqual(L.isValidMaxStops("3"), false, "max stops 3");
 assert.strictEqual(L.CODESHARE_COMPACT_TAG_TEXT, expected.codeshareCompactTag,
   "codeshare compact tag mirror");
 assert.strictEqual(
@@ -108,7 +115,10 @@ class WebContractTests(unittest.TestCase):
             self.skipTest("node is required for JS contract tests")
         expectations = {
             "maxOffers": MAX_COMPOSED_OFFERS,
-            "transferTag": TRANSFER_TAG_TEXT,
+            "transferTags": {
+                str(stops): transfer_tag_text(stops)
+                for stops in (-1, 0, 1, 2, 3)
+            },
             "codeshareCompactTag": CODESHARE_COMPACT_TAG_TEXT,
             "codeshareFullTag": f"{CODESHARE_COMPACT_TAG_TEXT}：長榮航空",
             "durations": {

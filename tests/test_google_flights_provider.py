@@ -295,14 +295,12 @@ class GoogleFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outbound.date, "2027-02-08")
         self.assertEqual(outbound.from_airport, "TPE")
         self.assertEqual(outbound.to_airport, "FUK")
-        self.assertIsNotNone(outbound.max_stops)
-        self.assertEqual(outbound.max_stops, 0)
+        self.assertIsNone(outbound.max_stops)
         self.assertEqual(outbound.airlines, ())
         self.assertEqual(inbound.date, "2027-02-13")
         self.assertEqual(inbound.from_airport, "FUK")
         self.assertEqual(inbound.to_airport, "TPE")
-        self.assertIsNotNone(inbound.max_stops)
-        self.assertEqual(inbound.max_stops, 0)
+        self.assertIsNone(inbound.max_stops)
         self.assertEqual(inbound.airlines, ())
         self.assertIn("hl=zh-TW", query.url())
         self.assertIn("curr=TWD", query.url())
@@ -310,7 +308,7 @@ class GoogleFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(decode_tfs(query.params()["tfs"]), info)
         self.assertEqual(
             query.params()["tfs"],
-            "GhwSCjIwMjctMDItMDgoAGoFEgNUUEVyBRIDRlVLGhwSCjIwMjctMDItMTMoAGoFEgNGVUtyBRIDVFBFQgEBSAGYAQE=",
+            "GhoSCjIwMjctMDItMDhqBRIDVFBFcgUSA0ZVSxoaEgoyMDI3LTAyLTEzagUSA0ZVS3IFEgNUUEVCAQFIAZgBAQ==",
         )
 
     def test_AC4_build_query_one_stop_applies_to_both_legs(self) -> None:
@@ -331,9 +329,30 @@ class GoogleFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             query.params()["tfs"],
             "GhwSCjIwMjctMDItMDgoAWoFEgNUUEVyBRIDRlVLGhwSCjIwMjctMDItMTMoAWoFEgNGVUtyBRIDVFBFQgEBSAGYAQE=",
         )
+
+    def test_AC3_AC4_build_query_two_stops_applies_to_both_legs(self) -> None:
+        query = build_query(
+            CRITERIA, date(2027, 2, 8), date(2027, 2, 13), max_stops=2
+        )
+        info = decode_query(query)
+        self.assertEqual(
+            [leg.max_stops for leg in info.legs], [2, 2]
+        )
+        self.assertEqual(
+            query.params()["tfs"],
+            "GhwSCjIwMjctMDItMDgoAmoFEgNUUEVyBRIDRlVLGhwSCjIwMjctMDItMTMoAmoFEgNGVUtyBRIDVFBFQgEBSAGYAQE=",
+        )
         with self.assertRaises(ValueError):
             build_query(
-                CRITERIA, date(2027, 2, 8), date(2027, 2, 13), max_stops=2
+                CRITERIA, date(2027, 2, 8), date(2027, 2, 13), max_stops=3
+            )
+        with self.assertRaises(ValueError):
+            build_query(
+                CRITERIA, date(2027, 2, 8), date(2027, 2, 13), max_stops=-1
+            )
+        with self.assertRaises(ValueError):
+            build_query(
+                CRITERIA, date(2027, 2, 8), date(2027, 2, 13), max_stops=True
             )
 
     def test_build_query_supports_dynamic_destination_and_return_date(self) -> None:
@@ -357,8 +376,8 @@ class GoogleFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(inbound.to_airport, "TPE")
         self.assertEqual(outbound.airlines, ())
         self.assertEqual(inbound.airlines, ())
-        self.assertEqual(outbound.max_stops, 0)
-        self.assertEqual(inbound.max_stops, 0)
+        self.assertIsNone(outbound.max_stops)
+        self.assertIsNone(inbound.max_stops)
 
     async def test_search_returns_filtered_offer_with_return_date(self) -> None:
         provider = GoogleFlightsProvider(
@@ -530,7 +549,7 @@ class GoogleFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         offer = results[0].offers[0]
         self.assertEqual(offer.airline_code, "CI")
         self.assertEqual(offer.airline, "中華航空")
-        self.assertEqual(offer.stops, 1)
+        self.assertEqual(offer.stops, 0)
         self.assertEqual(offer.total_price_twd, 46854)
 
     async def test_search_multi_airline_primary_code_uses_first_named_carrier(
@@ -570,7 +589,7 @@ class GoogleFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         offer = results[0].offers[0]
         self.assertEqual(offer.airline_code, "CX")
         self.assertEqual(offer.airline, "國泰航空")
-        self.assertEqual(offer.stops, 1)
+        self.assertEqual(offer.stops, 0)
 
     async def test_search_multi_airline_edge_airline_lists(self) -> None:
         cases = (
@@ -805,7 +824,7 @@ class GoogleFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
             request_interval_seconds=0,
             retry_delay_seconds=0,
         )
-        direct = await provider.search(plan, now=NOW)
+        direct = await provider.search(plan, now=NOW, max_stops=0)
         self.assertEqual(direct[0].status, "no_results")
         results = await provider.search(plan, now=NOW, max_stops=1)
         self.assertEqual(results[0].status, "ok")
@@ -816,7 +835,7 @@ class GoogleFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(offer.arrival_time, time(16, 30))
         self.assertEqual(offer.duration_minutes, 155 + 145 + 150)
 
-    async def test_two_stop_itinerary_is_dropped(self) -> None:
+    async def test_two_stop_itinerary_respects_max_stops(self) -> None:
         segments = [
             ParsedSegment(
                 from_airport=ParsedAirport(code="TPE", name="TPE"),
@@ -861,11 +880,17 @@ class GoogleFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
                     CRITERIA, now=NOW, max_stops=max_stops
                 )
                 self.assertEqual(results[0].status, "no_results")
+        for max_stops in (2, None):
+            with self.subTest(max_stops=max_stops):
+                results = await provider.search(
+                    CRITERIA, now=NOW, max_stops=max_stops
+                )
+                self.assertEqual(results[0].status, "ok")
+                self.assertEqual(results[0].offers[0].stops, 2)
 
-    async def test_AC4_one_stop_search_marks_direct_outbound_as_transfer(self) -> None:
-        # Only the outbound segments are exposed; the return leg can
-        # still be the one-stop leg, so anything found by the fallback query
-        # is tagged stops=1 even when the outbound itinerary is a single leg.
+    async def test_AC4_one_stop_search_marks_direct_outbound_as_direct(self) -> None:
+        # stops reflects the actual outbound segment count (1 segment = 0 stops),
+        # not the requested upper bound.
         provider = GoogleFlightsProvider(
             fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
             parse_page=lambda _: make_result_list([make_flights()]),
@@ -874,7 +899,7 @@ class GoogleFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         )
         results = await provider.search(CRITERIA, now=NOW, max_stops=1)
         self.assertEqual(results[0].status, "ok")
-        self.assertEqual(results[0].offers[0].stops, 1)
+        self.assertEqual(results[0].offers[0].stops, 0)
 
     async def test_nonstop_airport_and_date_mismatches_are_skipped(self) -> None:
         parsed = make_result_list(
@@ -1856,7 +1881,7 @@ class GoogleFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [offer.airline_code for offer in offers], ["TK", "EK", "CI"]
         )
-        self.assertTrue(all(offer.stops == 1 for offer in offers))
+        self.assertTrue(all(offer.stops == 0 for offer in offers))
         self.assertTrue(all(offer.source == "Google Flights" for offer in offers))
         self.assertTrue(
             all(offer.booking_url == captured[0].url() for offer in offers)
@@ -2312,6 +2337,135 @@ class GoogleFlightsProviderTests(unittest.IsolatedAsyncioTestCase):
         results = await provider.search(CRITERIA, now=NOW)
         self.assertEqual(results[0].status, "no_results")
         self.assertEqual(calls, 1)
+
+
+    async def test_AC3_AC6_three_and_four_segment_itineraries_actual_stops(
+        self,
+    ) -> None:
+        def make_itinerary(chain: tuple[str, ...], price: int) -> ParsedFlight:
+            segments = []
+            hour = 6
+            for from_code, to_code in zip(chain, chain[1:]):
+                segments.append(
+                    ParsedSegment(
+                        from_airport=ParsedAirport(code=from_code, name=from_code),
+                        to_airport=ParsedAirport(code=to_code, name=to_code),
+                        departure=ParsedDatetime(
+                            date=(2027, 2, 8), time=(hour, 0)
+                        ),
+                        arrival=ParsedDatetime(
+                            date=(2027, 2, 8), time=(hour + 1, 0)
+                        ),
+                        duration=60,
+                        plane_type="A320",
+                    )
+                )
+                hour += 1
+            return ParsedFlight(
+                type="IT",
+                price=price,
+                airlines=["台灣虎航"],
+                flights=segments,
+            )
+
+        three_segments = make_itinerary(("TPE", "ICN", "KIX", "FUK"), 14000)
+        four_segments = make_itinerary(
+            ("TPE", "ICN", "KIX", "NRT", "FUK"), 15000
+        )
+        parsed = make_result_list([three_segments, four_segments])
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: parsed,
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        two_stops = await provider.search(CRITERIA, now=NOW, max_stops=2)
+        self.assertEqual(two_stops[0].status, "ok")
+        self.assertEqual(
+            [(offer.stops, offer.total_price_twd) for offer in two_stops[0].offers],
+            [(2, 14000)],
+        )
+        unrestricted = await provider.search(CRITERIA, now=NOW, max_stops=None)
+        self.assertEqual(unrestricted[0].status, "ok")
+        self.assertEqual(
+            [(offer.stops, offer.total_price_twd) for offer in unrestricted[0].offers],
+            [(2, 14000), (3, 15000)],
+        )
+        one_stop = await provider.search(CRITERIA, now=NOW, max_stops=1)
+        self.assertEqual(one_stop[0].status, "no_results")
+        direct = await provider.search(CRITERIA, now=NOW, max_stops=0)
+        self.assertEqual(direct[0].status, "no_results")
+
+    async def test_AC6_dedupe_key_distinguishes_actual_stops(self) -> None:
+        direct = make_flights(price=16780)
+        one_stop = ParsedFlight(
+            type="IT",
+            price=16780,
+            airlines=["台灣虎航"],
+            flights=[
+                ParsedSegment(
+                    from_airport=ParsedAirport(code="TPE", name="TPE"),
+                    to_airport=ParsedAirport(code="ICN", name="ICN"),
+                    departure=ParsedDatetime(date=(2027, 2, 8), time=(8, 30)),
+                    arrival=ParsedDatetime(date=(2027, 2, 8), time=(9, 30)),
+                    duration=60,
+                    plane_type="A320",
+                ),
+                ParsedSegment(
+                    from_airport=ParsedAirport(code="ICN", name="ICN"),
+                    to_airport=ParsedAirport(code="FUK", name="FUK"),
+                    departure=ParsedDatetime(date=(2027, 2, 8), time=(10, 0)),
+                    arrival=ParsedDatetime(date=(2027, 2, 8), time=(12, 0)),
+                    duration=120,
+                    plane_type="A320",
+                ),
+            ],
+        )
+        provider = GoogleFlightsProvider(
+            fetch_page=lambda _: GoogleFlightsPage(html=FAKE_HTML),
+            parse_page=lambda _: make_result_list([direct, one_stop]),
+            request_interval_seconds=0,
+            retry_delay_seconds=0,
+        )
+        results = await provider.search(CRITERIA, now=NOW, max_stops=None)
+        self.assertEqual(results[0].status, "ok")
+        self.assertEqual(
+            sorted(offer.stops for offer in results[0].offers), [0, 1]
+        )
+
+
+    async def test_AC4_booking_url_tfs_tracks_requested_max_stops(self) -> None:
+        from urllib.parse import parse_qs, urlsplit
+
+        for max_stops in (None, 0, 1, 2):
+            with self.subTest(max_stops=max_stops):
+                captured = []
+
+                def fetch(query):
+                    captured.append(query)
+                    return GoogleFlightsPage(html=FAKE_HTML)
+
+                provider = GoogleFlightsProvider(
+                    fetch_page=fetch,
+                    parse_page=lambda _: make_result_list([make_flights()]),
+                    request_interval_seconds=0,
+                    retry_delay_seconds=0,
+                )
+                results = await provider.search(
+                    CRITERIA, now=NOW, max_stops=max_stops
+                )
+                self.assertEqual(results[0].status, "ok")
+                offer = results[0].offers[0]
+                self.assertEqual(offer.booking_url, captured[0].url())
+                query = parse_qs(urlsplit(offer.booking_url).query)
+                decoded = decode_tfs(query["tfs"][0])
+                self.assertEqual(
+                    [leg.max_stops for leg in decoded.legs],
+                    [max_stops, max_stops],
+                )
+                self.assertEqual(
+                    captured[0].params()["tfs"], query["tfs"][0]
+                )
 
 
 if __name__ == "__main__":

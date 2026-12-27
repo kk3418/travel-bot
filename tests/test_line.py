@@ -487,26 +487,39 @@ class LineResultCompositionTests(unittest.TestCase):
         )
 
     def test_AC6_line_bubble_tags_transfer_offers_only(self) -> None:
-        direct = make_offer(total_price_twd=16780)
+        direct = make_offer(total_price_twd=16780, stops=0)
         transfer = make_offer(total_price_twd=15980, stops=1)
+        two_stops = make_offer(total_price_twd=14980, stops=2)
+        three_stops = make_offer(total_price_twd=13980, stops=3)
         direct_bubble = json.dumps(
             build_offer_bubble(direct), ensure_ascii=False
         )
         transfer_bubble = json.dumps(
             build_offer_bubble(transfer), ensure_ascii=False
         )
-        self.assertNotIn("轉機 1 次", direct_bubble)
+        self.assertNotIn("轉機", direct_bubble)
         self.assertIn("轉機 1 次", transfer_bubble)
+        self.assertIn(
+            "轉機 2 次",
+            json.dumps(build_offer_bubble(two_stops), ensure_ascii=False),
+        )
+        self.assertIn(
+            "轉機 3 次",
+            json.dumps(build_offer_bubble(three_stops), ensure_ascii=False),
+        )
 
         payload = render_line_message(
-            CarouselMessage(offers=(direct, transfer))
+            CarouselMessage(offers=(direct, transfer, two_stops))
         )
         bubbles = payload["contents"]["contents"]
         self.assertNotIn(
-            "轉機 1 次", json.dumps(bubbles[0], ensure_ascii=False)
+            "轉機", json.dumps(bubbles[0], ensure_ascii=False)
         )
         self.assertIn(
             "轉機 1 次", json.dumps(bubbles[1], ensure_ascii=False)
+        )
+        self.assertIn(
+            "轉機 2 次", json.dumps(bubbles[2], ensure_ascii=False)
         )
 
     def test_AC5_line_bubble_shows_codeshare_tag_and_compact_fallback(self) -> None:
@@ -536,6 +549,18 @@ class LineResultCompositionTests(unittest.TestCase):
         assert isinstance(row_contents, list)
         self.assertEqual(len(row_contents), 2)
         self.assertEqual(row_contents[1]["contents"][0]["text"], "轉機 1 次")
+
+        two_stops = make_offer(stops=2, total_price_twd=13980)
+        two_stops_header = build_offer_bubble(two_stops)["header"]
+        assert isinstance(two_stops_header, dict)
+        two_stops_contents = two_stops_header["contents"]
+        assert isinstance(two_stops_contents, list)
+        self.assertEqual(len(two_stops_contents), 1)
+        self.assertEqual(two_stops_contents[0]["layout"], "horizontal")
+        self.assertEqual(
+            two_stops_contents[0]["contents"][1]["contents"][0]["text"],
+            "轉機 2 次",
+        )
 
         both = make_offer(
             airline="法國航空",

@@ -12,13 +12,24 @@
   const AIRLINE_CODE = /^[A-Z0-9]{2}$/;
   const AIRPORT_CODE = /^[A-Z]{3}$/;
   // Mirrors the server's single-source composition cap
-  // (bot.compose.MAX_COMPOSED_OFFERS) and transfer tag
-  // (bot.texts.TRANSFER_TAG_TEXT); tests/test_web_contract.py locks the
-  // two sides to equivalent behavior.
+  // (bot.compose.MAX_COMPOSED_OFFERS), transfer tag helper
+  // (bot.texts.transfer_tag_text) and max-stops select values; tests/
+  // test_web_contract.py locks the two sides to equivalent behavior.
   const MAX_RESULT_OFFERS = 20;
-  const TRANSFER_TAG_TEXT = "轉機 1 次";
+  const MAX_STOPS_VALUES = ["", "0", "1", "2"];
   const CODESHARE_COMPACT_TAG_TEXT = "承攬";
   const AIRLINE_TAG_SEPARATOR = "：";
+
+  function transferTagText(stops) {
+    if (typeof stops !== "number" || !Number.isInteger(stops) || stops < 1) {
+      return "";
+    }
+    return `轉機 ${stops} 次`;
+  }
+
+  function isValidMaxStops(value) {
+    return typeof value === "string" && MAX_STOPS_VALUES.includes(value);
+  }
 
   function parseIsoDate(value) {
     if (typeof value !== "string" || !ISO_DATE.test(value)) return null;
@@ -220,6 +231,7 @@
     const notifyEnabled = Boolean(source.notifyEnabled);
     const notifyTime =
       typeof source.notifyTime === "string" ? source.notifyTime.trim() : "";
+    const maxStops = isValidMaxStops(source.maxStops) ? source.maxStops : "";
     return {
       destination: resolveDestinationCode(source.destination, airports),
       dateStart:
@@ -230,6 +242,7 @@
       limitAirlines,
       notifyEnabled,
       notifyTime,
+      maxStops,
     };
   }
 
@@ -242,7 +255,8 @@
       a.dateEnd !== b.dateEnd ||
       a.notifyEnabled !== b.notifyEnabled ||
       a.notifyTime !== b.notifyTime ||
-      a.limitAirlines !== b.limitAirlines
+      a.limitAirlines !== b.limitAirlines ||
+      a.maxStops !== b.maxStops
     ) {
       return false;
     }
@@ -344,7 +358,8 @@
     offerAirlineLabel,
     airlineTagParts,
     MAX_RESULT_OFFERS,
-    TRANSFER_TAG_TEXT,
+    transferTagText,
+    isValidMaxStops,
     CODESHARE_COMPACT_TAG_TEXT,
   };
 });

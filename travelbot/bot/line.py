@@ -25,7 +25,7 @@ from .message import (
     Message,
     StatusMessage,
 )
-from .texts import TRANSFER_TAG_TEXT
+from .texts import transfer_tag_text
 
 logger = logging.getLogger(__name__)
 
@@ -203,8 +203,9 @@ def build_offer_bubble(offer: FlightOffer) -> dict[str, object]:
         disclaimer,
         source_line,
     ) = _offer_detail_lines(offer)
-    if offer.stops == 1:
-        # Keep the original transfer-tag layout: title + 轉機 1 次 on one row.
+    transfer_tag = transfer_tag_text(offer.stops)
+    if transfer_tag:
+        # Keep the existing layout: title + transfer tag on one row.
         header_contents: list[dict[str, object]] = [
             {
                 "type": "box",
@@ -215,7 +216,7 @@ def build_offer_bubble(offer: FlightOffer) -> dict[str, object]:
                     _bubble_text(
                         "✈️ 低價機票提醒", weight="bold", size="lg"
                     ),
-                    _offer_tag_box(TRANSFER_TAG_TEXT),
+                    _offer_tag_box(transfer_tag),
                 ],
             }
         ]

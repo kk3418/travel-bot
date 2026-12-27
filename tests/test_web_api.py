@@ -398,6 +398,7 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
         self.assertEqual(data["date_start"], DEFAULT_START.isoformat())
         self.assertEqual(data["date_end"], DEFAULT_END.isoformat())
         self.assertIsNone(data["airlines"])
+        self.assertIsNone(data["max_stops"])
         self.assertEqual(data["notify"], {"enabled": False, "time": None})
         self.assertEqual(data["today"], TODAY.isoformat())
         self.assertEqual(
@@ -1028,6 +1029,118 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
         self.assertFalse(self.store.get_notify_setting("line:U-user").enabled)
 
 
+    async def test_AC5_AC6_put_and_get_max_stops_roundtrip_validation_and_query(
+        self,
+    ) -> None:
+        token = await self.long_token()
+        headers = self.bearer(token)
+        body = {
+            "destination": "KIX",
+            "date_start": "2027-02-08",
+            "date_end": "2027-02-15",
+            "airlines": None,
+            "notify": {"enabled": False},
+        }
+        for value in (0, 1, 2):
+            response = await self.client.put(
+                "/api/line-web/settings",
+                headers=headers,
+                json={**body, "max_stops": value},
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["max_stops"], value)
+            self.assertEqual(
+                self.store.get_user_search_settings("line:U-user").max_stops,
+                value,
+            )
+            reloaded = await self.client.get(
+                "/api/line-web/settings", headers=headers
+            )
+            self.assertEqual(reloaded.json()["max_stops"], value)
+
+        cleared = await self.client.put(
+            "/api/line-web/settings",
+            headers=headers,
+            json={**body, "max_stops": None},
+        )
+        self.assertEqual(cleared.status_code, 200)
+        self.assertIsNone(cleared.json()["max_stops"])
+        self.assertIsNone(
+            self.store.get_user_search_settings("line:U-user").max_stops
+        )
+
+        # Omitting the key (old settings JS) is the same as null.
+        await self.client.put(
+            "/api/line-web/settings",
+            headers=headers,
+            json={**body, "max_stops": 1},
+        )
+        omitted = await self.client.put(
+            "/api/line-web/settings", headers=headers, json=body
+        )
+        self.assertEqual(omitted.status_code, 200)
+        self.assertIsNone(omitted.json()["max_stops"])
+        self.assertIsNone(
+            self.store.get_user_search_settings("line:U-user").max_stops
+        )
+
+        baseline = await self.client.put(
+            "/api/line-web/settings",
+            headers=headers,
+            json={**body, "max_stops": 2},
+        )
+        self.assertEqual(baseline.status_code, 200)
+        for value in (3, -1, "0", "1", "2", True, False, 1.0, 0.5, [], {}):
+            with self.subTest(value=value):
+                response = await self.client.put(
+                    "/api/line-web/settings",
+                    headers=headers,
+                    json={**body, "destination": "NRT", "max_stops": value},
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json()["error"], "invalid_request")
+                self.assertEqual(response.json()["field"], "max_stops")
+                saved = self.store.get_user_search_settings("line:U-user")
+                self.assertEqual(saved.destination, "KIX")
+                self.assertEqual(saved.max_stops, 2)
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(TODAY), 0)
+
+        # Saved max_stops is applied to settings-page queries and persists
+        # in the SQLite store for a fresh handle/restart.
+        await self.client.put(
+            "/api/line-web/settings",
+            headers=headers,
+            json={**body, "max_stops": 1},
+        )
+        self.provider.results = (
+            make_date_result(
+                date(2027, 2, 8),
+                return_date=date(2027, 2, 15),
+                offers=(
+                    make_offer(
+                        departure_date=date(2027, 2, 8),
+                        return_date=date(2027, 2, 15),
+                    ),
+                ),
+            ),
+        )
+        query = await self.client.post("/api/line-web/query", headers=headers)
+        self.assertEqual(query.status_code, 200)
+        self.assertEqual(query.json()["status"], "results")
+        self.assertEqual(self.provider.plans[-1].max_stops, 1)
+        self.assertEqual(self.provider.max_stops_calls, [1])
+        reopened = NotificationStore(
+            Path(self.temp_dir.name) / "state.sqlite3"
+        )
+        try:
+            self.assertEqual(
+                reopened.get_user_search_settings("line:U-user").max_stops, 1
+            )
+        finally:
+            reopened.close()
+
+
 class LineWebQueryTests(LineWebApiTestBase):
     async def test_AC4_line_web_query_includes_codeshare_tag(self) -> None:
         offer = make_offer(
@@ -1136,8 +1249,8 @@ class LineWebQueryTests(LineWebApiTestBase):
         self.assertEqual(data["status"], "no_results")
         self.assertEqual(data["offers"], [])
         self.assertEqual(data["message"], "查無符合條件的機票。")
-        self.assertEqual(len(self.provider.plans), 2)
-        self.assertEqual(self.provider.max_stops_calls, [0, 1])
+        self.assertEqual(len(self.provider.plans), 1)
+        self.assertEqual(self.provider.max_stops_calls, [None])
 
     async def test_AC7_unconfigured_and_error_outcomes_hide_error_detail(self) -> None:
         self.provider.configured = False
@@ -1289,6 +1402,12 @@ class LineWebStaticPageTests(LineWebApiTestBase):
             'id="destinationInput"',
             'id="startDate" type="date"',
             'id="endDate" type="date"',
+            'id="maxStops"',
+            "轉機次數上限",
+            '<option value="">不限航班</option>',
+            '<option value="0">直飛</option>',
+            '<option value="1">最多轉機 1 次</option>',
+            '<option value="2">最多轉機 2 次</option>',
             'id="limitAirlinesCheckbox"',
             'id="airlineFilterSection" hidden',
             '僅限特定航空',

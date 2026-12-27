@@ -45,6 +45,7 @@
       "destinationList",
       "startDate",
       "endDate",
+      "maxStops",
       "limitAirlinesCheckbox",
       "airlineFilterSection",
       "airlineSelection",
@@ -212,6 +213,10 @@
     const limitedAirlines = Array.isArray(data.airlines)
       ? data.airlines.map(String)
       : null;
+    const maxStops =
+      data.max_stops === 0 || data.max_stops === 1 || data.max_stops === 2
+        ? String(data.max_stops)
+        : "";
     return {
       origin: String(data.origin || ""),
       destination: String(data.destination || ""),
@@ -219,6 +224,7 @@
       dateEnd: String(data.date_end || ""),
       airlines: limitedAirlines,
       limitAirlines: limitedAirlines !== null,
+      maxStops: maxStops,
       notifyEnabled: enabled,
       notifyTime:
         enabled && typeof notify.time === "string" ? notify.time : "",
@@ -252,8 +258,13 @@
     elements.destinationInput.value = destinationLabel;
     syncDestinationClearButton();
     renderDates();
+    renderMaxStops();
     renderAirlineFilter();
     renderNotify();
+  }
+
+  function renderMaxStops() {
+    elements.maxStops.value = state.maxStops;
   }
 
   function renderAirlineFilter() {
@@ -471,6 +482,7 @@
       limitAirlines: draftLimitAirlines,
       notifyEnabled: elements.notifyEnabled.checked,
       notifyTime: elements.notifyTime.value,
+      maxStops: elements.maxStops.value,
     };
   }
 
@@ -483,6 +495,7 @@
       limitAirlines: state.limitAirlines,
       notifyEnabled: state.notifyEnabled,
       notifyTime: state.notifyTime,
+      maxStops: state.maxStops,
     };
   }
 
@@ -493,6 +506,14 @@
 
   function validateDraft(draft) {
     const normalized = Logic.normalizeDraft(draft, state.airports);
+    if (
+      draft &&
+      typeof draft === "object" &&
+      draft.maxStops !== undefined &&
+      !Logic.isValidMaxStops(draft.maxStops)
+    ) {
+      return "轉機次數上限需為不限航班、直飛、最多轉機 1 次或最多轉機 2 次。";
+    }
     if (!Logic.isValidAirportCode(normalized.destination)) {
       return "目的地需為 3 碼 IATA 機場代碼。";
     }
@@ -550,6 +571,7 @@
       date_start: normalized.dateStart,
       date_end: normalized.dateEnd,
       airlines: normalized.limitAirlines ? normalized.airlines : null,
+      max_stops: normalized.maxStops === "" ? null : Number(normalized.maxStops),
       notify: normalized.notifyEnabled
         ? { enabled: true, time: normalized.notifyTime }
         : { enabled: false },
@@ -639,11 +661,14 @@
           offer.airline_code ||
           "航空公司"
       );
-      if (offer && offer.stops === 1) {
-        const tag = document.createElement("span");
-        tag.className = "offer-tag";
-        tag.textContent = Logic.TRANSFER_TAG_TEXT;
-        item.appendChild(tag);
+      if (offer) {
+        const transferTag = Logic.transferTagText(offer.stops);
+        if (transferTag) {
+          const tag = document.createElement("span");
+          tag.className = "offer-tag";
+          tag.textContent = transferTag;
+          item.appendChild(tag);
+        }
       }
       if (offer) {
         appendCodeshareTag(item, offer.airline_tag);

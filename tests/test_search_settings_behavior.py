@@ -50,7 +50,7 @@ class SearchSettingsProvider:
     def __init__(self) -> None:
         self.plans = []
 
-    async def search(self, criteria, *, now, max_stops: int = 0):
+    async def search(self, criteria, *, now, max_stops: int | None = None):
         self.plans.append(criteria)
         code = criteria.airlines[0] if criteria.airlines else "IT"
         return (

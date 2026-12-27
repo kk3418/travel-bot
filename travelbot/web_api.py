@@ -17,6 +17,7 @@ from .criteria import (
     SearchValidationError,
     normalize_airlines,
     normalize_destination,
+    normalize_max_stops,
     parse_date_value,
     resolve_criteria,
 )
@@ -140,6 +141,10 @@ def register_line_web_routes(
                 )
             else:
                 airlines = normalize_airlines(raw_airlines)
+            try:
+                max_stops = normalize_max_stops(data.get("max_stops"))
+            except SearchValidationError as error:
+                return _invalid_field("max_stops", str(error))
             raw_notify = data.get("notify")
             if not isinstance(raw_notify, dict):
                 return _invalid_field("notify", "推播設定格式錯誤。")
@@ -166,6 +171,7 @@ def register_line_web_routes(
                 date_start=start,
                 date_end=end,
                 airlines=airlines,
+                max_stops=max_stops,
             )
             resolve_criteria(settings, candidate, today=today)
             store.save_web_settings_bundle(
@@ -178,6 +184,7 @@ def register_line_web_routes(
                 notify_time=time_value,
                 notify_start_date=start_date,
                 now=current,
+                max_stops=max_stops,
             )
             return _json(_settings_payload(recipient, service, store))
         except ValueError as error:
@@ -295,6 +302,7 @@ def _settings_payload(
         "date_start": criteria.date_start.isoformat(),
         "date_end": criteria.date_end.isoformat(),
         "airlines": list(criteria.airlines) if criteria.airlines else None,
+        "max_stops": criteria.max_stops,
         "notify": {
             "enabled": notify_setting.enabled,
             "time": notify_setting.daily_time

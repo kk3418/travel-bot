@@ -97,6 +97,7 @@ function settingsData(overrides) {
     date_start: "2026-12-24",
     date_end: "2026-12-31",
     airlines: ["BR", "CI", "CX", "IT", "JL", "JX"],
+    max_stops: null,
     notify: { enabled: false, time: null },
     today: "2026-12-23",
     date_bounds: { start_min: "2026-12-23" },
@@ -152,7 +153,7 @@ function makeEnv(fetchImpl, options) {
     "bootStatus", "app", "authError", "authErrorMessage", "toastSuccess",
     "toastError", "routeSummary", "settingsForm", "destinationCombo",
     "destinationInput", "destinationClearButton", "destinationList",
-    "startDate", "endDate",
+    "startDate", "endDate", "maxStops",
     "limitAirlinesCheckbox", "airlineFilterSection",
     "airlineSelection", "airlineCombo", "airlineDropdownButton",
     "airlinePanel", "airlineSearchInput", "airlineList",
@@ -307,6 +308,7 @@ function bootstrapFetch(calls, savedBodies, options) {
           date_start: body.date_start,
           date_end: body.date_end,
           airlines: body.airlines,
+          max_stops: body.max_stops,
           notify,
         }),
       };
@@ -517,6 +519,7 @@ class WebSettingsJsTests(unittest.TestCase):
     date_start: "2028-01-01",
     date_end: "2030-01-01",
     airlines: ["BR", "CI", "CX", "IT", "JL", "JX", "ZZ"],
+    max_stops: null,
     notify: { enabled: true, time: "10:30" },
   });
   const putCall = calls.find((call) => call.method === "PUT");
@@ -1282,6 +1285,12 @@ class WebSettingsJsTests(unittest.TestCase):
               airline_code: "CI",
               total_price_twd: 15980,
             }),
+            Object.assign({}, baseOffer, {
+              stops: 2,
+              airline: "長榮航空",
+              airline_code: "BR",
+              total_price_twd: 14980,
+            }),
           ],
           failed_dates: [],
         }),
@@ -1293,7 +1302,7 @@ class WebSettingsJsTests(unittest.TestCase):
   env.elements.queryButton.click();
   await flush(10);
   const cards = env.elements.resultsList.children;
-  assert.strictEqual(cards.length, 2);
+  assert.strictEqual(cards.length, 3);
   function tags(card) {
     return card.children.filter((child) => child.className === "offer-tag");
   }
@@ -1301,6 +1310,9 @@ class WebSettingsJsTests(unittest.TestCase):
   assert.strictEqual(tags(cards[1]).length, 1);
   assert.strictEqual(tags(cards[1])[0].textContent, "轉機 1 次");
   assert.match(cards[1].children[0].textContent, /中華航空/);
+  assert.strictEqual(tags(cards[2]).length, 1);
+  assert.strictEqual(tags(cards[2])[0].textContent, "轉機 2 次");
+  assert.match(cards[2].children[0].textContent, /長榮航空/);
   console.log("OK");
 })().catch((error) => { console.error(error); process.exit(1); });
 """)
@@ -1526,6 +1538,98 @@ class WebSettingsJsTests(unittest.TestCase):
   ));
   assert.strictEqual(env.elements.queryStatus.textContent, "共 1 筆結果");
   assert.strictEqual(savedBodies.length, 1);
+  console.log("OK");
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
+
+    def test_AC6_max_stops_dropdown_load_apply_revert_and_dirty_guard(
+        self,
+    ) -> None:
+        self._run(r"""
+(async () => {
+  // Loaded values: null -> "", numeric 0/1/2 -> string value.
+  for (const [serverValue, expected] of [
+    [null, ""],
+    [0, "0"],
+    [1, "1"],
+    [2, "2"],
+  ]) {
+    const calls = [];
+    const savedBodies = [];
+    const env = makeEnv(
+      bootstrapFetch(calls, savedBodies, {
+        getImpl: async () => ({
+          ok: true, status: 200, json: async () => settingsData({ max_stops: serverValue }),
+        }),
+      }),
+      { stored: "long-token" }
+    );
+    await env.fire();
+    assert.strictEqual(env.elements.maxStops.value, expected);
+  }
+
+  const calls = [];
+  const savedBodies = [];
+  let savedMaxStops = 1;
+  const env = makeEnv(
+    bootstrapFetch(calls, savedBodies, {
+      getImpl: async () => ({
+        ok: true, status: 200, json: async () => settingsData({ max_stops: savedMaxStops }),
+      }),
+      putImpl: async (body) => {
+        savedMaxStops = body.max_stops;
+        const notify = body.notify.enabled
+          ? { enabled: true, time: body.notify.time }
+          : { enabled: false, time: null };
+        return {
+          ok: true, status: 200,
+          json: async () => settingsData({
+            destination: body.destination,
+            date_start: body.date_start,
+            date_end: body.date_end,
+            airlines: body.airlines,
+            max_stops: body.max_stops,
+            notify,
+          }),
+        };
+      },
+    }),
+    { stored: "long-token" }
+  );
+  await env.fire();
+  assert.strictEqual(env.elements.maxStops.value, "1");
+
+  // Dirty maxStops blocks query until applied.
+  env.elements.maxStops.value = "2";
+  env.elements.queryButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 0);
+  assert.ok(!calls.some((call) => call.url === "/api/line-web/query"));
+  assert.match(env.elements.toastError.textContent, /尚未套用/);
+  env.runTimers();
+
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 1);
+  assert.strictEqual(savedBodies[0].max_stops, 2);
+  assert.strictEqual(env.elements.maxStops.value, "2");
+  assert.match(env.elements.toastSuccess.textContent, /設定已套用/);
+  env.runTimers();
+
+  // Revert restores the server's last applied value.
+  env.elements.maxStops.value = "0";
+  env.elements.revertSettingsButton.click();
+  await flush(10);
+  assert.strictEqual(env.elements.maxStops.value, "2");
+
+  // Empty selection sends JSON null (unrestricted).
+  env.elements.maxStops.value = "";
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 2);
+  assert.strictEqual(savedBodies[1].max_stops, null);
+  assert.strictEqual(env.elements.maxStops.value, "");
   console.log("OK");
 })().catch((error) => { console.error(error); process.exit(1); });
 """)

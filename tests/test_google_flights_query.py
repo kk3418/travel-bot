@@ -98,6 +98,40 @@ class GoogleFlightsQueryTests(unittest.TestCase):
             "MDItMTMoAWoFEgNGVUtyBRIDVFBFQgEBSAGYAQE=",
         )
 
+    def test_AC4_golden_bytes_for_unrestricted_and_two_stops(self) -> None:
+        def make(max_stops):
+            return GoogleFlightsQuery(
+                legs=tuple(
+                    FlightLegQuery(
+                        date=date(2027, 2, 8 + offset * 5),
+                        from_airport=origin,
+                        to_airport=destination,
+                        max_stops=max_stops,
+                    )
+                    for offset, (origin, destination) in enumerate(
+                        (("TPE", "FUK"), ("FUK", "TPE"))
+                    )
+                )
+            )
+
+        unrestricted = make(None)
+        self.assertEqual(
+            unrestricted.to_str(),
+            "GhoSCjIwMjctMDItMDhqBRIDVFBFcgUSA0ZVSxoaEgoyMDI3LTAyLTEz"
+            "agUSA0ZVS3IFEgNUUEVCAQFIAZgBAQ==",
+        )
+        self.assertIsNone(decode_query(unrestricted).legs[0].max_stops)
+        two_stops = make(2)
+        self.assertEqual(
+            two_stops.to_str(),
+            "GhwSCjIwMjctMDItMDgoAmoFEgNUUEVyBRIDRlVLGhwSCjIwMjct"
+            "MDItMTMoAmoFEgNGVUtyBRIDVFBFQgEBSAGYAQE=",
+        )
+        self.assertEqual(
+            [leg.max_stops for leg in decode_query(two_stops).legs],
+            [2, 2],
+        )
+
     def test_AC4_decode_reads_unpacked_passengers(self) -> None:
         # proto3 repeated enum field 8, unpacked varint value 1 (ADULT).
         tfs = base64.b64encode(b"\x40\x01").decode("ascii")

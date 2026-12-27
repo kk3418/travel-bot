@@ -12,9 +12,11 @@ from travelbot.criteria import (
     normalize_airline_code,
     normalize_airlines,
     normalize_destination,
+    normalize_max_stops,
     normalize_stored_overrides,
     parse_airlines_value,
     parse_date_value,
+    parse_max_stops_value,
     recover_effective_criteria,
     resolve_criteria,
     shift_expired_date_range,
@@ -403,6 +405,90 @@ class RecoveryCriteriaTests(unittest.TestCase):
         )
         self.assertEqual(invalid.date_start, date(2026, 12, 22))
         self.assertEqual(invalid.date_end, date(2026, 12, 29))
+
+
+class MaxStopsTests(unittest.TestCase):
+    def test_AC3_normalize_and_parse_max_stops_boundaries(self) -> None:
+        self.assertIsNone(normalize_max_stops(None))
+        for value in (0, 1, 2):
+            self.assertEqual(normalize_max_stops(value), value)
+        for value in (True, False, 3, -1, 1.0, "0", "1", [], {}):
+            with self.subTest(value=value):
+                with self.assertRaises(SearchValidationError) as raised:
+                    normalize_max_stops(value)
+                self.assertEqual(raised.exception.field, "max_stops")
+
+        self.assertIsNone(parse_max_stops_value(None))
+        self.assertIsNone(parse_max_stops_value(""))
+        self.assertIsNone(parse_max_stops_value("   "))
+        self.assertEqual(parse_max_stops_value("0"), 0)
+        self.assertEqual(parse_max_stops_value(" 1 "), 1)
+        self.assertEqual(parse_max_stops_value("2"), 2)
+        for value in ("3", "-1", "01", "+1", "1.0", "abc", 0, True):
+            with self.subTest(value=value):
+                with self.assertRaises(SearchValidationError) as raised:
+                    parse_max_stops_value(value)
+                self.assertEqual(raised.exception.field, "max_stops")
+
+    def test_AC2_AC3_criteria_validation_rejects_invalid_max_stops(self) -> None:
+        criteria = SearchCriteria(
+            origin="TPE",
+            destination="FUK",
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+            max_stops=3,
+        )
+        with self.assertRaises(SearchValidationError) as raised:
+            validate_criteria(criteria, today=date(2026, 12, 21))
+        self.assertEqual(raised.exception.field, "max_stops")
+        self.assertEqual(
+            SearchCriteria(
+                origin="TPE",
+                destination="FUK",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 13),
+            ).max_stops,
+            None,
+        )
+
+    def test_AC2_AC3_resolve_preserves_or_defaults_max_stops(self) -> None:
+        settings = make_settings(Path("/tmp"))
+        for value in (None, 0, 1, 2):
+            criteria = resolve_criteria(
+                settings,
+                UserSearchSettings(max_stops=value),
+                today=date(2026, 12, 21),
+            )
+            self.assertEqual(criteria.max_stops, value)
+            self.assertIn(value, criteria.as_key())
+
+    def test_AC5_stored_override_normalization_and_recovery(self) -> None:
+        valid = UserSearchSettings(
+            destination="KIX", max_stops=2
+        )
+        normalized, changed = normalize_stored_overrides(
+            valid, today=date(2026, 12, 21)
+        )
+        self.assertFalse(changed)
+        self.assertEqual(normalized.max_stops, 2)
+        settings = make_settings(Path("/tmp"))
+        recovered = recover_effective_criteria(
+            settings, valid, today=date(2026, 12, 21)
+        )
+        self.assertEqual(recovered.max_stops, 2)
+        # Invalid stored value (e.g. legacy/corrupted row) degrades to None.
+        invalid = UserSearchSettings(max_stops=3)  # type: ignore[arg-type]
+        normalized, changed = normalize_stored_overrides(
+            invalid, today=date(2026, 12, 21)
+        )
+        self.assertTrue(changed)
+        self.assertIsNone(normalized.max_stops)
+        recovered = recover_effective_criteria(
+            settings, invalid, today=date(2026, 12, 21)
+        )
+        self.assertIsNone(recovered.max_stops)
+        with self.assertRaises(SearchValidationError):
+            resolve_criteria(settings, invalid, today=date(2026, 12, 21))
 
 
 if __name__ == "__main__":

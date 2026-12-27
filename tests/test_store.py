@@ -1274,5 +1274,147 @@ class AirlineResetMigrationTests(unittest.TestCase):
             store.close()
 
 
+class MaxStopsStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp_dir.name) / "state.sqlite3"
+        self.now = datetime(2026, 12, 14, 9, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def test_AC4_AC5_old_v3_schema_adds_max_stops_without_data_loss(self) -> None:
+        connection = sqlite3.connect(self.path)
+        with connection:
+            connection.executescript(
+                """
+                CREATE TABLE user_search_settings (
+                    user_id TEXT PRIMARY KEY,
+                    destination TEXT,
+                    date_start TEXT,
+                    date_end TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO user_search_settings(
+                    user_id, destination, date_start, date_end, updated_at
+                ) VALUES (
+                    'line:U-old', 'KIX', '2027-02-08', '2027-02-15',
+                    '2026-12-14T09:00:00+08:00'
+                );
+                PRAGMA user_version = 3;
+                """
+            )
+        connection.close()
+
+        store = NotificationStore(self.path)
+        try:
+            columns = {
+                row[1]
+                for row in store._connection.execute(
+                    "PRAGMA table_info(user_search_settings)"
+                )
+            }
+            self.assertIn("max_stops", columns)
+            self.assertEqual(
+                store._connection.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0],
+                3,
+            )
+            old = store.get_user_search_settings("line:U-old")
+            self.assertEqual(old.destination, "KIX")
+            self.assertEqual(old.date_start, date(2027, 2, 8))
+            self.assertEqual(old.date_end, date(2027, 2, 15))
+            self.assertIsNone(old.max_stops)
+        finally:
+            store.close()
+
+        reopened = NotificationStore(self.path)
+        try:
+            self.assertIsNone(
+                reopened.get_user_search_settings("line:U-old").max_stops
+            )
+            for value in (None, 0, 1, 2):
+                reopened.save_user_search_settings(
+                    "line:U-old",
+                    UserSearchSettings(
+                        destination="KIX",
+                        date_start=date(2027, 2, 8),
+                        date_end=date(2027, 2, 15),
+                        max_stops=value,
+                    ),
+                    self.now,
+                )
+                self.assertEqual(
+                    reopened.get_user_search_settings("line:U-old").max_stops,
+                    value,
+                )
+            with self.assertRaises(ValueError):
+                reopened.save_user_search_settings(
+                    "line:U-old",
+                    UserSearchSettings(max_stops=3),  # type: ignore[arg-type]
+                    self.now,
+                )
+            self.assertEqual(
+                reopened.get_user_search_settings("line:U-old").max_stops, 2
+            )
+        finally:
+            reopened.close()
+
+    def test_AC5_stored_invalid_max_stops_is_ignored(self) -> None:
+        store = NotificationStore(self.path)
+        try:
+            store.save_user_search_settings(
+                "line:U-bad",
+                UserSearchSettings(destination="KIX", max_stops=1),
+                self.now,
+            )
+            store._connection.execute(
+                "UPDATE user_search_settings SET max_stops = 7 WHERE user_id = ?",
+                ("line:U-bad",),
+            )
+            self.assertIsNone(
+                store.get_user_search_settings("line:U-bad").max_stops
+            )
+        finally:
+            store.close()
+
+    def test_AC5_web_bundle_saves_max_stops_atomically(self) -> None:
+        store = NotificationStore(self.path)
+        try:
+            store.save_web_settings_bundle(
+                "line:U-web",
+                destination="KIX",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 15),
+                airlines=None,
+                notify_enabled=False,
+                notify_time=None,
+                notify_start_date=None,
+                now=self.now,
+                max_stops=1,
+            )
+            saved = store.get_user_search_settings("line:U-web")
+            self.assertEqual(saved.max_stops, 1)
+            with self.assertRaises(ValueError):
+                store.save_web_settings_bundle(
+                    "line:U-web",
+                    destination="NRT",
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 15),
+                    airlines=None,
+                    notify_enabled=False,
+                    notify_time=None,
+                    notify_start_date=None,
+                    now=self.now,
+                    max_stops=3,  # type: ignore[arg-type]
+                )
+            saved = store.get_user_search_settings("line:U-web")
+            self.assertEqual(saved.destination, "KIX")
+            self.assertEqual(saved.max_stops, 1)
+        finally:
+            store.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -309,6 +309,49 @@ assert.strictEqual(L.airlineTagParts(""), null);
 assert.strictEqual(L.airlineTagParts("   "), null);
 assert.strictEqual(L.airlineTagParts(null), null);
 assert.strictEqual(L.CODESHARE_COMPACT_TAG_TEXT, "承攬");
+assert.strictEqual(L.transferTagText(0), "");
+assert.strictEqual(L.transferTagText(1), "轉機 1 次");
+assert.strictEqual(L.transferTagText(2), "轉機 2 次");
+assert.strictEqual(L.transferTagText(3), "轉機 3 次");
+assert.strictEqual(L.transferTagText(-1), "");
+assert.strictEqual(L.transferTagText(1.5), "");
+assert.strictEqual(L.transferTagText("2"), "");
+assert.strictEqual(L.transferTagText(null), "");
+assert.strictEqual(L.isValidMaxStops(""), true);
+assert.strictEqual(L.isValidMaxStops("0"), true);
+assert.strictEqual(L.isValidMaxStops("1"), true);
+assert.strictEqual(L.isValidMaxStops("2"), true);
+assert.strictEqual(L.isValidMaxStops("3"), false);
+assert.strictEqual(L.isValidMaxStops(1), false);
+assert.strictEqual(L.isValidMaxStops(null), false);
+assert.strictEqual(
+  L.normalizeDraft({ destination: "FUK", maxStops: "2" }, airports).maxStops,
+  "2"
+);
+assert.strictEqual(
+  L.normalizeDraft({ destination: "FUK", maxStops: null }, airports).maxStops,
+  ""
+);
+assert.strictEqual(
+  L.normalizeDraft({ destination: "FUK", maxStops: "9" }, airports).maxStops,
+  ""
+);
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: "FUK", maxStops: "1" },
+    { destination: "FUK", maxStops: "2" },
+    airports
+  ),
+  false
+);
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: "FUK", maxStops: null },
+    { destination: "FUK" },
+    airports
+  ),
+  true
+);
 console.log("OK");
 """
         result = subprocess.run(
@@ -337,6 +380,12 @@ console.log("OK");
         self.assertIn('id="limitAirlinesCheckbox"', html)
         self.assertIn('id="airlineFilterSection" hidden', html)
         self.assertIn("僅限特定航空", html)
+        self.assertIn('id="maxStops"', html)
+        self.assertIn("轉機次數上限", html)
+        self.assertIn('<option value="">不限航班</option>', html)
+        self.assertIn('<option value="0">直飛</option>', html)
+        self.assertIn('<option value="1">最多轉機 1 次</option>', html)
+        self.assertIn('<option value="2">最多轉機 2 次</option>', html)
         self.assertIn('id="destinationClearButton"', html)
         self.assertIn('aria-label="清除目的地"', html)
         self.assertIn(

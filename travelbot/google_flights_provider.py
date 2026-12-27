@@ -293,10 +293,17 @@ def build_query(
     departure_date: date,
     return_date: date,
     *,
-    max_stops: int = 0,
+    max_stops: int | None = None,
 ) -> GoogleFlightsQuery:
-    if max_stops not in (0, 1):
-        raise ValueError("max_stops must be 0 (direct) or 1 (one stop).")
+    if max_stops is not None and (
+        isinstance(max_stops, bool)
+        or not isinstance(max_stops, int)
+        or max_stops not in (0, 1, 2)
+    ):
+        raise ValueError(
+            "max_stops must be None (unrestricted), 0 (direct), "
+            "1 (one stop), or 2 (two stops)."
+        )
     # Airline restrictions are applied locally after parsing every Google
     # result (marketing OR operating carrier on any segment). Sending a
     # Google airline filter would hide operating-carrier matches because
@@ -718,7 +725,7 @@ class GoogleFlightsProvider:
         criteria: SearchCriteria,
         *,
         now: datetime,
-        max_stops: int = 0,
+        max_stops: int | None = None,
     ) -> tuple[DateSearchResult, ...]:
         result = await self._search_date(criteria, now, max_stops=max_stops)
         logger.info(
@@ -738,7 +745,7 @@ class GoogleFlightsProvider:
         criteria: SearchCriteria,
         queried_at: datetime,
         *,
-        max_stops: int,
+        max_stops: int | None,
     ) -> DateSearchResult:
         departure_date = criteria.date_start
         return_date = criteria.date_end
@@ -843,7 +850,7 @@ class GoogleFlightsProvider:
         return_date: date,
         query: GoogleFlightsQuery,
         queried_at: datetime,
-        max_stops: int,
+        max_stops: int | None,
     ) -> tuple[FlightOffer, ...]:
         metadata = getattr(parsed, "metadata", None)
         if metadata is None:
@@ -859,21 +866,22 @@ class GoogleFlightsProvider:
 
         allowed = set(criteria.airlines)
         offers: list[FlightOffer] = []
-        seen: set[tuple[str, datetime_time, datetime_time, int, str]] = set()
+        seen: set[
+            tuple[str, datetime_time, datetime_time, int, int, str]
+        ] = set()
         booking_url = query.url()
         for item in parsed:
             price = getattr(item, "price", None)
             if isinstance(price, bool) or not isinstance(price, int) or price <= 0:
                 continue
             # Only outbound segments and the total round-trip price are
-            # exposed by Google's result payloads. The direct query rejects
-            # multi-segment outbound itineraries; the return leg still relies
-            # on Google honoring max_stops=0.
+            # exposed by Google's result payloads. The return leg relies on
+            # Google honoring the same per-leg max_stops filter.
             segments = getattr(item, "flights", None)
-            max_segments = 1 if max_stops == 0 else 2
-            if not isinstance(segments, list) or not (
-                1 <= len(segments) <= max_segments
-            ):
+            if not isinstance(segments, list) or not segments:
+                continue
+            stops = len(segments) - 1
+            if max_stops is not None and stops > max_stops:
                 continue
             segment_details: list[dict[str, object]] = []
             valid = True
@@ -1008,6 +1016,7 @@ class GoogleFlightsProvider:
                 departure_time,
                 arrival_time,
                 price,
+                stops,
                 airline_tag,
             )
             if key in seen:
@@ -1029,7 +1038,7 @@ class GoogleFlightsProvider:
                     booking_url=booking_url,
                     source=SOURCE,
                     queried_at=queried_at,
-                    stops=1 if max_stops else 0,
+                    stops=stops,
                 )
             )
         offers.sort(

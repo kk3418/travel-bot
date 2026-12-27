@@ -251,8 +251,8 @@ class FakeFlightProvider:
         *,
         configured: bool = True,
         error: Exception | None = None,
-        results_by_max_stops: dict[int, tuple[DateSearchResult, ...]] | None = None,
-        errors_by_max_stops: dict[int, Exception] | None = None,
+        results_by_max_stops: dict[int | None, tuple[DateSearchResult, ...]] | None = None,
+        errors_by_max_stops: dict[int | None, Exception] | None = None,
     ) -> None:
         self.results = results
         self.configured = configured
@@ -261,14 +261,14 @@ class FakeFlightProvider:
         self.errors_by_max_stops = dict(errors_by_max_stops or {})
         self.plans: list[SearchCriteria] = []
         self.nows: list[datetime] = []
-        self.max_stops_calls: list[int] = []
+        self.max_stops_calls: list[int | None] = []
 
     async def search(
         self,
         criteria: SearchCriteria,
         *,
         now: datetime,
-        max_stops: int = 0,
+        max_stops: int | None = None,
     ) -> tuple[DateSearchResult, ...]:
         self.plans.append(criteria)
         self.nows.append(now)
@@ -321,7 +321,7 @@ class BlockingProvider:
         criteria: SearchCriteria,
         *,
         now: datetime,
-        max_stops: int = 0,
+        max_stops: int | None = None,
     ):
         self.calls += 1
         self.plans.append(criteria)
