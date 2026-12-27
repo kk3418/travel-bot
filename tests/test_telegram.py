@@ -134,6 +134,7 @@ class TelegramRenderTests(unittest.TestCase):
         self,
     ) -> None:
         cases = (
+            (25, [5, 5, 5, 5, 5]),
             (20, [5, 5, 5, 5]),
             (12, [5, 5, 2]),
             (7, [5, 2]),
@@ -183,21 +184,26 @@ class TelegramRenderTests(unittest.TestCase):
                     anchors, [offer.booking_url for offer in offers]
                 )
 
-    def test_AC_A13_compose_caps_at_twenty_offers_and_four_messages(self) -> None:
-        offers = make_offers(23)
+    def test_AC1_AC8_compose_caps_at_twenty_five_offers_and_five_messages(
+        self,
+    ) -> None:
+        offers = make_offers(26)
         messages = compose_telegram(make_outcome(offers))
-        self.assertEqual(len(messages), 4)
+        self.assertEqual(len(messages), 5)
         self.assertEqual(
             [len(msg.offers) for msg in messages],  # type: ignore[union-attr]
-            [5, 5, 5, 5],
+            [5, 5, 5, 5, 5],
         )
         delivered = [
             offer for msg in messages for offer in msg.offers  # type: ignore[union-attr]
         ]
-        self.assertEqual(delivered, list(offers[:20]))
+        self.assertEqual(delivered, list(offers[:25]))
         payloads = message_payloads(messages)
+        self.assertEqual(len(payloads), 5)
+        for payload in payloads:
+            self.assertLessEqual(len(payload["text"]), TELEGRAM_MAX_TEXT_CHARS)  # type: ignore[arg-type]
         rendered = "\n".join(str(payload["text"]) for payload in payloads)
-        for dropped in offers[20:]:
+        for dropped in offers[25:]:
             self.assertNotIn(dropped.booking_url, rendered)
             self.assertNotIn(f"NT${dropped.total_price_twd:,}", rendered)
 
@@ -2136,7 +2142,14 @@ class MultiChannelDailyPushTests(unittest.IsolatedAsyncioTestCase):
             ),
             NOW,
         )
-        seed_notify_setting(store, "telegram:123", "09:00", NOW.date(), NOW)
+        seed_notify_setting(
+            store,
+            "telegram:123",
+            "09:00",
+            NOW.date(),
+            NOW,
+            result_limit=20,
+        )
         offers = make_offers(20)
         provider = FakeFlightProvider(
             (make_date_result(date(2027, 2, 8), offers=offers),)

@@ -446,7 +446,7 @@ def compose_carousel(outcome: SearchOutcome) -> tuple[Message, ...]:
 
     Applies LINE URI-length, Flex-size, per-message offer and message count
     limits so the pipeline never produces content LINE would reject. Returns
-    1-4 ``CarouselMessage`` pages (at most 5 offers each), or an oversized
+    1-5 ``CarouselMessage`` pages (at most 5 offers each), or an oversized
     warning ``StatusMessage`` when every offer is dropped.
 
     Invariant: ``CAROUSEL_MAX_OFFERS`` must equal

@@ -15,8 +15,10 @@
   // (bot.compose.MAX_COMPOSED_OFFERS), transfer tag helper
   // (bot.texts.transfer_tag_text) and max-stops select values; tests/
   // test_web_contract.py locks the two sides to equivalent behavior.
-  const MAX_RESULT_OFFERS = 20;
+  const MAX_RESULT_OFFERS = 25;
   const MAX_STOPS_VALUES = ["", "0", "1", "2"];
+  const PUSH_RESULT_LIMIT_VALUES = ["5", "10", "15", "20", "25"];
+  const DEFAULT_PUSH_RESULT_LIMIT = "5";
   const CODESHARE_COMPACT_TAG_TEXT = "承攬";
   const AIRLINE_TAG_SEPARATOR = "：";
 
@@ -29,6 +31,12 @@
 
   function isValidMaxStops(value) {
     return typeof value === "string" && MAX_STOPS_VALUES.includes(value);
+  }
+
+  function isValidPushResultLimit(value) {
+    return (
+      typeof value === "string" && PUSH_RESULT_LIMIT_VALUES.includes(value)
+    );
   }
 
   function parseIsoDate(value) {
@@ -232,6 +240,9 @@
     const notifyTime =
       typeof source.notifyTime === "string" ? source.notifyTime.trim() : "";
     const maxStops = isValidMaxStops(source.maxStops) ? source.maxStops : "";
+    const resultLimit = isValidPushResultLimit(source.resultLimit)
+      ? source.resultLimit
+      : DEFAULT_PUSH_RESULT_LIMIT;
     return {
       destination: resolveDestinationCode(source.destination, airports),
       dateStart:
@@ -243,6 +254,7 @@
       notifyEnabled,
       notifyTime,
       maxStops,
+      resultLimit,
     };
   }
 
@@ -256,7 +268,8 @@
       a.notifyEnabled !== b.notifyEnabled ||
       a.notifyTime !== b.notifyTime ||
       a.limitAirlines !== b.limitAirlines ||
-      a.maxStops !== b.maxStops
+      a.maxStops !== b.maxStops ||
+      a.resultLimit !== b.resultLimit
     ) {
       return false;
     }
@@ -360,6 +373,9 @@
     MAX_RESULT_OFFERS,
     transferTagText,
     isValidMaxStops,
+    PUSH_RESULT_LIMIT_VALUES,
+    DEFAULT_PUSH_RESULT_LIMIT,
+    isValidPushResultLimit,
     CODESHARE_COMPACT_TAG_TEXT,
   };
 });

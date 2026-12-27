@@ -13,6 +13,9 @@ from .models import SearchCriteria, UserSearchSettings
 DEFAULT_RETURN_OFFSET_DAYS = 7
 MAX_STOPS_VALUES = (0, 1, 2)
 MAX_STOPS_ERROR = "轉機次數上限需為 0、1、2 或不限。"
+PUSH_RESULT_LIMIT_VALUES = (5, 10, 15, 20, 25)
+DEFAULT_PUSH_RESULT_LIMIT = 5
+PUSH_RESULT_LIMIT_ERROR = "回傳筆數需為 5、10、15、20 或 25。"
 
 
 class SearchValidationError(ValueError):
@@ -115,6 +118,19 @@ def parse_date_value(value: str, *, field: str) -> date:
         raise SearchValidationError(
             "日期格式需為 YYYY-MM-DD。", field=field
         ) from error
+
+
+def normalize_push_result_limit(
+    value: object, *, field: str = "result_limit"
+) -> int:
+    """Validate a per-user daily-push result limit (5/10/15/20/25)."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value not in PUSH_RESULT_LIMIT_VALUES
+    ):
+        raise SearchValidationError(PUSH_RESULT_LIMIT_ERROR, field=field)
+    return value
 
 
 def normalize_max_stops(value: object, *, field: str = "max_stops") -> int | None:

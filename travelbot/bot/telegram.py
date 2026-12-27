@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 # Telegram Bot API limits.
 TELEGRAM_MAX_TEXT_CHARS = 4096
 # Derived from the shared composition cap (see bot.compose); Telegram
-# renders at most 4 messages of at most 5 offers each (20 offers total).
+# renders at most 5 messages of at most 5 offers each (25 offers total).
 TELEGRAM_MAX_OFFERS = TELEGRAM_OFFERS_PER_MESSAGE * TELEGRAM_MAX_MESSAGES
 TELEGRAM_OVERSIZED_WARNING = (
     "{count} 筆機票因訊息超過 Telegram 字數限制，已略過。"
@@ -151,7 +151,7 @@ def message_payloads(messages: tuple[Message, ...]) -> list[dict[str, object]]:
 def compose_telegram(outcome: SearchOutcome) -> tuple[Message, ...]:
     """Compose neutral messages from a results outcome for Telegram.
 
-    Caps offers at 20 total across at most 4 messages with at most 5 offers
+    Caps offers at 25 total across at most 5 messages with at most 5 offers
     per message. Each message is filtered and trimmed so its rendered HTML
     stays within Telegram's 4096-character budget. When every offer is
     dropped, returns a warning ``StatusMessage``.

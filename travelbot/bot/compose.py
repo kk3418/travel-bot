@@ -12,12 +12,12 @@ from .texts import CODESHARE_COMPACT_TAG_TEXT
 ItemT = TypeVar("ItemT")
 
 # One search result is composed into at most this many chat messages, each
-# carrying at most this many offers (5 * 4 = 20 offers total). LINE and
+# carrying at most this many offers (5 * 5 = 25 offers total). LINE and
 # Telegram derive their channel constants from these; pricing re-exports
-# the product as MAX_RESULT_OFFERS, so the "top 20 offers" cap has exactly
+# the product as MAX_RESULT_OFFERS, so the "top 25 offers" cap has exactly
 # one literal definition.
 OFFERS_PER_MESSAGE = 5
-MAX_COMPOSE_MESSAGES = 4
+MAX_COMPOSE_MESSAGES = 5
 MAX_COMPOSED_OFFERS = OFFERS_PER_MESSAGE * MAX_COMPOSE_MESSAGES
 
 
