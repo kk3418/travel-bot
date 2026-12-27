@@ -50,8 +50,9 @@ class UserSearchSettings:
 class FlightOffer:
     """One bookable round-trip fare visible in Google Flights.
 
-    fast-flights only exposes the outbound segments and the total round-trip
-    price; `return_date` is derived from the query, not from the payload.
+    Google Flights result payloads expose the outbound segments and the total
+    round-trip price; `return_date` is derived from the query, not from the
+    payload.
     """
 
     origin: str

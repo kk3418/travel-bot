@@ -569,7 +569,7 @@ class LineResultCompositionTests(unittest.TestCase):
         offers = tuple(
             make_offer(
                 total_price_twd=15000 + index,
-                airline="航" * 2920,
+                airline="航" * 2926,
                 airline_code="NH",
                 airline_tag=full_tag,
             )

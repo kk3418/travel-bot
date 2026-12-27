@@ -26,7 +26,7 @@ from tests.helpers import (
 )
 from travelbot.api import _handle_event, create_app
 from travelbot.config import load_settings
-from travelbot.fast_flights_provider import FastFlightsProvider
+from travelbot.google_flights_provider import GoogleFlightsProvider
 from travelbot.bot.commands import RESULT_USAGE_MESSAGE
 from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.models import UserSearchSettings
@@ -101,14 +101,14 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         finally:
             store.close()
 
-    async def test_default_app_assembles_fast_flights_provider_without_network(self) -> None:
+    async def test_default_app_assembles_google_flights_provider_without_network(self) -> None:
         app = create_app(
             self.settings,
             transport=self.line,
             store=self.store,
             start_scheduler=False,
         )
-        self.assertIsInstance(app.state.provider, FastFlightsProvider)
+        self.assertIsInstance(app.state.provider, GoogleFlightsProvider)
         self.assertTrue(app.state.provider.configured)
         await app.state.provider.close()
 

@@ -196,7 +196,7 @@ class OfferFormattingTests(unittest.TestCase):
         self.assertIn("回程 2027-02-13", text)
         self.assertIn("來回總價 NT$16,780", text)
         self.assertIn("查詢：", text)
-        self.assertIn("來源：Google Flights（fast-flights）", text)
+        self.assertIn("來源：Google Flights", text)
         self.assertNotIn("去程 NT$", text)
         self.assertNotIn("回程 NT$", text)
         self.assertIn("回程航班明細以 Google Flights 為準", text)

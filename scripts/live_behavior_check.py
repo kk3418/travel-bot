@@ -13,6 +13,11 @@ offers each, max 20 offers) for two registered users (seeded through the
 one-time legacy env import), and verifies the same-day cache without sending a
 real LINE message. The query-endpoint check serves GET /explore-flights-price
 over a real HTTP socket with the real provider.
+
+Requires local Google Chrome (headless Chrome transport; override with
+TRAVEL_BOT_CHROME_PATH) and network access to Google Flights. If Chrome is
+missing or Google serves a verification page, the provider returns an error
+(not no_results); this script reports the failed live check.
 """
 
 from __future__ import annotations
@@ -21,7 +26,7 @@ import asyncio
 import json
 import tempfile
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -39,7 +44,7 @@ from travelbot.bot.line import _message_objects, compose_carousel
 from travelbot.bot.message import CarouselMessage, Message
 from travelbot.config import ConfigurationError, load_settings
 from travelbot.criteria import default_date_range
-from travelbot.fast_flights_provider import FastFlightsProvider
+from travelbot.google_flights_provider import GoogleFlightsProvider
 from travelbot.models import (
     DateSearchResult,
     SearchCriteria,
@@ -50,7 +55,7 @@ from travelbot.store import NotificationStore
 
 
 TAIPEI = ZoneInfo("Asia/Taipei")
-NOW = datetime(2026, 12, 14, 9, 0, tzinfo=TAIPEI)
+NOW = datetime.now(TAIPEI).replace(hour=9, minute=0, second=0, microsecond=0)
 BASE_CONFIG = {
     "timezone": "Asia/Taipei",
     "origin": "TPE",
@@ -85,7 +90,7 @@ class RecordingLine:
 class RecordingProvider:
     """Delegates to the real provider, recording the criteria and results."""
 
-    def __init__(self, inner: FastFlightsProvider) -> None:
+    def __init__(self, inner: GoogleFlightsProvider) -> None:
         self.inner = inner
         self.plans: list[SearchCriteria] = []
         self.max_stops_calls: list[int] = []
@@ -162,7 +167,7 @@ async def run_daily_live() -> bool:
         )
         store = NotificationStore(settings.state_path)
         provider = RecordingProvider(
-            FastFlightsProvider(
+            GoogleFlightsProvider(
                 request_interval_seconds=1.5,
                 retry_delay_seconds=3.0,
                 max_attempts=2,
@@ -206,8 +211,8 @@ async def run_daily_live() -> bool:
         return result.status == "no_matches"
     plan = provider.plans[0]
     default_start, default_end = default_date_range(NOW.date())
-    assert default_start == date(2026, 12, 15)
-    assert default_end == date(2026, 12, 22)
+    assert default_start == NOW.date() + timedelta(days=1)
+    assert default_end == default_start + timedelta(days=7)
     assert plan.date_start == default_start
     assert plan.date_end == default_end
     if result.status not in {"notified", "notified_partial"}:
@@ -259,7 +264,7 @@ async def run_immediate_live() -> bool:
         )
         store = NotificationStore(settings.state_path)
         provider = RecordingProvider(
-            FastFlightsProvider(
+            GoogleFlightsProvider(
                 request_interval_seconds=1.5,
                 retry_delay_seconds=3.0,
                 max_attempts=2,
@@ -392,12 +397,14 @@ async def run_past_dates_live() -> bool:
     assert result.status == "no_matches"
     # Direct query had no results, so the service also tried the one-stop fallback.
     assert len(provider.plans) == 2
-    assert provider.plans[0].date_start == date(2026, 12, 15)
-    assert provider.plans[0].date_end == date(2026, 12, 28)
-    assert provider.plans[1].date_start == date(2026, 12, 15)
-    assert provider.plans[1].date_end == date(2026, 12, 28)
-    assert stored.date_start == date(2026, 12, 15)
-    assert stored.date_end == date(2026, 12, 28)
+    shifted_start = NOW.date() + timedelta(days=1)
+    shifted_end = shifted_start + (date(2020, 1, 14) - date(2020, 1, 1))
+    assert provider.plans[0].date_start == shifted_start
+    assert provider.plans[0].date_end == shifted_end
+    assert provider.plans[1].date_start == shifted_start
+    assert provider.plans[1].date_end == shifted_end
+    assert stored.date_start == shifted_start
+    assert stored.date_end == shifted_end
     assert line.pushes == []
     return True
 
@@ -492,7 +499,7 @@ async def run_query_live() -> bool:
         )
         store = NotificationStore(settings.state_path)
         provider = RecordingProvider(
-            FastFlightsProvider(
+            GoogleFlightsProvider(
                 request_interval_seconds=1.5,
                 retry_delay_seconds=3.0,
                 max_attempts=2,
