@@ -1,14 +1,14 @@
-"""Unit tests for the headless Chrome CDP Google Flights transport."""
+"""Unit tests for the Playwright-controlled Google Flights browser transport."""
 
 from __future__ import annotations
 
 import json
 import os
-import queue
 import stat
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
@@ -16,14 +16,17 @@ from unittest.mock import patch
 from travelbot.google_flights_browser import (
     BrowserFetchResult,
     GoogleFlightsBrowserError,
-    _CdpConnection,
+    SignedSignature,
     _LOAD_MORE_JS,
+    _OFFLINE_SIGN_JS,
     _PageRunner,
+    _PlaywrightPageAdapter,
     _STATE_JS,
     _desktop_user_agent,
-    _encode_client_frame,
+    fetch_page_with_browser,
     fetch_page_with_chrome,
     find_chrome_executable,
+    sign_freqs_with_browser,
 )
 from travelbot.google_flights_provider import build_query
 from travelbot.models import SearchCriteria
@@ -48,219 +51,144 @@ def make_state(
     }
 
 
-def rpc_events(
-    request_id: str,
-    *,
-    status: int = 200,
-    include_finished: bool = True,
-    include_failed: bool = False,
-) -> list[dict[str, object]]:
-    url = "https://www.google.com/x/GetShoppingResults?f.sid=1"
-    events: list[dict[str, object]] = [
-        {
-            "method": "Network.requestWillBeSent",
-            "params": {
-                "requestId": request_id,
-                "type": "Fetch",
-                "request": {"url": url, "method": "POST"},
-            },
-        },
-        {
-            "method": "Network.responseReceived",
-            "params": {
-                "requestId": request_id,
-                "type": "Fetch",
-                "response": {"url": url, "status": status},
-            },
-        },
-    ]
-    if include_failed:
-        events.append(
-            {
-                "method": "Network.loadingFailed",
-                "params": {"requestId": request_id, "errorText": "ERR_ABORTED"},
-            }
-        )
-    elif include_finished:
-        events.append(
-            {
-                "method": "Network.loadingFinished",
-                "params": {"requestId": request_id},
-            }
-        )
-    return events
+def query_for_test():
+    return build_query(
+        SearchCriteria(
+            origin="TPE",
+            destination="FCO",
+            date_start=date(2027, 7, 5),
+            date_end=date(2027, 7, 15),
+            airlines=(),
+        ),
+        date(2027, 7, 5),
+        date(2027, 7, 15),
+        max_stops=1,
+    )
 
 
-class FakeCdp:
+class FakePageAdapter:
     def __init__(
         self,
         *,
         state_fn,
         on_click=None,
-        bodies: dict[str, object] | None = None,
+        events: list[tuple[str, str]] | None = None,
+        pending: bool = False,
     ) -> None:
-        self.events: list[dict[str, object]] = []
-        self.sent: list[tuple[str, dict | None, str | None]] = []
+        self.events = list(events or [])
+        self.pending = pending
+        self.clicks = 0
+        self.navigated: list[str] = []
         self._state_fn = state_fn
         self._on_click = on_click
-        self._bodies = bodies or {}
-        self.clicks = 0
 
-    def send(
-        self,
-        method: str,
-        params: dict | None = None,
-        *,
-        session_id: str | None = None,
-        timeout: float | None = None,
-    ) -> dict:
-        self.sent.append((method, params, session_id))
-        if method == "Runtime.evaluate":
-            expression = (params or {}).get("expression")
-            if expression == _STATE_JS:
-                return {"result": {"value": self._state_fn(self)}}
-            if expression == _LOAD_MORE_JS:
-                self.clicks += 1
-                if self._on_click is not None:
-                    self._on_click(self)
-                return {"result": {"value": True}}
-            return {"result": {"value": None}}
-        if method == "Network.getResponseBody":
-            request_id = (params or {}).get("requestId")
-            body = self._bodies.get(str(request_id))
-            if isinstance(body, Exception):
-                raise body
-            return {"body": body or "", "base64Encoded": False}
-        return {}
+    def navigate(self, url: str) -> None:
+        self.navigated.append(url)
 
-    def take_events(self, timeout: float = 0.0) -> list[dict[str, object]]:
+    def has_pending(self) -> bool:
+        return self.pending
+
+    def poll(self, timeout: float) -> list[tuple[str, str]]:
+        del timeout
         events = self.events
         self.events = []
         return events
 
+    def state(self):
+        return self._state_fn(self)
+
+    def click_load_more(self) -> bool:
+        self.clicks += 1
+        if self._on_click is not None:
+            self._on_click(self)
+        return True
+
 
 class PageRunnerTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.query = build_query(
-            SearchCriteria(
-                origin="TPE",
-                destination="FCO",
-                date_start=date(2027, 7, 5),
-                date_end=date(2027, 7, 15),
-                airlines=(),
-            ),
-            date(2027, 7, 5),
-            date(2027, 7, 15),
-            max_stops=1,
-        )
+        self.query = query_for_test()
 
-    def test_AC1_AC3_clicks_load_more_and_collects_all_rpc_bodies(self) -> None:
-        def on_click(cdp: FakeCdp) -> None:
-            cdp.events.extend(rpc_events("r2"))
+    def test_AC4_AC5_clicks_load_more_and_collects_all_rpc_bodies(self) -> None:
+        def on_click(adapter: FakePageAdapter) -> None:
+            adapter.events.append(("body", "body-loadmore"))
 
-        def state_fn(cdp: FakeCdp):
-            if cdp.clicks == 0:
+        def state_fn(adapter: FakePageAdapter):
+            if adapter.clicks == 0:
                 return make_state(found=10, has_button=True, text_head="initial")
             return make_state(found=46, has_button=False, text_head="final")
 
-        cdp = FakeCdp(
+        adapter = FakePageAdapter(
             state_fn=state_fn,
             on_click=on_click,
-            bodies={"r1": "body-initial", "r2": "body-loadmore"},
+            events=[("body", "body-initial")],
         )
-        cdp.events.extend(rpc_events("r1"))
-        runner = _PageRunner(
-            cdp,
-            deadline=time.monotonic() + 5.0,
-            product_version="Chrome/159.0.8154.113",
-        )
+        runner = _PageRunner(adapter, deadline=time.monotonic() + 5.0)
         result = runner.run(self.query)
         self.assertEqual(
-            result, BrowserFetchResult(rpc_responses=("body-initial", "body-loadmore"))
+            result,
+            BrowserFetchResult(rpc_responses=("body-initial", "body-loadmore")),
         )
-        self.assertEqual(cdp.clicks, 1)
-        methods = [method for method, _, _ in cdp.sent]
-        self.assertIn("Network.setUserAgentOverride", methods)
-        ua = next(
-            params
-            for method, params, _ in cdp.sent
-            if method == "Network.setUserAgentOverride"
-        )
-        self.assertIn("Chrome/159.0.0.0", ua["userAgent"])
-        self.assertNotIn("HeadlessChrome", ua["userAgent"])
-        navigate = next(
-            params
-            for method, params, _ in cdp.sent
-            if method == "Page.navigate"
-        )
-        self.assertEqual(navigate["url"], self.query.url())
-        body_calls = [
-            params["requestId"]
-            for method, params, session_id in cdp.sent
-            if method == "Network.getResponseBody"
-        ]
-        self.assertEqual(body_calls, ["r1", "r2"])
+        self.assertEqual(adapter.clicks, 1)
+        self.assertEqual(adapter.navigated, [self.query.url()])
 
-    def test_AC3_multiple_load_more_clicks_until_button_disappears(self) -> None:
-        def on_click(cdp: FakeCdp) -> None:
-            if cdp.clicks == 1:
-                cdp.events.extend(rpc_events("r2"))
-            elif cdp.clicks == 2:
-                cdp.events.extend(rpc_events("r3"))
+    def test_AC4_AC5_multiple_load_more_clicks_until_button_disappears(self) -> None:
+        def on_click(adapter: FakePageAdapter) -> None:
+            if adapter.clicks == 1:
+                adapter.events.append(("body", "b2"))
+            elif adapter.clicks == 2:
+                adapter.events.append(("body", "b3"))
 
-        def state_fn(cdp: FakeCdp):
-            if cdp.clicks == 0:
+        def state_fn(adapter: FakePageAdapter):
+            if adapter.clicks == 0:
                 return make_state(found=10, has_button=True, text_head="one")
-            if cdp.clicks == 1:
+            if adapter.clicks == 1:
                 return make_state(found=20, has_button=True, text_head="two")
             return make_state(found=30, has_button=False, text_head="three")
 
-        cdp = FakeCdp(
+        adapter = FakePageAdapter(
             state_fn=state_fn,
             on_click=on_click,
-            bodies={"r1": "b1", "r2": "b2", "r3": "b3"},
+            events=[("body", "b1")],
         )
-        cdp.events.extend(rpc_events("r1"))
-        runner = _PageRunner(cdp, deadline=time.monotonic() + 5.0)
+        runner = _PageRunner(adapter, deadline=time.monotonic() + 5.0)
         result = runner.run(self.query)
         self.assertEqual(result.rpc_responses, ("b1", "b2", "b3"))
-        self.assertEqual(cdp.clicks, 2)
+        self.assertEqual(adapter.clicks, 2)
 
-    def test_AC3_load_more_click_cap_raises_incomplete_error(self) -> None:
-        def on_click(cdp: FakeCdp) -> None:
-            cdp.events.extend(rpc_events(f"r{cdp.clicks + 1}"))
+    def test_AC5_load_more_click_cap_raises_incomplete_error(self) -> None:
+        def on_click(adapter: FakePageAdapter) -> None:
+            adapter.events.append(("body", f"b{adapter.clicks + 1}"))
 
-        def state_fn(cdp: FakeCdp):
+        def state_fn(adapter: FakePageAdapter):
             return make_state(
-                found=10 + cdp.clicks,
+                found=10 + adapter.clicks,
                 has_button=True,
-                text_head=f"state-{cdp.clicks}",
+                text_head=f"state-{adapter.clicks}",
             )
 
-        cdp = FakeCdp(
+        adapter = FakePageAdapter(
             state_fn=state_fn,
             on_click=on_click,
-            bodies={f"r{i}": f"b{i}" for i in range(1, 8)},
+            events=[("body", "b1")],
         )
-        cdp.events.extend(rpc_events("r1"))
-        runner = _PageRunner(cdp, deadline=time.monotonic() + 5.0)
+        runner = _PageRunner(adapter, deadline=time.monotonic() + 5.0)
         with self.assertRaises(GoogleFlightsBrowserError) as raised:
             runner.run(self.query)
         self.assertIn("more results", str(raised.exception))
-        self.assertEqual(cdp.clicks, 6)
+        self.assertEqual(adapter.clicks, 6)
 
-    def test_AC7_normal_no_results_page_returns_no_results(self) -> None:
-        cdp = FakeCdp(
+    def test_AC3_normal_no_results_page_returns_no_results(self) -> None:
+        adapter = FakePageAdapter(
             state_fn=lambda _: make_state(
                 nores=True,
                 text_head="找不到任何結果。",
             )
         )
-        runner = _PageRunner(cdp, deadline=time.monotonic() + 5.0)
+        runner = _PageRunner(adapter, deadline=time.monotonic() + 5.0)
         result = runner.run(self.query)
         self.assertEqual(result, BrowserFetchResult(rpc_responses=(), no_results=True))
 
-    def test_AC7_challenge_and_sorry_pages_raise_error(self) -> None:
+    def test_AC3_challenge_and_sorry_pages_raise_error(self) -> None:
         cases = (
             make_state(
                 url="https://www.google.com/sorry/index?continue=x",
@@ -272,13 +200,13 @@ class PageRunnerTests(unittest.TestCase):
         )
         for state in cases:
             with self.subTest(state=state):
-                cdp = FakeCdp(state_fn=lambda _, s=state: s)
-                runner = _PageRunner(cdp, deadline=time.monotonic() + 5.0)
+                adapter = FakePageAdapter(state_fn=lambda _, s=state: s)
+                runner = _PageRunner(adapter, deadline=time.monotonic() + 5.0)
                 with self.assertRaises(GoogleFlightsBrowserError):
                     runner.run(self.query)
 
-    def test_AC7_landing_page_raises_error_not_no_results(self) -> None:
-        cdp = FakeCdp(
+    def test_AC3_landing_page_raises_error_not_no_results(self) -> None:
+        adapter = FakePageAdapter(
             state_fn=lambda _: make_state(
                 title="搜尋全球便宜航班並預訂機票",
                 found=None,
@@ -286,91 +214,220 @@ class PageRunnerTests(unittest.TestCase):
                 text_head="搜尋全球便宜航班並預訂機票",
             )
         )
-        runner = _PageRunner(cdp, deadline=time.monotonic() + 5.0)
+        runner = _PageRunner(adapter, deadline=time.monotonic() + 5.0)
         with self.assertRaises(GoogleFlightsBrowserError) as raised:
             runner.run(self.query)
         self.assertIn("landing page", str(raised.exception))
 
-    def test_AC8_aborted_prefetch_is_ignored_and_final_body_used(self) -> None:
-        cdp = FakeCdp(
-            state_fn=lambda _: make_state(found=5, has_button=False),
-            bodies={"r2": "final-body"},
+    def test_AC7_results_without_any_rpc_body_raises_error(self) -> None:
+        adapter = FakePageAdapter(
+            state_fn=lambda _: make_state(found=5, has_button=False)
         )
-        cdp.events.extend(
-            rpc_events("r1", include_finished=False, include_failed=True)
-        )
-        cdp.events.extend(rpc_events("r2"))
-        runner = _PageRunner(cdp, deadline=time.monotonic() + 5.0)
-        result = runner.run(self.query)
-        self.assertEqual(result.rpc_responses, ("final-body",))
-
-    def test_AC8_body_retrieval_failure_raises_error(self) -> None:
-        cdp = FakeCdp(
-            state_fn=lambda _: make_state(found=5, has_button=False),
-            bodies={"r1": GoogleFlightsBrowserError("no body")},
-        )
-        cdp.events.extend(rpc_events("r1"))
-        runner = _PageRunner(cdp, deadline=time.monotonic() + 5.0)
+        runner = _PageRunner(adapter, deadline=time.monotonic() + 5.0)
         with self.assertRaises(GoogleFlightsBrowserError):
             runner.run(self.query)
 
-    def test_AC8_results_without_any_rpc_body_raises_error(self) -> None:
-        cdp = FakeCdp(
-            state_fn=lambda _: make_state(found=5, has_button=False),
-        )
-        runner = _PageRunner(cdp, deadline=time.monotonic() + 5.0)
-        with self.assertRaises(GoogleFlightsBrowserError):
-            runner.run(self.query)
-
-
-    def test_AC8_non_200_rpc_response_raises_error(self) -> None:
-        cdp = FakeCdp(
+    def test_AC7_non_200_rpc_response_raises_error(self) -> None:
+        adapter = FakePageAdapter(
             state_fn=lambda _: make_state(found=46, has_button=False),
-            bodies={"r1": "initial-body"},
+            events=[
+                ("body", "initial-body"),
+                ("failure", "Google Flights RPC returned HTTP 500."),
+            ],
         )
-        cdp.events.extend(rpc_events("r1"))
-        cdp.events.extend(rpc_events("r2", status=500))
-        runner = _PageRunner(cdp, deadline=time.monotonic() + 5.0)
+        runner = _PageRunner(adapter, deadline=time.monotonic() + 5.0)
         with self.assertRaises(GoogleFlightsBrowserError) as raised:
             runner.run(self.query)
         self.assertIn("HTTP 500", str(raised.exception))
 
-    def test_AC8_non_aborted_rpc_failure_raises_error(self) -> None:
-        cdp = FakeCdp(
+    def test_AC7_non_aborted_rpc_failure_raises_error(self) -> None:
+        adapter = FakePageAdapter(
             state_fn=lambda _: make_state(found=46, has_button=False),
-            bodies={"r1": "initial-body"},
+            events=[
+                ("body", "initial-body"),
+                (
+                    "failure",
+                    "Google Flights RPC failed: net::ERR_CONNECTION_REFUSED.",
+                ),
+            ],
         )
-        cdp.events.extend(rpc_events("r1"))
-        cdp.events.extend(
-            [
-                {
-                    "method": "Network.requestWillBeSent",
-                    "params": {
-                        "requestId": "r2",
-                        "type": "Fetch",
-                        "request": {
-                            "url": "https://www.google.com/x/GetShoppingResults?f.sid=2",
-                            "method": "POST",
-                        },
-                    },
-                },
-                {
-                    "method": "Network.loadingFailed",
-                    "params": {
-                        "requestId": "r2",
-                        "errorText": "net::ERR_CONNECTION_REFUSED",
-                    },
-                },
-            ]
-        )
-        runner = _PageRunner(cdp, deadline=time.monotonic() + 5.0)
+        runner = _PageRunner(adapter, deadline=time.monotonic() + 5.0)
         with self.assertRaises(GoogleFlightsBrowserError) as raised:
             runner.run(self.query)
         self.assertIn("ERR_CONNECTION_REFUSED", str(raised.exception))
 
+    def test_AC4_waits_for_pending_rpc_before_clicking_load_more(self) -> None:
+        def state_fn(adapter: FakePageAdapter):
+            if adapter.clicks == 0:
+                return make_state(found=10, has_button=True, text_head="initial")
+            return make_state(found=20, has_button=False, text_head="final")
 
-class ChromeLaunchAndPipeTests(unittest.TestCase):
-    def test_find_chrome_executable_override_env_and_missing(self) -> None:
+        adapter = FakePageAdapter(state_fn=state_fn, pending=True)
+        runner = _PageRunner(adapter, deadline=time.monotonic() + 0.05)
+        with self.assertRaises(GoogleFlightsBrowserError) as raised:
+            runner.run(self.query)
+        self.assertIn("timed out", str(raised.exception))
+        self.assertEqual(adapter.clicks, 0)
+
+
+class FakeResponse:
+    def __init__(
+        self,
+        *,
+        url: str = "https://www.google.com/x/GetShoppingResults?f.sid=1",
+        status: int | None = 200,
+        body: str | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self.url = url
+        self.status = status
+        self._body = body
+        self._error = error
+
+    def text(self) -> str:
+        if self._error is not None:
+            raise self._error
+        return self._body if self._body is not None else ""
+
+
+class FakeRequest:
+    def __init__(
+        self,
+        url: str = "https://www.google.com/x/GetShoppingResults?f.sid=1",
+        failure: str | None = None,
+    ) -> None:
+        self.url = url
+        self.failure = failure
+
+
+class FakePlaywrightPage:
+    def __init__(self) -> None:
+        self.handlers: dict[str, object] = {}
+        self.waited: list[int] = []
+        self.evaluated: list[tuple[str, object]] = []
+        self.goto_calls: list[tuple[str, str, int]] = []
+        self.state: dict[str, object] = {}
+        self.click_result = True
+        self.goto_error: Exception | None = None
+
+    def on(self, event: str, handler) -> None:
+        self.handlers[event] = handler
+
+    def emit(self, event: str, value) -> None:
+        handler = self.handlers.get(event)
+        if handler is not None:
+            handler(value)
+
+    def wait_for_timeout(self, timeout: int) -> None:
+        self.waited.append(timeout)
+
+    def set_default_timeout(self, timeout: int) -> None:
+        self.default_timeout = timeout
+
+    def evaluate(self, expression: str, arg=None):
+        self.evaluated.append((expression, arg))
+        if expression == _STATE_JS:
+            return self.state
+        if expression == _LOAD_MORE_JS:
+            return self.click_result
+        if expression == _OFFLINE_SIGN_JS:
+            return None
+        return None
+
+    def goto(self, url: str, *, wait_until: str, timeout: int) -> None:
+        self.goto_calls.append((url, wait_until, timeout))
+        if self.goto_error is not None:
+            raise self.goto_error
+
+    def route(self, pattern: str, handler) -> None:
+        self.route_handler = handler
+        self.route_pattern = pattern
+
+
+class PlaywrightPageAdapterTests(unittest.TestCase):
+    def test_AC4_AC5_response_event_body_and_pending_tracking(self) -> None:
+        page = FakePlaywrightPage()
+        adapter = _PlaywrightPageAdapter(page, deadline=time.monotonic() + 5.0)
+        request = FakeRequest()
+        page.emit("request", request)
+        self.assertTrue(adapter.has_pending())
+        page.emit("response", FakeResponse(body="rpc-body"))
+        page.emit("requestfinished", request)
+        self.assertFalse(adapter.has_pending())
+        self.assertEqual(adapter.poll(0.15), [("body", "rpc-body")])
+        self.assertEqual(page.waited, [150])
+
+    def test_AC7_non_200_response_is_failure(self) -> None:
+        page = FakePlaywrightPage()
+        adapter = _PlaywrightPageAdapter(page, deadline=time.monotonic() + 5.0)
+        page.emit("response", FakeResponse(status=500))
+        self.assertEqual(
+            adapter.poll(0),
+            [("failure", "Google Flights RPC returned HTTP 500.")],
+        )
+
+    def test_AC7_aborted_prefetch_is_ignored_and_final_body_used(self) -> None:
+        page = FakePlaywrightPage()
+        adapter = _PlaywrightPageAdapter(page, deadline=time.monotonic() + 5.0)
+        aborted = FakeRequest(url="https://www.google.com/x/GetShoppingResults?f.sid=1")
+        page.emit("request", aborted)
+        page.emit("response", FakeResponse(url=aborted.url, body="aborted"))
+        page.emit("requestfailed", FakeRequest(url=aborted.url, failure="net::ERR_ABORTED"))
+        page.emit("request", FakeRequest(url="https://www.google.com/x/GetShoppingResults?f.sid=2"))
+        page.emit("response", FakeResponse(url="https://www.google.com/x/GetShoppingResults?f.sid=2", body="final-body"))
+        self.assertEqual(adapter.poll(0), [("body", "final-body")])
+
+    def test_AC7_non_aborted_failure_is_reported(self) -> None:
+        page = FakePlaywrightPage()
+        adapter = _PlaywrightPageAdapter(page, deadline=time.monotonic() + 5.0)
+        page.emit(
+            "requestfailed",
+            FakeRequest(failure="net::ERR_CONNECTION_REFUSED"),
+        )
+        events = adapter.poll(0)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0][0], "failure")
+        self.assertIn("ERR_CONNECTION_REFUSED", events[0][1])
+
+    def test_AC7_response_body_failure_and_empty_body_raise(self) -> None:
+        for response in (
+            FakeResponse(error=RuntimeError("no body")),
+            FakeResponse(body=""),
+        ):
+            with self.subTest(response=response):
+                page = FakePlaywrightPage()
+                adapter = _PlaywrightPageAdapter(
+                    page, deadline=time.monotonic() + 5.0
+                )
+                page.emit("response", response)
+                with self.assertRaises(GoogleFlightsBrowserError):
+                    adapter.poll(0)
+
+    def test_state_click_and_navigation_delegate(self) -> None:
+        page = FakePlaywrightPage()
+        page.state = {"found": 3}
+        page.click_result = True
+        adapter = _PlaywrightPageAdapter(page, deadline=time.monotonic() + 5.0)
+        self.assertEqual(adapter.state(), {"found": 3})
+        self.assertTrue(adapter.click_load_more())
+        adapter.navigate("https://www.google.com/travel/flights/search?tfs=x")
+        self.assertEqual(
+            page.goto_calls[0][0],
+            "https://www.google.com/travel/flights/search?tfs=x",
+        )
+        self.assertEqual(page.goto_calls[0][1], "domcontentloaded")
+
+    def test_navigation_error_is_wrapped(self) -> None:
+        page = FakePlaywrightPage()
+        page.goto_error = RuntimeError("navigation failed")
+        adapter = _PlaywrightPageAdapter(page, deadline=time.monotonic() + 5.0)
+        with self.assertRaises(GoogleFlightsBrowserError) as raised:
+            adapter.navigate("https://www.google.com/travel/flights/search")
+        self.assertIn("navigation failed", str(raised.exception))
+
+
+class BrowserExecutableTests(unittest.TestCase):
+    def test_find_chrome_executable_override_env_playwright_and_missing(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             script = Path(temp_dir) / "fake-chrome"
             script.write_text("#!/bin/sh\nexit 0\n")
@@ -378,15 +435,31 @@ class ChromeLaunchAndPipeTests(unittest.TestCase):
             self.assertEqual(find_chrome_executable(str(script)), str(script))
             with patch.dict(
                 os.environ, {"TRAVEL_BOT_CHROME_PATH": str(script)}
+            ), patch(
+                "travelbot.google_flights_browser._playwright_executable_path",
+                return_value=None,
+            ):
+                self.assertEqual(find_chrome_executable(), str(script))
+            with patch.dict(os.environ, {"TRAVEL_BOT_CHROME_PATH": ""}), patch(
+                "travelbot.google_flights_browser._playwright_executable_path",
+                return_value=str(script),
+            ), patch(
+                "travelbot.google_flights_browser._CHROME_CANDIDATES", ()
+            ), patch(
+                "travelbot.google_flights_browser.shutil.which", return_value=None
             ):
                 self.assertEqual(find_chrome_executable(), str(script))
         with patch(
             "travelbot.google_flights_browser._CHROME_CANDIDATES", ()
         ), patch(
+            "travelbot.google_flights_browser._playwright_executable_path",
+            return_value=None,
+        ), patch(
             "travelbot.google_flights_browser.shutil.which", return_value=None
         ), patch.dict(os.environ, {"TRAVEL_BOT_CHROME_PATH": ""}):
-            with self.assertRaises(GoogleFlightsBrowserError):
+            with self.assertRaises(GoogleFlightsBrowserError) as raised:
                 find_chrome_executable()
+        self.assertIn("playwright install chromium", str(raised.exception))
 
     def test_desktop_user_agent(self) -> None:
         self.assertEqual(
@@ -397,82 +470,143 @@ class ChromeLaunchAndPipeTests(unittest.TestCase):
         )
         self.assertIn("Chrome/120.0.0.0", _desktop_user_agent(""))
 
-    def test_cdp_connection_handles_commands_and_events(self) -> None:
-        class FakeWebSocket:
-            def __init__(self, url: str, *, deadline: float) -> None:
-                self.url = url
-                self.incoming: queue.Queue[str | None] = queue.Queue()
-                self.sent: list[dict] = []
-                self.closed = False
 
-            def send_text(self, text: str) -> None:
-                message = json.loads(text)
-                self.sent.append(message)
-                if message.get("method") == "Test.command":
-                    self.incoming.put(
-                        json.dumps(
-                            {"method": "Test.event", "params": {"x": 1}}
-                        )
-                    )
-                    self.incoming.put(
-                        json.dumps(
-                            {
-                                "id": message["id"],
-                                "result": {
-                                    "ok": True,
-                                    "params": message.get("params"),
-                                },
-                            }
-                        )
-                    )
-                else:
-                    self.incoming.put(
-                        json.dumps({"id": message["id"], "result": {}})
-                    )
+class FakeCdpSession:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, dict | None]] = []
 
-            def recv_text(self) -> str:
-                item = self.incoming.get()
-                if item is None:
-                    raise GoogleFlightsBrowserError("closed")
-                return item
+    def send(self, method: str, params: dict | None = None) -> None:
+        self.sent.append((method, params))
 
-            def close(self) -> None:
-                self.closed = True
-                self.incoming.put(None)
 
+class FakeContext:
+    def __init__(self, page: FakePlaywrightPage) -> None:
+        self.page = page
+        self.cdp = FakeCdpSession()
+        self.closed = False
+        self.new_context_kwargs = None
+
+    def new_page(self) -> FakePlaywrightPage:
+        return self.page
+
+    def new_cdp_session(self, page):
+        return self.cdp
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeBrowser:
+    def __init__(self, page: FakePlaywrightPage) -> None:
+        self.version = "161.0.8219.4"
+        self.page = page
+        self.context = FakeContext(page)
+        self.context_kwargs: dict | None = None
+        self.closed = False
+
+    def new_context(self, **kwargs) -> FakeContext:
+        self.context_kwargs = kwargs
+        return self.context
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class BrowserFetchFunctionTests(unittest.TestCase):
+    def _fake_session(self, browser: FakeBrowser):
+        @contextmanager
+        def session(executable: str, *, deadline: float):
+            self.assertEqual(executable, "/fake/chrome")
+            yield browser
+
+        return session
+
+    def test_AC5_fetch_uses_playwright_raw_browser_and_desktop_ua(self) -> None:
+        page = FakePlaywrightPage()
+        browser = FakeBrowser(page)
+        query = query_for_test()
+        page.state = make_state(found=10, has_button=False, text_head="done")
+        adapter = FakePageAdapter(
+            state_fn=lambda _: page.state,
+            events=[("body", "rpc-body")],
+        )
         with patch(
-            "travelbot.google_flights_browser._WebSocket", FakeWebSocket
+            "travelbot.google_flights_browser.find_chrome_executable",
+            return_value="/fake/chrome",
+        ), patch(
+            "travelbot.google_flights_browser._raw_browser_session",
+            self._fake_session(browser),
+        ), patch(
+            "travelbot.google_flights_browser._PlaywrightPageAdapter",
+            return_value=adapter,
         ):
-            connection = _CdpConnection(
-                "ws://fake/devtools/page/1",
-                deadline=time.monotonic() + 5.0,
-            )
-            try:
-                result = connection.send("Test.command", {"x": 1})
-                self.assertEqual(result, {"ok": True, "params": {"x": 1}})
-                self.assertEqual(
-                    connection.take_events(0.5),
-                    [{"method": "Test.event", "params": {"x": 1}}],
-                )
-            finally:
-                connection.close()
+            result = fetch_page_with_browser(query, timeout_seconds=5.0)
+        self.assertEqual(result.rpc_responses, ("rpc-body",))
+        self.assertTrue(browser.context.closed)
+        self.assertEqual(
+            browser.context_kwargs,
+            {
+                "locale": "zh-TW",
+                "timezone_id": "Asia/Taipei",
+                "viewport": {"width": 1280, "height": 2400},
+            },
+        )
+        methods = [method for method, _ in browser.context.cdp.sent]
+        self.assertIn("Network.setUserAgentOverride", methods)
+        ua = next(
+            params
+            for method, params in browser.context.cdp.sent
+            if method == "Network.setUserAgentOverride"
+        )
+        self.assertIn("Chrome/161.0.0.0", ua["userAgent"])
+        self.assertNotIn("HeadlessChrome", ua["userAgent"])
+        self.assertEqual(adapter.navigated, [query.url()])
 
-    def test_encode_client_frame_masks_payload_and_length(self) -> None:
-        frame = _encode_client_frame(b"abc", 0x1)
-        self.assertEqual(frame[0], 0x81)
-        self.assertTrue(frame[1] & 0x80)
-        self.assertEqual(frame[1] & 0x7F, 3)
-        self.assertEqual(len(frame), 2 + 4 + 3)
-        large = _encode_client_frame(b"x" * 130, 0x2)
-        self.assertEqual(large[0], 0x82)
-        self.assertEqual(large[1] & 0x7F, 126)
-        self.assertEqual(int.from_bytes(large[2:4], "big"), 130)
+    def test_AC6_fetch_wraps_browser_errors_and_closes_context(self) -> None:
+        page = FakePlaywrightPage()
+        browser = FakeBrowser(page)
+        adapter = FakePageAdapter(
+            state_fn=lambda _: make_state(found=5, has_button=False)
+        )
+        # No RPC bodies -> PageRunner raises, and fetch wraps/closes cleanly.
+        with patch(
+            "travelbot.google_flights_browser.find_chrome_executable",
+            return_value="/fake/chrome",
+        ), patch(
+            "travelbot.google_flights_browser._raw_browser_session",
+            self._fake_session(browser),
+        ), patch(
+            "travelbot.google_flights_browser._PlaywrightPageAdapter",
+            return_value=adapter,
+        ):
+            with self.assertRaises(GoogleFlightsBrowserError):
+                fetch_page_with_browser(query_for_test(), timeout_seconds=5.0)
+        self.assertTrue(browser.context.closed)
 
-    def test_fetch_page_with_chrome_cleans_up_on_transport_error(self) -> None:
+    def test_fetch_page_with_chrome_alias_uses_browser(self) -> None:
+        page = FakePlaywrightPage()
+        browser = FakeBrowser(page)
+        adapter = FakePageAdapter(
+            state_fn=lambda _: make_state(found=1, has_button=False),
+            events=[("body", "body")],
+        )
+        with patch(
+            "travelbot.google_flights_browser.find_chrome_executable",
+            return_value="/fake/chrome",
+        ), patch(
+            "travelbot.google_flights_browser._raw_browser_session",
+            self._fake_session(browser),
+        ), patch(
+            "travelbot.google_flights_browser._PlaywrightPageAdapter",
+            return_value=adapter,
+        ):
+            result = fetch_page_with_chrome(query_for_test(), timeout_seconds=5.0)
+        self.assertEqual(result.rpc_responses, ("body",))
+
+    def test_raw_browser_session_cleans_process_and_profile_on_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             profile = Path(temp_dir) / "profile"
             profile.mkdir()
-            closed: list[bool] = []
 
             class FakeProcess:
                 pid = 999999
@@ -483,106 +617,213 @@ class ChromeLaunchAndPipeTests(unittest.TestCase):
                 def wait(self, timeout=None):
                     return 0
 
-            class FakeConnection:
-                def __init__(self, *args, **kwargs) -> None:
-                    pass
-
-                def close(self) -> None:
-                    closed.append(True)
-
-            class FakeRunner:
-                def __init__(self, *args, **kwargs) -> None:
-                    pass
-
-                def run(self, query):
-                    raise GoogleFlightsBrowserError("boom")
-
             with patch(
-                "travelbot.google_flights_browser.find_chrome_executable",
-                return_value="/fake/chrome",
-            ), patch(
                 "travelbot.google_flights_browser.tempfile.mkdtemp",
                 return_value=str(profile),
             ), patch(
                 "travelbot.google_flights_browser.subprocess.Popen",
                 return_value=FakeProcess(),
             ), patch(
-                "travelbot.google_flights_browser._wait_for_page_websocket",
-                return_value=("ws://fake", "Chrome/159.0.8154.113"),
-            ), patch(
-                "travelbot.google_flights_browser._CdpConnection",
-                FakeConnection,
-            ), patch(
-                "travelbot.google_flights_browser._PageRunner", FakeRunner
+                "travelbot.google_flights_browser._wait_for_devtools",
+                side_effect=TimeoutError("not ready"),
             ), patch(
                 "travelbot.google_flights_browser.os.killpg"
-            ):
-                with self.assertRaises(GoogleFlightsBrowserError):
-                    fetch_page_with_chrome(self.query_for_test(), timeout_seconds=1.0)
-            self.assertEqual(closed, [True])
-            self.assertFalse(profile.exists())
-
-    def test_fetch_page_with_chrome_converts_timeout_and_cleans_up(self) -> None:
-        class FakeProcess:
-            pid = 999999
-
-            def poll(self):
-                return None
-
-            def wait(self, timeout=None):
-                return 0
-
-        class TimeoutConnection:
-            def close(self) -> None:
-                pass
-
-        class TimeoutRunner:
-            def run(self, query):
-                raise TimeoutError("expired")
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            profile = Path(temp_dir) / "profile"
-            profile.mkdir()
-            with patch(
-                "travelbot.google_flights_browser.find_chrome_executable",
-                return_value="/fake/chrome",
-            ), patch(
-                "travelbot.google_flights_browser.tempfile.mkdtemp",
-                return_value=str(profile),
-            ), patch(
-                "travelbot.google_flights_browser.subprocess.Popen",
-                return_value=FakeProcess(),
-            ), patch(
-                "travelbot.google_flights_browser._wait_for_page_websocket",
-                return_value=("ws://fake", "Chrome/159.0.8154.113"),
-            ), patch(
-                "travelbot.google_flights_browser._CdpConnection",
-                return_value=TimeoutConnection(),
-            ), patch(
-                "travelbot.google_flights_browser._PageRunner",
-                return_value=TimeoutRunner(),
-            ), patch(
-                "travelbot.google_flights_browser.os.killpg"
-            ):
+            ) as killpg:
                 with self.assertRaises(GoogleFlightsBrowserError) as raised:
-                    fetch_page_with_chrome(self.query_for_test(), timeout_seconds=1.0)
+                    from travelbot.google_flights_browser import _raw_browser_session
+
+                    with _raw_browser_session("/fake/chrome", deadline=time.monotonic() + 1.0):
+                        pass
             self.assertIn("timed out", str(raised.exception))
             self.assertFalse(profile.exists())
+            killpg.assert_called()
 
-    @staticmethod
-    def query_for_test():
-        return build_query(
-            SearchCriteria(
-                origin="TPE",
-                destination="FCO",
-                date_start=date(2027, 7, 5),
-                date_end=date(2027, 7, 15),
-                airlines=(),
-            ),
-            date(2027, 7, 5),
-            date(2027, 7, 15),
-            max_stops=1,
+
+class OfflineSigningTests(unittest.TestCase):
+    def _run_signing(
+        self,
+        *,
+        results: list[dict],
+        route_requests: list[object] | None = None,
+    ):
+        page = FakePlaywrightPage()
+        browser = FakeBrowser(page)
+        context = browser.context
+
+        @contextmanager
+        def session(executable: str, *, deadline: float):
+            self.assertEqual(executable, "/fake/chrome")
+            yield browser
+
+        def evaluate(expression: str, arg=None):
+            page.evaluated.append((expression, arg))
+            if expression == _OFFLINE_SIGN_JS:
+                return results
+            return None
+
+        page.evaluate = evaluate  # type: ignore[method-assign]
+        with patch(
+            "travelbot.google_flights_browser.find_chrome_executable",
+            return_value="/fake/chrome",
+        ), patch(
+            "travelbot.google_flights_browser._raw_browser_session",
+            session,
+        ):
+            signatures = sign_freqs_with_browser(
+                "<html>page</html>",
+                "https://www.google.com/travel/flights/search?tfs=x",
+                "%.@.program",
+                [("initial", "freq-initial"), ("loadmore", "freq-loadmore")],
+                timeout_seconds=5.0,
+            )
+        return browser, context, page, signatures
+
+    def test_AC1_AC4_signs_requests_with_expected_header_shape(self) -> None:
+        results = [
+            {
+                "name": "initial",
+                "ok": True,
+                "sig": ";initial-signature",
+                "gcMs": 1.6,
+                "plyMs": 57.4,
+            },
+            {
+                "name": "loadmore",
+                "ok": True,
+                "sig": ";loadmore-signature",
+                "gcMs": 10.2,
+                "plyMs": 49.0,
+            },
+        ]
+        browser, context, page, signatures = self._run_signing(results=results)
+        self.assertEqual([signature.name for signature in signatures], ["initial", "loadmore"])
+        self.assertTrue(context.closed)
+        self.assertEqual(context.closed, True)
+        self.assertEqual(
+            browser.context_kwargs["locale"],
+            "zh-TW",
         )
+        initial_header = json.loads(signatures[0].header)
+        self.assertEqual(initial_header[0], ";initial-signature")
+        self.assertIsNone(initial_header[1])
+        self.assertEqual(initial_header[3], 57)
+        self.assertEqual(initial_header[4], 2)
+        self.assertEqual(initial_header[7], 0)
+        self.assertEqual(initial_header[8], "5")
+        self.assertNotIn("signature", repr(signatures[0]))
+        evaluated_arg = page.evaluated[0][1]
+        self.assertEqual(evaluated_arg["mnsUbf"], "%.@.program")
+        self.assertEqual(
+            evaluated_arg["cases"],
+            [["initial", "freq-initial"], ["loadmore", "freq-loadmore"]],
+        )
+        self.assertEqual(page.goto_calls[0][0], "https://www.google.com/travel/flights/search?tfs=x")
+
+    def test_AC4_offline_route_fulfills_page_bscframe_and_blocks_external_requests(self) -> None:
+        page = FakePlaywrightPage()
+        browser = FakeBrowser(page)
+        captured: list[dict] = []
+
+        class Route:
+            def __init__(self, url: str, resource_type: str) -> None:
+                self.request = type(
+                    "Req", (), {"url": url, "resource_type": resource_type}
+                )()
+
+            def fulfill(self, **kwargs) -> None:
+                captured.append(kwargs)
+
+        @contextmanager
+        def session(executable: str, *, deadline: float):
+            yield browser
+
+        def evaluate(expression: str, arg=None):
+            if expression == _OFFLINE_SIGN_JS:
+                return [
+                    {"name": "initial", "ok": True, "sig": ";sig", "gcMs": 1, "plyMs": 2}
+                ]
+            return None
+
+        page.evaluate = evaluate  # type: ignore[method-assign]
+        with patch(
+            "travelbot.google_flights_browser.find_chrome_executable",
+            return_value="/fake/chrome",
+        ), patch(
+            "travelbot.google_flights_browser._raw_browser_session",
+            session,
+        ):
+            sign_freqs_with_browser(
+                "<html>page</html>",
+                "https://www.google.com/travel/flights/search?tfs=x",
+                "%.@.program",
+                [("initial", "freq")],
+                timeout_seconds=5.0,
+            )
+        handler = getattr(page, "route_handler")
+        handler(Route("https://www.google.com/travel/flights/search?tfs=x", "document"))
+        handler(Route("https://www.google.com/_/FlightsFrontendUi/bscframe", "document"))
+        handler(Route("https://www.google.com/other.js", "script"))
+        self.assertEqual(captured[0]["body"], "<html>page</html>")
+        self.assertEqual(captured[1]["body"], "<!DOCTYPE html>")
+        self.assertEqual(captured[2]["body"], "")
+
+    def test_AC6_signing_errors_and_missing_results_raise(self) -> None:
+        for results, message in (
+            (
+                [{"name": "initial", "ok": False, "error": "VM failed"}],
+                "VM failed",
+            ),
+            (
+                [{"name": "initial", "ok": True, "sig": ""}],
+                "empty signature",
+            ),
+            ([], "omitted a signature"),
+        ):
+            with self.subTest(message=message):
+                page = FakePlaywrightPage()
+                browser = FakeBrowser(page)
+
+                @contextmanager
+                def session(executable: str, *, deadline: float):
+                    yield browser
+
+                def evaluate(expression: str, arg=None):
+                    if expression == _OFFLINE_SIGN_JS:
+                        return results
+                    return None
+
+                page.evaluate = evaluate  # type: ignore[method-assign]
+                with patch(
+                    "travelbot.google_flights_browser.find_chrome_executable",
+                    return_value="/fake/chrome",
+                ), patch(
+                    "travelbot.google_flights_browser._raw_browser_session",
+                    session,
+                ):
+                    with self.assertRaises(GoogleFlightsBrowserError) as raised:
+                        sign_freqs_with_browser(
+                            "<html>page</html>",
+                            "https://www.google.com/travel/flights/search?tfs=x",
+                            "%.@.program",
+                            [("initial", "freq")],
+                            timeout_seconds=5.0,
+                        )
+                self.assertIn(message, str(raised.exception))
+
+    def test_empty_cases_skips_browser_launch(self) -> None:
+        with patch(
+            "travelbot.google_flights_browser.find_chrome_executable",
+            side_effect=AssertionError("must not resolve browser"),
+        ):
+            self.assertEqual(
+                sign_freqs_with_browser(
+                    "<html>",
+                    "https://www.google.com/travel/flights/search",
+                    "%.@.x",
+                    [],
+                ),
+                [],
+            )
 
 
 if __name__ == "__main__":
