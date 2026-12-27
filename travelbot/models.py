@@ -16,6 +16,9 @@ class SearchCriteria:
     # Empty tuple means no airline restriction (search all airlines);
     # a non-empty sorted tuple restricts results to those airlines.
     airlines: tuple[str, ...] = ()
+    # Maximum transfers per direction: None = unrestricted, 0 = direct,
+    # 1 = at most one stop, 2 = at most two stops.
+    max_stops: int | None = None
 
     def as_key(self) -> tuple[object, ...]:
         return (
@@ -24,6 +27,7 @@ class SearchCriteria:
             self.date_start,
             self.date_end,
             self.airlines,
+            self.max_stops,
         )
 
 
@@ -44,6 +48,7 @@ class UserSearchSettings:
     date_start: date | None = None
     date_end: date | None = None
     airlines: tuple[str, ...] | None = None
+    max_stops: int | None = None
 
 
 @dataclass(frozen=True)

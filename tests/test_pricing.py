@@ -10,7 +10,6 @@ from tests.helpers import (
     make_offer,
 )
 from travelbot.bot.line import (
-    TRANSFER_TAG_TEXT,
     _offer_detail_lines,
     build_offer_bubble,
     build_offer_carousel,
@@ -18,6 +17,7 @@ from travelbot.bot.line import (
     flex_payload_fits,
 )
 from travelbot.bot.telegram import compose_telegram
+from travelbot.bot.texts import transfer_tag_text
 from travelbot.bot.message import CarouselMessage
 from travelbot.criteria import SearchValidationError, validate_criteria
 from travelbot.models import FlightOffer, SearchOutcome
@@ -32,8 +32,9 @@ def format_offer_text(offer: FlightOffer) -> str:
     the real rendering helpers instead of a local copy.
     """
     title = "✈️ 低價機票提醒："
-    if offer.stops == 1:
-        title = f"✈️ 低價機票提醒（{TRANSFER_TAG_TEXT}）："
+    transfer_tag = transfer_tag_text(offer.stops)
+    if transfer_tag:
+        title = f"✈️ 低價機票提醒（{transfer_tag}）："
     return "\n".join(
         (
             title,
@@ -252,8 +253,10 @@ class OfferFormattingTests(unittest.TestCase):
     def test_AC6_transfer_offer_text_includes_tag_only_when_stops(self) -> None:
         direct = make_offer(stops=0)
         transfer = make_offer(stops=1)
+        two_stops = make_offer(stops=2)
         self.assertNotIn("轉機 1 次", format_offer_text(direct))
         self.assertIn("轉機 1 次", format_offer_text(transfer))
+        self.assertIn("轉機 2 次", format_offer_text(two_stops))
         self.assertNotIn(
             "轉機 1 次",
             json.dumps(build_offer_bubble(direct), ensure_ascii=False),
@@ -261,6 +264,10 @@ class OfferFormattingTests(unittest.TestCase):
         self.assertIn(
             "轉機 1 次",
             json.dumps(build_offer_bubble(transfer), ensure_ascii=False),
+        )
+        self.assertIn(
+            "轉機 2 次",
+            json.dumps(build_offer_bubble(two_stops), ensure_ascii=False),
         )
 
 

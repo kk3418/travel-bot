@@ -16,7 +16,7 @@ from .codes import (
     DATE_PATTERN as _DATE_PATTERN,
     NOTIFY_TIME_PATTERN,
 )
-from .criteria import normalize_airlines
+from .criteria import MAX_STOPS_VALUES, normalize_airlines
 from .models import UserNotifySettings, UserSearchSettings
 
 logger = logging.getLogger(__name__)
@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS user_search_settings (
     destination TEXT,
     date_start TEXT,
     date_end TEXT,
+    max_stops INTEGER,
     updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS telegram_poll_state (
@@ -198,8 +199,22 @@ class NotificationStore:
             self._connection.execute("PRAGMA foreign_keys=ON")
             self._reset_if_needed()
             self._connection.executescript(_SCHEMA)
+            self._ensure_additive_columns()
             self._connection.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
             self._clear_legacy_airline_settings_once()
+
+    def _ensure_additive_columns(self) -> None:
+        """Add nullable columns to existing v3 databases without dropping data."""
+        columns = {
+            str(row[1])
+            for row in self._connection.execute(
+                "PRAGMA table_info(user_search_settings)"
+            )
+        }
+        if "max_stops" not in columns:
+            self._connection.execute(
+                "ALTER TABLE user_search_settings ADD COLUMN max_stops INTEGER"
+            )
 
     def _clear_legacy_airline_settings_once(self) -> None:
         """Clear pre-upgrade personal airline lists once (idempotent).
@@ -433,7 +448,7 @@ class NotificationStore:
         with self._lock:
             row = self._connection.execute(
                 """
-                SELECT destination, date_start, date_end
+                SELECT destination, date_start, date_end, max_stops
                 FROM user_search_settings WHERE user_id = ?
                 """,
                 (user_id,),
@@ -459,10 +474,12 @@ class NotificationStore:
 
         if row is None:
             date_start, date_end = None, None
+            max_stops = None
         else:
             date_start, date_end = _parse_stored_date_range(
                 user_id, row["date_start"], row["date_end"]
             )
+            max_stops = _parse_stored_max_stops(user_id, row["max_stops"])
         airlines = (
             None
             if airlines_row is None
@@ -473,6 +490,7 @@ class NotificationStore:
             date_start=date_start,
             date_end=date_end,
             airlines=airlines,
+            max_stops=max_stops,
         )
 
     def save_user_search_settings(
@@ -491,17 +509,20 @@ class NotificationStore:
             if date_start > date_end:
                 raise ValueError("date_start must not be after date_end.")
         airlines = _normalize_stored_airlines(settings.airlines)
+        max_stops = _normalize_stored_max_stops(settings.max_stops)
         with self._lock:
             with _immediate_transaction(self._connection) as txn:
                 self._connection.execute(
                     """
                     INSERT INTO user_search_settings(
-                        user_id, destination, date_start, date_end, updated_at
-                    ) VALUES (?, ?, ?, ?, ?)
+                        user_id, destination, date_start, date_end, max_stops,
+                        updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
                     ON CONFLICT(user_id) DO UPDATE SET
                         destination = excluded.destination,
                         date_start = excluded.date_start,
                         date_end = excluded.date_end,
+                        max_stops = excluded.max_stops,
                         updated_at = excluded.updated_at
                     """,
                     (
@@ -509,6 +530,7 @@ class NotificationStore:
                         destination,
                         date_start.isoformat() if date_start is not None else None,
                         date_end.isoformat() if date_end is not None else None,
+                        max_stops,
                         now.isoformat(),
                     ),
                 )
@@ -543,6 +565,7 @@ class NotificationStore:
         notify_time: str | None,
         notify_start_date: date | None,
         now: datetime,
+        max_stops: int | None = None,
     ) -> None:
         """Persist every settings-page field in one SQLite transaction.
 
@@ -561,6 +584,7 @@ class NotificationStore:
         if date_start > date_end:
             raise ValueError("date_start must not be after date_end.")
         normalized_airlines = _normalize_stored_airlines(airlines)
+        normalized_max_stops = _normalize_stored_max_stops(max_stops)
         if not isinstance(notify_enabled, bool):
             raise ValueError("notify_enabled must be a boolean.")
         if notify_enabled:
@@ -576,12 +600,14 @@ class NotificationStore:
                 self._connection.execute(
                     """
                     INSERT INTO user_search_settings(
-                        user_id, destination, date_start, date_end, updated_at
-                    ) VALUES (?, ?, ?, ?, ?)
+                        user_id, destination, date_start, date_end, max_stops,
+                        updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
                     ON CONFLICT(user_id) DO UPDATE SET
                         destination = excluded.destination,
                         date_start = excluded.date_start,
                         date_end = excluded.date_end,
+                        max_stops = excluded.max_stops,
                         updated_at = excluded.updated_at
                     """,
                     (
@@ -589,6 +615,7 @@ class NotificationStore:
                         destination,
                         date_start.isoformat(),
                         date_end.isoformat(),
+                        normalized_max_stops,
                         now.isoformat(),
                     ),
                 )
@@ -1055,6 +1082,35 @@ def _normalize_stored_airlines(
     if value is None:
         return None
     return normalize_airlines(value)
+
+
+def _normalize_stored_max_stops(value: object) -> int | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value not in MAX_STOPS_VALUES
+    ):
+        raise ValueError("max_stops must be None, 0, 1, or 2.")
+    return value
+
+
+def _parse_stored_max_stops(user_id: str, raw: object) -> int | None:
+    if raw is None:
+        return None
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, int)
+        or raw not in MAX_STOPS_VALUES
+    ):
+        logger.warning(
+            "Ignoring invalid stored max_stops for %s: %r",
+            mask_user_id(user_id),
+            raw,
+        )
+        return None
+    return raw
 
 
 def _parse_stored_airlines(

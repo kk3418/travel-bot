@@ -52,17 +52,27 @@ class ScenarioProvider:
         *,
         direct_prices: tuple[int, ...] = (),
         fallback_prices: tuple[int, ...] = (),
+        prices_by_max_stops: dict[int | None, tuple[int, ...]] | None = None,
+        stops_by_max_stops: dict[int | None, int] | None = None,
     ) -> None:
         self.direct_prices = direct_prices
         self.fallback_prices = fallback_prices
-        self.calls: list[tuple[int, str]] = []
+        self.prices_by_max_stops = dict(prices_by_max_stops or {})
+        self.stops_by_max_stops = dict(stops_by_max_stops or {})
+        self.calls: list[tuple[int | None, str]] = []
         self.criteria: list[object] = []
 
-    async def search(self, criteria, *, now, max_stops: int = 0):
+    async def search(self, criteria, *, now, max_stops: int | None = None):
         self.calls.append((max_stops, criteria.destination))
         self.criteria.append(criteria)
-        prices = (
-            self.fallback_prices if max_stops == 1 else self.direct_prices
+        if max_stops in self.prices_by_max_stops:
+            prices = self.prices_by_max_stops[max_stops]
+        else:
+            prices = (
+                self.fallback_prices if max_stops == 1 else self.direct_prices
+            )
+        stops = self.stops_by_max_stops.get(
+            max_stops, 1 if max_stops == 1 else 0
         )
         if not prices:
             return (
@@ -83,7 +93,7 @@ class ScenarioProvider:
                         departure_date=criteria.date_start,
                         return_date=criteria.date_end,
                         total_price_twd=price,
-                        stops=max_stops,
+                        stops=stops,
                         booking_url=(
                             "https://www.google.com/travel/flights/search"
                             f"?tfs=smoke-{max_stops}-{index}"
@@ -303,57 +313,96 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reloaded.status_code, 200)
         self.assertEqual(reloaded.json()["destination"], "KUL")
 
-    async def test_AC4_AC5_AC6_web_query_fallback_cache_and_tag(
+    async def test_AC3_AC5_AC6_AC9_settings_max_stops_query_cache_and_tag(
         self,
     ) -> None:
         provider = ScenarioProvider(
-            direct_prices=(),
-            fallback_prices=(15980, 16980),
+            prices_by_max_stops={1: (15980, 16980), None: (14000,)},
+            stops_by_max_stops={1: 1, None: 0},
         )
         app, client = await self._launch(provider=provider)
         token = await self._long_token(app, client)
         auth = {"Authorization": f"Bearer {token}"}
+        current = (
+            await client.get("/api/line-web/settings", headers=auth)
+        ).json()
+        self.assertIsNone(current["max_stops"])
+
+        applied = await client.put(
+            "/api/line-web/settings",
+            headers=auth,
+            json={
+                "destination": current["destination"],
+                "date_start": current["date_start"],
+                "date_end": current["date_end"],
+                "airlines": None,
+                "max_stops": 1,
+                "notify": {"enabled": False},
+            },
+        )
+        self.assertEqual(applied.status_code, 200, applied.text)
+        self.assertEqual(applied.json()["max_stops"], 1)
 
         first = await client.post("/api/line-web/query", headers=auth)
         self.assertEqual(first.status_code, 200)
         body = first.json()
         self.assertEqual(body["status"], "results")
         self.assertEqual([offer["stops"] for offer in body["offers"]], [1, 1])
-        self.assertEqual(provider.calls, [(0, "FUK"), (1, "FUK")])
-        self.assertEqual(app.state.store.search_count(TODAY), 2)
         self.assertEqual(
-            app.state.store.recent_search_count(
-                NOW, 60
-            ),
-            2,
+            [offer["total_price_twd"] for offer in body["offers"]],
+            [15980, 16980],
         )
+        self.assertEqual(provider.calls, [(1, "FUK")])
+        self.assertEqual(app.state.store.search_count(TODAY), 1)
+        self.assertEqual(app.state.store.recent_search_count(NOW, 60), 1)
 
         second = await client.post("/api/line-web/query", headers=auth)
         self.assertEqual(second.status_code, 200)
         self.assertEqual(second.json(), body)
-        self.assertEqual(provider.calls, [(0, "FUK"), (1, "FUK")])
-        self.assertEqual(app.state.store.search_count(TODAY), 2)
+        self.assertEqual(provider.calls, [(1, "FUK")])
+        self.assertEqual(app.state.store.search_count(TODAY), 1)
 
+        # The HTTP API omits max_stops => unrestricted, with a separate cache.
         api = await client.get(
             QUERY_PATH,
             headers={"Authorization": f"Bearer {QUERY_TOKEN}"},
         )
         self.assertEqual(api.status_code, 200)
-        self.assertEqual(api.json()["offers"][0]["stops"], 1)
-        self.assertEqual(provider.calls, [(0, "FUK"), (1, "FUK")])
+        self.assertEqual(api.json()["offers"][0]["stops"], 0)
+        self.assertEqual(api.json()["offers"][0]["total_price_twd"], 14000)
+        self.assertEqual(provider.calls, [(1, "FUK"), (None, "FUK")])
+        self.assertEqual(app.state.store.search_count(TODAY), 2)
 
     async def test_AC6_line_result_push_has_transfer_tag_real_webhook(
         self,
     ) -> None:
         provider = ScenarioProvider(
-            direct_prices=(),
-            fallback_prices=(15980,),
+            prices_by_max_stops={1: (15980,)},
+            stops_by_max_stops={1: 1},
         )
         line = FakeLineClient()
         app, client = await self._launch(provider=provider, line=line)
+        token = await self._long_token(app, client)
+        auth = {"Authorization": f"Bearer {token}"}
+        current = (
+            await client.get("/api/line-web/settings", headers=auth)
+        ).json()
+        applied = await client.put(
+            "/api/line-web/settings",
+            headers=auth,
+            json={
+                "destination": current["destination"],
+                "date_start": current["date_start"],
+                "date_end": current["date_end"],
+                "airlines": None,
+                "max_stops": 1,
+                "notify": {"enabled": False},
+            },
+        )
+        self.assertEqual(applied.status_code, 200, applied.text)
 
         body, headers = self._signed_line_event(
-            event_id="result-transfer", user_id="U-transfer", text="/result"
+            event_id="result-transfer", user_id="U-a", text="/result"
         )
         line.reply_event.clear()
         line.push_event.clear()
@@ -370,33 +419,37 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
             line.rendered_push_requests[-1], ensure_ascii=False
         )
         self.assertIn("轉機 1 次", rendered_push)
-        self.assertEqual(provider.calls, [(0, "FUK"), (1, "FUK")])
-        self.assertEqual(app.state.store.search_count(TODAY), 2)
+        self.assertEqual(provider.calls, [(1, "FUK")])
+        self.assertEqual(app.state.store.search_count(TODAY), 1)
 
-    async def test_AC5_fallback_blocked_by_quota_and_rate_real_http(
+    async def test_AC1_AC5_quota_and_rate_limit_real_http(
         self,
     ) -> None:
-        provider = ScenarioProvider(
-            direct_prices=(),
-            fallback_prices=(15980,),
-        )
+        provider = ScenarioProvider(direct_prices=(15980,))
         app, client = await self._launch(
             provider=provider, daily_search_limit=1
         )
         token = await self._long_token(app, client)
         auth = {"Authorization": f"Bearer {token}"}
-        response = await client.post("/api/line-web/query", headers=auth)
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["status"], "quota_exhausted")
-        self.assertEqual(response.json()["offers"], [])
-        self.assertEqual(provider.calls, [(0, "FUK")])
+        first = await client.post("/api/line-web/query", headers=auth)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.json()["status"], "results")
+        self.assertEqual(provider.calls, [(None, "FUK")])
         self.assertEqual(app.state.store.search_count(TODAY), 1)
 
-        # Rate limit window with budget for the direct attempt only.
-        provider2 = ScenarioProvider(
-            direct_prices=(),
-            fallback_prices=(15980,),
+        # A distinct max_stops query is a cache miss; the shared daily quota
+        # is exhausted and no second provider call is made.
+        quota = await client.get(
+            f"{QUERY_PATH}?max_stops=0",
+            headers={"Authorization": f"Bearer {QUERY_TOKEN}"},
         )
+        self.assertEqual(quota.status_code, 200)
+        self.assertEqual(quota.json()["status"], "quota_exhausted")
+        self.assertEqual(quota.json()["offers"], [])
+        self.assertEqual(provider.calls, [(None, "FUK")])
+        self.assertEqual(app.state.store.search_count(TODAY), 1)
+
+        provider2 = ScenarioProvider(direct_prices=(15980,))
         rate_root = self.root / "rate-limit"
         rate_root.mkdir()
         app2, client2 = await self._launch(
@@ -406,17 +459,24 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
             root=rate_root,
         )
         token2 = await self._long_token(app2, client2)
-        response2 = await client2.post(
+        response = await client2.post(
             "/api/line-web/query",
             headers={"Authorization": f"Bearer {token2}"},
         )
-        self.assertEqual(response2.status_code, 200)
-        self.assertEqual(response2.json()["status"], "rate_limited")
-        self.assertEqual(provider2.calls, [(0, "FUK")])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "results")
+        self.assertEqual(provider2.calls, [(None, "FUK")])
+        rate_limited = await client2.get(
+            f"{QUERY_PATH}?max_stops=0",
+            headers={"Authorization": f"Bearer {QUERY_TOKEN}"},
+        )
+        self.assertEqual(rate_limited.status_code, 429)
+        self.assertEqual(rate_limited.json()["error"], "rate_limited")
+        self.assertEqual(provider2.calls, [(None, "FUK")])
+        self.assertEqual(app2.state.store.search_count(TODAY), 1)
         self.assertEqual(
             app2.state.store.recent_search_count(NOW, 60), 1
         )
-
 
     async def test_AC4_AC6_unrestricted_default_clear_restriction_and_query_criteria(
         self,
@@ -489,49 +549,100 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(reloaded.json()["airlines"])
 
 
-class LiveSmokeAssertionTests(unittest.TestCase):
-    def test_accepts_direct_and_fallback_attempt_sequences(self) -> None:
-        validate_query_live_attempts(
-            status="results", first_calls=1, max_stops_calls=[0]
+    async def test_AC5_max_stops_persists_restart_and_rejects_invalid(
+        self,
+    ) -> None:
+        provider = ScenarioProvider(
+            prices_by_max_stops={1: (15980,)},
+            stops_by_max_stops={1: 1},
         )
+        app, client = await self._launch(provider=provider)
+        token = await self._long_token(app, client)
+        auth = {"Authorization": f"Bearer {token}"}
+        current = (
+            await client.get("/api/line-web/settings", headers=auth)
+        ).json()
+        body = {
+            "destination": current["destination"],
+            "date_start": current["date_start"],
+            "date_end": current["date_end"],
+            "airlines": None,
+            "max_stops": 1,
+            "notify": {"enabled": False},
+        }
+        applied = await client.put(
+            "/api/line-web/settings", headers=auth, json=body
+        )
+        self.assertEqual(applied.status_code, 200, applied.text)
+        self.assertEqual(applied.json()["max_stops"], 1)
+        invalid = await client.put(
+            "/api/line-web/settings",
+            headers=auth,
+            json={**body, "destination": "NRT", "max_stops": 3},
+        )
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(invalid.json()["field"], "max_stops")
+        self.assertEqual(
+            app.state.store.get_user_search_settings("line:U-a").destination,
+            current["destination"],
+        )
+
+        old_client, server, task = self.servers.pop()
+        await old_client.aclose()
+        server.should_exit = True
+        await task
+        provider2 = ScenarioProvider(
+            prices_by_max_stops={1: (15980,)},
+            stops_by_max_stops={1: 1},
+        )
+        app2, client2 = await self._launch(provider=provider2)
+        reloaded = await client2.get(
+            "/api/line-web/settings", headers=auth
+        )
+        self.assertEqual(reloaded.status_code, 200)
+        self.assertEqual(reloaded.json()["max_stops"], 1)
+        query = await client2.post("/api/line-web/query", headers=auth)
+        self.assertEqual(query.status_code, 200)
+        self.assertEqual(query.json()["status"], "results")
+        self.assertEqual(query.json()["offers"][0]["stops"], 1)
+        self.assertEqual(provider2.calls, [(1, "FUK")])
+
+
+class LiveSmokeAssertionTests(unittest.TestCase):
+    def test_accepts_single_attempt_unrestricted_sequences(self) -> None:
         validate_query_live_attempts(
-            status="results", first_calls=2, max_stops_calls=[0, 1]
+            status="results", first_calls=1, max_stops_calls=[None]
         )
         validate_query_live_attempts(
             status="no_results",
-            first_calls=2,
-            max_stops_calls=[0, 1, 0, 1],
+            first_calls=1,
+            max_stops_calls=[None, None],
         )
         validate_query_live_attempts(
-            status="error", first_calls=1, max_stops_calls=[0, 0]
-        )
-        validate_query_live_attempts(
-            status="error",
-            first_calls=2,
-            max_stops_calls=[0, 1, 0, 1],
+            status="error", first_calls=1, max_stops_calls=[None, None]
         )
         validate_query_live_attempts(
             status="quota_exhausted", first_calls=0, max_stops_calls=[]
         )
 
-    def test_rejects_missing_or_extra_fallback_attempts(self) -> None:
+    def test_rejects_fallback_or_non_default_attempt_sequences(self) -> None:
+        with self.assertRaises(AssertionError):
+            validate_query_live_attempts(
+                status="results", first_calls=2, max_stops_calls=[0, 1]
+            )
+        with self.assertRaises(AssertionError):
+            validate_query_live_attempts(
+                status="results", first_calls=1, max_stops_calls=[0]
+            )
         with self.assertRaises(AssertionError):
             validate_query_live_attempts(
                 status="no_results",
                 first_calls=2,
-                max_stops_calls=[0, 1, 0],
+                max_stops_calls=[0, 1, 0, 1],
             )
         with self.assertRaises(AssertionError):
             validate_query_live_attempts(
-                status="results",
-                first_calls=2,
-                max_stops_calls=[0, 0],
-            )
-        with self.assertRaises(AssertionError):
-            validate_query_live_attempts(
-                status="error",
-                first_calls=2,
-                max_stops_calls=[0, 1, 0],
+                status="error", first_calls=1, max_stops_calls=[0, 0]
             )
 
 

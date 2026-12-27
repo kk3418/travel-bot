@@ -18,6 +18,7 @@ from .criteria import (
     normalize_destination,
     parse_airlines_value,
     parse_date_value,
+    parse_max_stops_value,
     validate_criteria,
 )
 from .google_flights_provider import GoogleFlightsProvider
@@ -193,6 +194,7 @@ def create_app(
         date_start: str | None = None,
         date_end: str | None = None,
         airlines: str | None = None,
+        max_stops: str | None = None,
     ) -> JSONResponse:
         """JSON query endpoint for non-LINE clients (Apple Shortcuts et al.).
 
@@ -222,6 +224,7 @@ def create_app(
                 date_start=date_start,
                 date_end=date_end,
                 airlines=airlines,
+                max_stops=max_stops,
             )
         except SearchValidationError as error:
             return _invalid_query_parameters_response(error)
@@ -234,6 +237,7 @@ def create_app(
                 date_start=date_start,
                 date_end=date_end,
                 airlines=airlines,
+                max_stops=max_stops,
             )
 
         try:
@@ -280,6 +284,7 @@ def _parse_api_criteria(
     date_start: str | None,
     date_end: str | None,
     airlines: str | None,
+    max_stops: str | None = None,
 ) -> SearchCriteria:
     merged_destination = (
         settings.destination
@@ -308,6 +313,7 @@ def _parse_api_criteria(
         date_start=merged_start,
         date_end=merged_end,
         airlines=merged_airlines,
+        max_stops=parse_max_stops_value(max_stops),
     )
     validate_criteria(criteria, today=today)
     return criteria

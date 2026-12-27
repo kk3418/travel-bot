@@ -26,7 +26,7 @@ from .compose import (
     paginate_with_tail_degradation,
 )
 from .message import CarouselMessage, Message, StatusMessage
-from .texts import TRANSFER_TAG_TEXT
+from .texts import transfer_tag_text
 
 if TYPE_CHECKING:
     from ..config import Settings
@@ -79,8 +79,9 @@ def offer_text(offer: FlightOffer) -> str:
         f"{_escape(offer.airline)}｜來回總價 NT${offer.total_price_twd:,}"
     )
     title = "✈️ 低價機票提醒"
-    if offer.stops == 1:
-        title += f" <code>{TRANSFER_TAG_TEXT}</code>"
+    transfer_tag = transfer_tag_text(offer.stops)
+    if transfer_tag:
+        title += f" <code>{transfer_tag}</code>"
     if offer.airline_tag:
         title += f" <code>{_escape(offer.airline_tag)}</code>"
     details = "\n".join(

@@ -215,15 +215,21 @@ class TravelBotService:
     ) -> SearchOutcome:
         """Search once, reusing the day's cached result for the criteria.
 
-        Each cache miss first tries direct flights (max_stops=0). Only a
-        no_results outcome triggers one fallback provider call with
-        max_stops=1; each provider call claims its own quota/rate event.
-        `manual` is kept for callers to express intent; the daily quota is
-        shared by scheduled, manual, and HTTP searches and is claimed only on
-        a cache miss. Cache entries are keyed by (local date, full criteria).
-        ``enforce_rate_limit=False`` is used by daily pushes: they still count
-        as provider searches and write rate events, but are never blocked by
-        the short-window limit.
+        Each cache miss makes exactly one provider call using the criteria's
+        ``max_stops`` (None = unrestricted); there is no direct-to-transfer
+        fallback. That single call claims one daily quota event and one rate
+        event. ``manual`` is kept for callers to express intent; the daily
+        quota is shared by scheduled, manual, and HTTP searches and is
+        claimed only on a cache miss. Cache entries are keyed by (local date,
+        full criteria including max_stops). ``enforce_rate_limit=False`` is
+        used by daily pushes: they still count as provider searches and write
+        rate events, but are never blocked by the short-window limit.
+
+        Cross-midnight date re-resolution happens before the provider call
+        (before and after acquiring the search lock). If a provider call
+        itself returns after midnight, its outcome is returned as-is and is
+        not retried; a no_results outcome is not cached, so the next request
+        resolves the new day's criteria.
         """
         def resolve_for(today: date) -> SearchCriteria:
             if criteria_factory is not None:
@@ -257,43 +263,8 @@ class TravelBotService:
                 current,
                 effective,
                 enforce_rate_limit=enforce_rate_limit,
-                max_stops=0,
+                max_stops=effective.max_stops,
             )
-            if outcome.status == "no_results":
-                # A slow direct provider call can cross midnight. Recompute
-                # the current local day and criteria before charging the
-                # fallback call or caching its result under the wrong day.
-                previous_effective = effective
-                current = self.now()
-                local_date = current.date()
-                effective = resolve_for(local_date)
-                prechecked = self._precheck_outcome(local_date, effective)
-                if prechecked is not None:
-                    return prechecked
-                if effective != previous_effective:
-                    # A new day can change dynamic default dates; restart
-                    # the new criteria with direct-only before any fallback.
-                    outcome = await self._search_attempt(
-                        local_date,
-                        current,
-                        effective,
-                        enforce_rate_limit=enforce_rate_limit,
-                        max_stops=0,
-                    )
-                if outcome.status == "no_results":
-                    logger.info(
-                        "No direct flights for %s->%s; retrying with "
-                        "one stop.",
-                        effective.origin,
-                        effective.destination,
-                    )
-                    outcome = await self._search_attempt(
-                        local_date,
-                        current,
-                        effective,
-                        enforce_rate_limit=enforce_rate_limit,
-                        max_stops=1,
-                    )
             if outcome.status == "results":
                 self._cache[self._cache_key(local_date, effective)] = outcome
             return outcome
@@ -305,7 +276,7 @@ class TravelBotService:
         criteria: SearchCriteria,
         *,
         enforce_rate_limit: bool,
-        max_stops: int,
+        max_stops: int | None,
     ) -> SearchOutcome:
         """Claim one search event and run one provider call."""
         claim = self.store.claim_search(

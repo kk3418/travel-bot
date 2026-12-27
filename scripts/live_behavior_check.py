@@ -93,7 +93,7 @@ class RecordingProvider:
     def __init__(self, inner: GoogleFlightsProvider) -> None:
         self.inner = inner
         self.plans: list[SearchCriteria] = []
-        self.max_stops_calls: list[int] = []
+        self.max_stops_calls: list[int | None] = []
         self.results: tuple[DateSearchResult, ...] = ()
 
     @property
@@ -105,7 +105,7 @@ class RecordingProvider:
         criteria: SearchCriteria,
         *,
         now: datetime,
-        max_stops: int = 0,
+        max_stops: int | None = None,
     ) -> tuple[DateSearchResult, ...]:
         self.plans.append(criteria)
         self.max_stops_calls.append(max_stops)
@@ -307,13 +307,11 @@ async def run_immediate_live() -> bool:
     assert second.status == "results"
     assert third.status == "results"
     assert fourth.status == "results"
-    # The first search uses direct-only, plus one fallback when no direct
-    # flights exist; cached repeats must not add provider calls.
-    assert first_calls in (1, 2)
-    assert len(provider.plans) == first_calls
-    assert provider.max_stops_calls[0] == 0
-    if first_calls == 2:
-        assert provider.max_stops_calls[1] == 1
+    # One provider call per cache miss with the default unrestricted max_stops;
+    # cached repeats must not add provider calls.
+    assert first_calls == 1
+    assert len(provider.plans) == 1
+    assert provider.max_stops_calls == [None]
     return True
 
 
@@ -328,7 +326,7 @@ class PlanOnlyProvider:
         criteria: SearchCriteria,
         *,
         now: datetime,
-        max_stops: int = 0,
+        max_stops: int | None = None,
     ) -> tuple[DateSearchResult, ...]:
         self.plans.append(criteria)
         return (
@@ -395,14 +393,12 @@ async def run_past_dates_live() -> bool:
         f"shifted={stored.date_start}..{stored.date_end}"
     )
     assert result.status == "no_matches"
-    # Direct query had no results, so the service also tried the one-stop fallback.
-    assert len(provider.plans) == 2
+    # No direct-to-transfer fallback: no_results makes exactly one provider call.
+    assert len(provider.plans) == 1
     shifted_start = NOW.date() + timedelta(days=1)
     shifted_end = shifted_start + (date(2020, 1, 14) - date(2020, 1, 1))
     assert provider.plans[0].date_start == shifted_start
     assert provider.plans[0].date_end == shifted_end
-    assert provider.plans[1].date_start == shifted_start
-    assert provider.plans[1].date_end == shifted_end
     assert stored.date_start == shifted_start
     assert stored.date_end == shifted_end
     assert line.pushes == []
@@ -448,7 +444,7 @@ def validate_query_live_attempts(
     *,
     status: str,
     first_calls: int,
-    max_stops_calls: list[int],
+    max_stops_calls: list[int | None],
 ) -> None:
     """Check expected provider attempts for the live query smoke run."""
     assert status in {
@@ -459,20 +455,15 @@ def validate_query_live_attempts(
         "error",
     }, status
     if status == "results":
-        assert first_calls in (1, 2)
-        assert max_stops_calls[0] == 0
-        if first_calls == 2:
-            assert max_stops_calls[1] == 1
-        assert len(max_stops_calls) == first_calls
-    elif status == "no_results":
-        assert first_calls == 2
-        assert max_stops_calls == [0, 1, 0, 1]
-    elif status == "error":
-        assert first_calls in (1, 2)
-        if first_calls == 1:
-            assert max_stops_calls == [0, 0]
-        else:
-            assert max_stops_calls == [0, 1, 0, 1]
+        # First request: one provider call with default unrestricted max_stops;
+        # second request is a same-day cache hit (no extra call).
+        assert first_calls == 1
+        assert max_stops_calls == [None]
+    elif status in {"no_results", "error"}:
+        # First request makes one call; the outcome is not cached so the
+        # second request makes one more call, still with default unrestricted.
+        assert first_calls == 1
+        assert max_stops_calls == [None, None]
     else:
         assert first_calls == 0
         assert max_stops_calls == []

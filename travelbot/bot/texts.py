@@ -15,7 +15,11 @@ def _supported_country_names() -> tuple[str, ...]:
 SUPPORTED_COUNTRY_NAMES = _supported_country_names()
 SUPPORTED_COUNTRIES_LINE = "支援的國家／地區：" + "、".join(SUPPORTED_COUNTRY_NAMES)
 
-TRANSFER_TAG_TEXT = "轉機 1 次"
+def transfer_tag_text(stops: object) -> str:
+    """Return the transfer tag for actual outbound stops; direct has none."""
+    if isinstance(stops, bool) or not isinstance(stops, int) or stops < 1:
+        return ""
+    return f"轉機 {stops} 次"
 CODESHARE_TAG_PREFIX = "承攬："
 CODESHARE_COMPACT_TAG_TEXT = "承攬"
 SOURCE_UNCONFIGURED_MESSAGE = "目前尚未設定可用查價來源，無法查詢機票"

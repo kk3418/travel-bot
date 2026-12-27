@@ -1037,6 +1037,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 21),
             airlines=("9C",),
+            max_stops=0,
         )
         self.store.save_user_search_settings("line:U-allowed", saved, NOW)
         seed_notify_setting(
@@ -1050,6 +1051,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan.date_start, DEFAULT_START)
         self.assertEqual(plan.date_end, DEFAULT_END)
         self.assertEqual(plan.airlines, ())
+        self.assertIsNone(plan.max_stops)
         self.assertNotIn("9C", plan.airlines)
         self.assertEqual(self.line.replies, [])
         self.assertEqual(self.line.pushes, [])
@@ -1138,6 +1140,66 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.search_count(NOW.date()), 1)
 
 
+    async def test_AC2_AC4_omitted_or_blank_max_stops_is_unrestricted(self) -> None:
+        omitted = await self.client.get(
+            QUERY_PATH, headers=self._auth_headers()
+        )
+        self.assertEqual(omitted.status_code, 200)
+        self.assertIsNone(self.provider.plans[-1].max_stops)
+        blank = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={"max_stops": "   "},
+        )
+        self.assertEqual(blank.status_code, 200)
+        self.assertEqual(blank.content, omitted.content)
+        self.assertEqual(self.provider.max_stops_calls, [None])
+        self.assertEqual(len(self.provider.plans), 1)
+        self.assertEqual(self.store.search_count(NOW.date()), 1)
+
+    async def test_AC3_AC4_max_stops_values_are_parsed_and_cached_separately(
+        self,
+    ) -> None:
+        for value in ("0", " 1 ", "2"):
+            response = await self.client.get(
+                QUERY_PATH,
+                headers=self._auth_headers(),
+                params={"max_stops": value},
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(
+                self.provider.plans[-1].max_stops, int(value.strip())
+            )
+        self.assertEqual(self.provider.max_stops_calls, [0, 1, 2])
+        self.assertEqual(self.store.search_count(NOW.date()), 3)
+        repeat = await self.client.get(
+            QUERY_PATH,
+            headers=self._auth_headers(),
+            params={"max_stops": "1"},
+        )
+        self.assertEqual(repeat.status_code, 200)
+        self.assertEqual(self.provider.max_stops_calls, [0, 1, 2])
+        self.assertEqual(self.store.search_count(NOW.date()), 3)
+
+    async def test_AC4_invalid_max_stops_returns_400_without_provider_or_quota(
+        self,
+    ) -> None:
+        for value in ("3", "-1", "abc", "1.5", "01", "+1", "1 2"):
+            with self.subTest(value=value):
+                response = await self.client.get(
+                    QUERY_PATH,
+                    headers=self._auth_headers(),
+                    params={"max_stops": value},
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(
+                    response.json()["error"], "invalid_query_parameters"
+                )
+                self.assertEqual(response.json()["field"], "max_stops")
+        self.assertEqual(self.provider.plans, [])
+        self.assertEqual(self.store.search_count(NOW.date()), 0)
+
+
 class ExploreFlightsPriceCrossMidnightTests(unittest.IsolatedAsyncioTestCase):
     async def test_ac6_default_dates_are_recomputed_after_lock_wait_crosses_midnight(
         self,
@@ -1203,29 +1265,24 @@ class ExploreFlightsPriceCrossMidnightTests(unittest.IsolatedAsyncioTestCase):
                     )
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json()["status"], "no_results")
-                # Each no_results search tries direct then one-stop. The
-                # first request's direct call crosses midnight, so its new
-                # day criteria restart direct-first before any fallback.
-                self.assertEqual(len(provider.plans), 5)
+                # ADD-2: no provider-retry after a midnight crossing. The
+                # first request makes exactly one call with its old-day
+                # criteria; the waiting request re-resolves the new day before
+                # calling the provider once.
+                self.assertEqual(len(provider.plans), 2)
                 self.assertEqual(
                     [plan.date_start for plan in provider.plans],
-                    [
-                        date(2026, 12, 15),
-                        date(2026, 12, 16),
-                        date(2026, 12, 16),
-                        date(2026, 12, 16),
-                        date(2026, 12, 16),
-                    ],
+                    [date(2026, 12, 15), date(2026, 12, 16)],
                 )
                 self.assertEqual(
-                    provider.plans[0].date_end, date(2026, 12, 22)
+                    [plan.date_end for plan in provider.plans],
+                    [date(2026, 12, 22), date(2026, 12, 23)],
                 )
                 self.assertEqual(
-                    [plan.date_end for plan in provider.plans[1:]],
-                    [date(2026, 12, 23)] * 4,
+                    [plan.max_stops for plan in provider.plans], [None, None]
                 )
                 self.assertEqual(store.search_count(date(2026, 12, 14)), 1)
-                self.assertEqual(store.search_count(date(2026, 12, 15)), 4)
+                self.assertEqual(store.search_count(date(2026, 12, 15)), 1)
             finally:
                 store.close()
 
