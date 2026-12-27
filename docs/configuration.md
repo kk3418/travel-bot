@@ -37,6 +37,8 @@ HOST=127.0.0.1
 PORT=8080
 LOG_LEVEL=INFO
 TRAVEL_BOT_CONFIG=config.json
+# 選填：覆寫 headless Chrome 執行檔路徑（預設 macOS Google Chrome app）
+TRAVEL_BOT_CHROME_PATH=
 ```
 
 - `PUBLIC_BASE_URL`：**必填**，LINE 與 Telegram 設定頁入口（LINE quick reply「設定」、LINE `/help` Flex 按鈕、Telegram `/start` inline URL 按鈕）的公開 HTTPS 根網址；必須是合法 `https://` 絕對 URL、不可含 path／query／fragment／帳密，尾端斜線會正規化移除（例如 `https://<domain>`）。缺少或非法時 `load_settings` 拋 `ConfigurationError`、服務啟動失敗並回明確訊息（不會靜默降級）。修改 `.env` 後重新啟動服務。測試／`scripts/live_behavior_check.py` 需提供合法值。

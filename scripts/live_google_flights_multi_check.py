@@ -1,7 +1,8 @@
 """Live Google Flights checks for local airline matching and shared flights.
 
-Runs real Google Flights requests through GoogleFlightsProvider (no mocks) and
-inspects the parsed payload to verify:
+Runs real Google Flights requests through GoogleFlightsProvider (no mocks;
+requires local Google Chrome and network) and inspects the parsed payload
+to verify:
 
 - queries never carry a Google airline filter (all results are fetched, then
   filtered locally by "marketing OR operating carrier on any segment");

@@ -3,17 +3,21 @@
 
 Reproduces the previously observed gap where the initial HTML payload only
 contained two CI+DE itineraries (TPE->FCO / TPE->MXP, 2027-07-05..15,
-max_stops=1, unrestricted).  It runs the real provider and verifies that:
+max_stops=1, unrestricted).  It runs the real provider (headless Chrome +
+Google Flights page) and verifies that:
 
-- results are no longer limited to the initial HTML payload subset;
-- offers include airlines other than CI/DE and are sorted cheapest first;
-- every offer from the initial HTML subset is still present in the full result;
-- the real Google Flights search page/RPC were used (source is Google Flights).
+- the page loads complete results (load-more clicked, page result count > old
+  two-row subset) and offers include airlines other than CI/DE;
+- offers come from the authoritative final RPC payloads, are sorted cheapest
+  first and use ``source == "Google Flights"``;
+- the initial HTML payload subset is no longer the whole result.
 
-This script requires network access and is intentionally outside unittest;
-Google may rate-limit or serve verification pages.  For AC-2/AC-3 the printed
-cheapest offer and full offer list are compared with the Google Flights page
-loaded in headless Chrome during behavior verification.
+This script requires local Google Chrome and network access, and is
+intentionally outside unittest.  Google may rate-limit or serve verification
+pages (``sgsync`` / ``/sorry/index``); the transport reports an error rather
+than pretending there are no flights.  For live comparison with the Google
+Flights page, the printed result count, cheapest offer and offer list are
+checked against the page loaded in the same run.
 """
 
 from __future__ import annotations
@@ -24,11 +28,10 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from travelbot.google_flights_provider import (
+    SOURCE,
     GoogleFlightsPage,
     GoogleFlightsProvider,
-    SOURCE,
     _default_fetch_page,
-    parse_google_flights_page,
 )
 from travelbot.models import SearchCriteria
 
@@ -43,7 +46,8 @@ class ResultCase:
     date_start: date
     date_end: date
     max_stops: int = 1
-    min_offers: int = 3
+    min_offers: int = 5
+    min_page_results: int = 11
 
 
 CASES: tuple[ResultCase, ...] = (
@@ -60,16 +64,6 @@ CASES: tuple[ResultCase, ...] = (
         date(2027, 7, 15),
     ),
 )
-
-
-def _offer_key(offer) -> tuple[object, ...]:
-    return (
-        offer.airline_code,
-        offer.departure_time,
-        offer.arrival_time,
-        offer.total_price_twd,
-        offer.airline_tag,
-    )
 
 
 async def run_cases() -> int:
@@ -101,19 +95,25 @@ async def run_cases() -> int:
         )
         result = results[0]
         offers = result.offers
+        page = captured.get("page")
+        page_count = (
+            page.result_count if isinstance(page, GoogleFlightsPage) else None
+        )
         print(
             f"{case.name}: TPE->{case.destination} "
             f"{case.date_start}..{case.date_end} "
             f"max_stops={case.max_stops} -> status={result.status} "
-            f"offers={len(offers)}"
+            f"page_results={page_count} offers={len(offers)}"
         )
-        for offer in offers:
+        for offer in offers[:10]:
             print(
                 f"  {offer.airline_code} {offer.airline} "
                 f"tag={offer.airline_tag!r} NT${offer.total_price_twd} "
                 f"dep={offer.departure_time.strftime('%H:%M')} "
                 f"arr={offer.arrival_time.strftime('%H:%M')}"
             )
+        if len(offers) > 10:
+            print(f"  ... ({len(offers) - 10} more offers)")
         problems: list[str] = []
         if result.status != "ok":
             problems.append(
@@ -140,44 +140,42 @@ async def run_cases() -> int:
                 problems.append("offer source is not Google Flights")
             if any(offer.stops != case.max_stops for offer in offers):
                 problems.append("offer stops mismatch")
-            page = captured.get("page")
-            query = captured.get("query")
-            if isinstance(page, GoogleFlightsPage) and query is not None:
-                initial_parsed = parse_google_flights_page(
-                    GoogleFlightsPage(html=page.html)
-                )
-                initial_offers = provider._parse_offers(
-                    initial_parsed,
-                    criteria=criteria,
-                    departure_date=case.date_start,
-                    return_date=case.date_end,
-                    query=query,
-                    queried_at=NOW,
-                    max_stops=case.max_stops,
-                )
-                initial_keys = {_offer_key(offer) for offer in initial_offers}
-                full_keys = {_offer_key(offer) for offer in offers}
-                if len(initial_offers) >= len(offers):
+            if not isinstance(page, GoogleFlightsPage):
+                problems.append("no fetched page captured")
+            else:
+                if page_count is None:
+                    problems.append("no page result count captured")
+                elif page_count < case.min_page_results:
                     problems.append(
-                        "RPC results did not extend the initial HTML payload "
-                        f"(initial={len(initial_offers)}, full={len(offers)})"
+                        f"page_results={page_count} < "
+                        f"min_page_results={case.min_page_results} "
+                        "(load-more not completed?)"
                     )
-                if not initial_keys <= full_keys:
+                elif page_count < len(offers):
                     problems.append(
-                        "full results are missing initial HTML offers: "
-                        f"{sorted(initial_keys - full_keys)}"
+                        f"parsed offers={len(offers)} exceed page results="
+                        f"{page_count}"
                     )
+                if not page.rpc_responses:
+                    problems.append("no Google Flights RPC responses captured")
+                elif not any("wrb.fr" in body for body in page.rpc_responses):
+                    problems.append("captured RPC bodies contain no wrb.fr frames")
                 print(
-                    f"  initial-html offers={len(initial_offers)}, "
-                    f"full offers={len(offers)}, "
+                    f"  rpc responses={len(page.rpc_responses)} "
                     f"other-airline codes={sorted(other_codes)}"
                 )
-            else:
-                problems.append("no fetched page captured")
+            if offers:
+                cheapest = offers[0]
+                print(
+                    f"  cheapest: {cheapest.airline_code} {cheapest.airline} "
+                    f"NT${cheapest.total_price_twd} "
+                    f"{cheapest.departure_time.strftime('%H:%M')}->"
+                    f"{cheapest.arrival_time.strftime('%H:%M')}"
+                )
         if problems:
             failures += 1
             print("  FAILED assertions:", problems)
-        await asyncio.sleep(3.0)
+        await asyncio.sleep(4.0)
     print(f"\nlive-result-cases: {len(CASES) - failures}/{len(CASES)} passed")
     return 0 if failures == 0 else 1
 
