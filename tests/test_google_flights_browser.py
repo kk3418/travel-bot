@@ -489,6 +489,50 @@ class BrowserExecutableTests(unittest.TestCase):
                     find_chrome_executable(str(script)), str(script)
                 )
 
+    def test_playwright_path_cache_skips_none_and_reuses_success(self) -> None:
+        from travelbot.google_flights_browser import (
+            _PLAYWRIGHT_EXECUTABLE_CACHE,
+            _discover_playwright_executable_path,
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            script = Path(temp_dir) / "fake-chromium"
+            starts = [0]
+
+            class FakePlaywright:
+                chromium = types.SimpleNamespace(executable_path=str(script))
+
+            class FakeContextManager:
+                def __enter__(self):
+                    starts[0] += 1
+                    return FakePlaywright()
+
+                def __exit__(self, *args):
+                    return False
+
+            fake_module = types.ModuleType("playwright.sync_api")
+            fake_module.sync_playwright = lambda: FakeContextManager()
+            _PLAYWRIGHT_EXECUTABLE_CACHE.pop("", None)
+            try:
+                with patch.dict(sys.modules, {"playwright.sync_api": fake_module}):
+                    self.assertIsNone(_discover_playwright_executable_path(None))
+                    self.assertEqual(starts[0], 1)
+                    self.assertNotIn("", _PLAYWRIGHT_EXECUTABLE_CACHE)
+                    script.write_text("#!/bin/sh\nexit 0\n")
+                    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+                    self.assertEqual(
+                        _discover_playwright_executable_path(None),
+                        str(script),
+                    )
+                    self.assertEqual(starts[0], 2)
+                    self.assertEqual(
+                        _discover_playwright_executable_path(None),
+                        str(script),
+                    )
+                    self.assertEqual(starts[0], 2)
+            finally:
+                _PLAYWRIGHT_EXECUTABLE_CACHE.pop("", None)
+
 
 class WatchdogAndDeadlineTests(unittest.TestCase):
     def test_watchdog_kills_process_group_at_deadline(self) -> None:
@@ -640,6 +684,81 @@ class WatchdogAndDeadlineTests(unittest.TestCase):
                 elapsed = time.monotonic() - started
             self.assertIn("timed out", str(raised.exception))
             self.assertLess(elapsed, 1.0)
+            self.assertIn(signal.SIGKILL, signals)
+            self.assertFalse(profile.exists())
+
+    def test_raw_browser_session_watchdog_normal_return_after_deadline_is_timeout(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            profile = Path(temp_dir) / "profile"
+            profile.mkdir()
+            unblocked = threading.Event()
+            signals: list[int] = []
+
+            class FakeProcess:
+                pid = 999998
+
+                def poll(self):
+                    return None
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def kill(self):
+                    unblocked.set()
+
+            class FakeBrowser:
+                def close(self) -> None:
+                    pass
+
+            fake_browser = FakeBrowser()
+
+            class FakePlaywright:
+                chromium = types.SimpleNamespace(
+                    connect_over_cdp=lambda ws_url, timeout: fake_browser
+                )
+
+            class FakeContextManager:
+                def __enter__(self):
+                    return FakePlaywright()
+
+                def __exit__(self, *args):
+                    return False
+
+            fake_module = types.ModuleType("playwright.sync_api")
+            fake_module.sync_playwright = lambda: FakeContextManager()
+
+            def killpg(pid: int, sig: int) -> None:
+                signals.append(sig)
+                if sig == signal.SIGKILL:
+                    unblocked.set()
+
+            with patch(
+                "travelbot.google_flights_browser.tempfile.mkdtemp",
+                return_value=str(profile),
+            ), patch(
+                "travelbot.google_flights_browser.subprocess.Popen",
+                return_value=FakeProcess(),
+            ), patch(
+                "travelbot.google_flights_browser._wait_for_devtools",
+                return_value="ws://fake",
+            ), patch(
+                "travelbot.google_flights_browser._free_port",
+                return_value=12346,
+            ), patch.dict(sys.modules, {"playwright.sync_api": fake_module}), patch(
+                "travelbot.google_flights_browser.os.killpg",
+                side_effect=killpg,
+            ):
+                with self.assertRaises(GoogleFlightsBrowserError) as raised:
+                    with _raw_browser_session(
+                        "/fake/chrome", deadline=time.monotonic() + 0.05
+                    ) as browser:
+                        self.assertIs(browser, fake_browser)
+                        self.assertTrue(unblocked.wait(2.0))
+                # Body returned normally after watchdog fired; session must
+                # still surface a readable timeout error and clean up.
+            self.assertIn("timed out", str(raised.exception))
             self.assertIn(signal.SIGKILL, signals)
             self.assertFalse(profile.exists())
 
