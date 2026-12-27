@@ -38,6 +38,9 @@ class UserNotifySettings:
     enabled: bool = False
     daily_time: str | None = None
     start_date: date | None = None
+    # Number of cheapest offers delivered by daily push; 5 is the default
+    # for new users and legacy rows.
+    result_limit: int = 5
 
 
 @dataclass(frozen=True)

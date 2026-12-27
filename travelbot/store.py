@@ -16,7 +16,13 @@ from .codes import (
     DATE_PATTERN as _DATE_PATTERN,
     NOTIFY_TIME_PATTERN,
 )
-from .criteria import MAX_STOPS_VALUES, normalize_airlines
+from .criteria import (
+    DEFAULT_PUSH_RESULT_LIMIT,
+    MAX_STOPS_VALUES,
+    PUSH_RESULT_LIMIT_VALUES,
+    normalize_airlines,
+    normalize_push_result_limit,
+)
 from .models import UserNotifySettings, UserSearchSettings
 
 logger = logging.getLogger(__name__)
@@ -49,6 +55,7 @@ _KNOWN_TABLES = (
     "user_airline_settings",
     "user_notify_settings",
     "user_daily_push_state",
+    "user_push_settings",
     "line_web_short_tokens",
     "line_web_long_tokens",
 )
@@ -102,6 +109,11 @@ CREATE TABLE IF NOT EXISTS user_notify_settings (
     enabled INTEGER NOT NULL DEFAULT 0,
     daily_time TEXT,
     start_date TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_push_settings (
+    user_id TEXT PRIMARY KEY,
+    result_limit INTEGER NOT NULL DEFAULT 5,
     updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS user_daily_push_state (
@@ -566,6 +578,7 @@ class NotificationStore:
         notify_start_date: date | None,
         now: datetime,
         max_stops: int | None = None,
+        result_limit: int = DEFAULT_PUSH_RESULT_LIMIT,
     ) -> None:
         """Persist every settings-page field in one SQLite transaction.
 
@@ -585,6 +598,7 @@ class NotificationStore:
             raise ValueError("date_start must not be after date_end.")
         normalized_airlines = _normalize_stored_airlines(airlines)
         normalized_max_stops = _normalize_stored_max_stops(max_stops)
+        normalized_result_limit = normalize_push_result_limit(result_limit)
         if not isinstance(notify_enabled, bool):
             raise ValueError("notify_enabled must be a boolean.")
         if notify_enabled:
@@ -665,6 +679,17 @@ class NotificationStore:
                         "DELETE FROM user_notify_settings WHERE user_id = ?",
                         (user_id,),
                     )
+                self._connection.execute(
+                    """
+                    INSERT INTO user_push_settings(
+                        user_id, result_limit, updated_at
+                    ) VALUES (?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        result_limit = excluded.result_limit,
+                        updated_at = excluded.updated_at
+                    """,
+                    (user_id, normalized_result_limit, now.isoformat()),
+                )
                 txn.commit()
 
     def get_notify_setting(self, user_id: str) -> UserNotifySettings:
@@ -677,8 +702,19 @@ class NotificationStore:
                 """,
                 (user_id,),
             ).fetchone()
+            push_row = self._connection.execute(
+                "SELECT result_limit FROM user_push_settings WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        result_limit = (
+            _parse_stored_push_result_limit(
+                user_id, push_row["result_limit"]
+            )
+            if push_row is not None
+            else DEFAULT_PUSH_RESULT_LIMIT
+        )
         if row is None:
-            return UserNotifySettings()
+            return UserNotifySettings(result_limit=result_limit)
         raw_enabled = row["enabled"]
         try:
             enabled = int(raw_enabled)
@@ -688,9 +724,9 @@ class NotificationStore:
                 mask_user_id(user_id),
                 raw_enabled,
             )
-            return UserNotifySettings()
+            return UserNotifySettings(result_limit=result_limit)
         if enabled != 1:
-            return UserNotifySettings()
+            return UserNotifySettings(result_limit=result_limit)
         raw_time = row["daily_time"]
         raw_start = row["start_date"]
         if (
@@ -705,7 +741,7 @@ class NotificationStore:
                 raw_time,
                 raw_start,
             )
-            return UserNotifySettings()
+            return UserNotifySettings(result_limit=result_limit)
         try:
             start_date = date.fromisoformat(raw_start)
         except ValueError:
@@ -715,11 +751,12 @@ class NotificationStore:
                 raw_time,
                 raw_start,
             )
-            return UserNotifySettings()
+            return UserNotifySettings(result_limit=result_limit)
         return UserNotifySettings(
             enabled=True,
             daily_time=raw_time,
             start_date=start_date,
+            result_limit=result_limit,
         )
 
     def claim_due_notify_users(
@@ -1110,6 +1147,22 @@ def _parse_stored_max_stops(user_id: str, raw: object) -> int | None:
             raw,
         )
         return None
+    return raw
+
+
+def _parse_stored_push_result_limit(user_id: str, raw: object) -> int:
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, int)
+        or raw not in PUSH_RESULT_LIMIT_VALUES
+    ):
+        logger.warning(
+            "Ignoring invalid stored push result_limit for %s: %r; using %s.",
+            mask_user_id(user_id),
+            raw,
+            DEFAULT_PUSH_RESULT_LIMIT,
+        )
+        return DEFAULT_PUSH_RESULT_LIMIT
     return raw
 
 

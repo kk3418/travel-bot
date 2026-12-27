@@ -13,6 +13,7 @@ from travelbot.criteria import (
     normalize_airlines,
     normalize_destination,
     normalize_max_stops,
+    normalize_push_result_limit,
     normalize_stored_overrides,
     parse_airlines_value,
     parse_date_value,
@@ -405,6 +406,17 @@ class RecoveryCriteriaTests(unittest.TestCase):
         )
         self.assertEqual(invalid.date_start, date(2026, 12, 22))
         self.assertEqual(invalid.date_end, date(2026, 12, 29))
+
+
+class PushResultLimitTests(unittest.TestCase):
+    def test_AC2_AC5_normalize_push_result_limit(self) -> None:
+        for value in (5, 10, 15, 20, 25):
+            self.assertEqual(normalize_push_result_limit(value), value)
+        for value in (0, 1, 26, -5, True, False, 5.0, "5", None, [], {}):
+            with self.subTest(value=value):
+                with self.assertRaises(SearchValidationError) as raised:
+                    normalize_push_result_limit(value)
+                self.assertEqual(raised.exception.field, "result_limit")
 
 
 class MaxStopsTests(unittest.TestCase):

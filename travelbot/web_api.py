@@ -14,10 +14,12 @@ from .bot.base import LINE_CHANNEL, TELEGRAM_CHANNEL, Recipient
 from .codes import NOTIFY_TIME_PATTERN
 from .config import Settings
 from .criteria import (
+    DEFAULT_PUSH_RESULT_LIMIT,
     SearchValidationError,
     normalize_airlines,
     normalize_destination,
     normalize_max_stops,
+    normalize_push_result_limit,
     parse_date_value,
     resolve_criteria,
 )
@@ -151,6 +153,15 @@ def register_line_web_routes(
             enabled = raw_notify.get("enabled")
             if not isinstance(enabled, bool):
                 return _invalid_field("enabled", "推播開關格式錯誤。")
+            if "result_limit" in raw_notify:
+                try:
+                    result_limit = normalize_push_result_limit(
+                        raw_notify["result_limit"]
+                    )
+                except SearchValidationError as error:
+                    return _invalid_field("result_limit", str(error))
+            else:
+                result_limit = DEFAULT_PUSH_RESULT_LIMIT
             current = service.now()
             today = current.date()
             time_value: str | None = None
@@ -185,6 +196,7 @@ def register_line_web_routes(
                 notify_start_date=start_date,
                 now=current,
                 max_stops=max_stops,
+                result_limit=result_limit,
             )
             return _json(_settings_payload(recipient, service, store))
         except ValueError as error:
@@ -308,6 +320,7 @@ def _settings_payload(
             "time": notify_setting.daily_time
             if notify_setting.enabled
             else None,
+            "result_limit": notify_setting.result_limit,
         },
         "today": today.isoformat(),
         "date_bounds": {

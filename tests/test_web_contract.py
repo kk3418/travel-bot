@@ -1,7 +1,7 @@
 """JS↔Python contract tests for knowledge mirrored in the settings web app.
 
 The web app keeps a client-side mirror of server-side rules: the
-airport/airline/date/HH:MM validation patterns, the 20-offer display cap,
+airport/airline/date/HH:MM validation patterns, the 25-offer display cap,
 the transfer tag text and the duration formatter. Each rule now has one
 Python single source (travelbot.codes, bot.compose, bot.texts); these
 tests evaluate the JS mirror with Node and lock behavioral equivalence on
@@ -20,6 +20,10 @@ from pathlib import Path
 
 from travelbot.bot.compose import MAX_COMPOSED_OFFERS, _format_duration
 from travelbot.bot.texts import CODESHARE_COMPACT_TAG_TEXT, transfer_tag_text
+from travelbot.criteria import (
+    DEFAULT_PUSH_RESULT_LIMIT,
+    PUSH_RESULT_LIMIT_VALUES,
+)
 from travelbot.codes import (
     AIRLINE_PATTERN,
     AIRPORT_PATTERN,
@@ -77,6 +81,18 @@ assert.strictEqual(L.isValidMaxStops("0"), true, "max stops 0");
 assert.strictEqual(L.isValidMaxStops("1"), true, "max stops 1");
 assert.strictEqual(L.isValidMaxStops("2"), true, "max stops 2");
 assert.strictEqual(L.isValidMaxStops("3"), false, "max stops 3");
+assert.strictEqual(L.DEFAULT_PUSH_RESULT_LIMIT, expected.defaultPushResultLimit,
+  "default push result limit mirror");
+assert.deepStrictEqual(Array.from(L.PUSH_RESULT_LIMIT_VALUES), expected.pushResultLimits,
+  "push result limit values mirror");
+for (const value of expected.pushResultLimits) {
+  assert.strictEqual(L.isValidPushResultLimit(value), true,
+    `valid push result limit ${value}`);
+}
+for (const value of ["", "0", "1", "30", "abc"]) {
+  assert.strictEqual(L.isValidPushResultLimit(value), false,
+    `invalid push result limit ${value}`);
+}
 assert.strictEqual(L.CODESHARE_COMPACT_TAG_TEXT, expected.codeshareCompactTag,
   "codeshare compact tag mirror");
 assert.strictEqual(
@@ -115,6 +131,8 @@ class WebContractTests(unittest.TestCase):
             self.skipTest("node is required for JS contract tests")
         expectations = {
             "maxOffers": MAX_COMPOSED_OFFERS,
+            "defaultPushResultLimit": str(DEFAULT_PUSH_RESULT_LIMIT),
+            "pushResultLimits": [str(value) for value in PUSH_RESULT_LIMIT_VALUES],
             "transferTags": {
                 str(stops): transfer_tag_text(stops)
                 for stops in (-1, 0, 1, 2, 3)

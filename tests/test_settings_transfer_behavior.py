@@ -608,6 +608,68 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider2.calls, [(1, "FUK")])
 
 
+    async def test_AC2_AC5_result_limit_default_validation_and_restart(
+        self,
+    ) -> None:
+        provider = ScenarioProvider(direct_prices=(15980,))
+        app, client = await self._launch(provider=provider)
+        token = await self._long_token(app, client)
+        auth = {"Authorization": f"Bearer {token}"}
+        current = (
+            await client.get("/api/line-web/settings", headers=auth)
+        ).json()
+        self.assertEqual(current["notify"]["result_limit"], 5)
+        body = {
+            "destination": current["destination"],
+            "date_start": current["date_start"],
+            "date_end": current["date_end"],
+            "airlines": None,
+            "notify": {
+                "enabled": False,
+                "result_limit": 25,
+            },
+        }
+        applied = await client.put(
+            "/api/line-web/settings", headers=auth, json=body
+        )
+        self.assertEqual(applied.status_code, 200, applied.text)
+        self.assertEqual(applied.json()["notify"]["result_limit"], 25)
+        invalid = await client.put(
+            "/api/line-web/settings",
+            headers=auth,
+            json={**body, "notify": {"enabled": False, "result_limit": 7}},
+        )
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(invalid.json()["field"], "result_limit")
+        self.assertEqual(
+            app.state.store.get_notify_setting("line:U-a").result_limit, 25
+        )
+        old_client = await client.put(
+            "/api/line-web/settings",
+            headers=auth,
+            json={**body, "notify": {"enabled": False}},
+        )
+        self.assertEqual(old_client.status_code, 200)
+        self.assertEqual(old_client.json()["notify"]["result_limit"], 5)
+        await client.put(
+            "/api/line-web/settings",
+            headers=auth,
+            json=body,
+        )
+
+        old_client_conn, server, task = self.servers.pop()
+        await old_client_conn.aclose()
+        server.should_exit = True
+        await task
+        provider2 = ScenarioProvider(direct_prices=(15980,))
+        _app2, client2 = await self._launch(provider=provider2)
+        reloaded = await client2.get(
+            "/api/line-web/settings", headers=auth
+        )
+        self.assertEqual(reloaded.status_code, 200)
+        self.assertEqual(reloaded.json()["notify"]["result_limit"], 25)
+
+
 class LiveSmokeAssertionTests(unittest.TestCase):
     def test_accepts_single_attempt_unrestricted_sequences(self) -> None:
         validate_query_live_attempts(

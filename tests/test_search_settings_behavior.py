@@ -213,7 +213,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         unchanged = await client.get("/api/line-web/settings", headers=auth)
         self.assertEqual(unchanged.json()["destination"], "FUK")
         self.assertEqual(
-            unchanged.json()["notify"], {"enabled": False, "time": None}
+            unchanged.json()["notify"], {"enabled": False, "time": None, "result_limit": 5}
         )
 
         applied = await client.put(
@@ -231,7 +231,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(applied.json()["destination"], "KIX")
         self.assertEqual(applied.json()["airlines"], ["BR", "CI"])
         self.assertEqual(
-            applied.json()["notify"], {"enabled": True, "time": "10:30"}
+            applied.json()["notify"], {"enabled": True, "time": "10:30", "result_limit": 5}
         )
 
         # Telegram user shares the same page API with a telegram:<chat id> token.
@@ -317,7 +317,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["date_start"], "2027-02-08")
         self.assertEqual(data["date_end"], "2027-02-14")
         self.assertEqual(data["airlines"], ["BR", "CI"])
-        self.assertEqual(data["notify"], {"enabled": True, "time": "10:30"})
+        self.assertEqual(data["notify"], {"enabled": True, "time": "10:30", "result_limit": 5})
         self.assertEqual(
             app2.state.store.get_notify_setting("line:U-a").start_date,
             NOW.date(),
@@ -452,7 +452,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(applied.json()["destination"], "KIX")
         self.assertEqual(applied.json()["airlines"], ["BR", "JL"])
         self.assertEqual(
-            applied.json()["notify"], {"enabled": False, "time": None}
+            applied.json()["notify"], {"enabled": False, "time": None, "result_limit": 5}
         )
         self.assertNotIn(("line", "777"), store.list_recipients())
 

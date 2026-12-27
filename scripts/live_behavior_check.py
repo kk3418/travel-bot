@@ -8,8 +8,8 @@ Flights endpoint. Run it from the repo root after installing dependencies:
 
 It creates a temp config and SQLite database, runs one daily search for the
 dynamic default single round-trip date pair (tomorrow departure, +7 days
-return), checks the recorded LINE payloads (up to 4 messages of up to 5
-offers each, max 20 offers) for two registered users (seeded through the
+return), checks the recorded LINE payloads (daily push uses the default
+result limit 5: 1 message of up to 5 offers) for two registered users (seeded through the
 one-time legacy env import), and verifies the same-day cache without sending a
 real LINE message. The query-endpoint check serves GET /explore-flights-price
 over a real HTTP socket with the real provider.
@@ -223,13 +223,13 @@ async def run_daily_live() -> bool:
     assert set(pushes_by_user) == {"U-a", "U-b"}
     assert pushes_by_user["U-a"] == pushes_by_user["U-b"]
     messages = pushes_by_user["U-a"]
-    assert 1 <= len(messages) <= 4
+    assert len(messages) == 1
     all_offers = []
     for message in messages:
         assert isinstance(message, CarouselMessage)
         assert 1 <= len(message.offers) <= 5
         all_offers.extend(message.offers)
-    assert 1 <= len(all_offers) <= 20
+    assert 1 <= len(all_offers) <= 5
     assert {
         (offer.departure_date, offer.return_date) for offer in all_offers
     } == {(default_start, default_end)}
@@ -303,7 +303,7 @@ async def run_immediate_live() -> bool:
     ]
     assert delivered, "immediate query did not push a result"
     assert all("TPE ⇄ FUK" in message_text(message) for message in delivered)
-    assert 1 <= len(delivered) <= 4
+    assert 1 <= len(delivered) <= 5
     assert second.status == "results"
     assert third.status == "results"
     assert fourth.status == "results"
@@ -559,7 +559,7 @@ async def run_query_live() -> bool:
         assert first.json() == second.json(), "same-day cache should be identical"
     assert line.replies == [] and line.pushes == []
     offers = payload["offers"]
-    assert len(offers) <= 20
+    assert len(offers) <= 25
     default_start, default_end = default_date_range(NOW.date())
     for offer in offers:
         assert offer["departure_date"] == default_start.isoformat()
