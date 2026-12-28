@@ -915,7 +915,7 @@ class BrowserFetchFunctionTests(unittest.TestCase):
             ), patch(
                 "travelbot.google_flights_browser.subprocess.Popen",
                 return_value=FakeProcess(),
-            ), patch(
+            ) as popen_mock, patch(
                 "travelbot.google_flights_browser._wait_for_devtools",
                 side_effect=TimeoutError("not ready"),
             ), patch(
@@ -929,6 +929,9 @@ class BrowserFetchFunctionTests(unittest.TestCase):
             self.assertIn("timed out", str(raised.exception))
             self.assertFalse(profile.exists())
             killpg.assert_called()
+            launch_args = popen_mock.call_args.args[0]
+            self.assertIn("--use-mock-keychain", launch_args)
+            self.assertIn("--headless=new", launch_args)
 
 
 class OfflineSigningTests(unittest.TestCase):

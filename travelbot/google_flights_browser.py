@@ -343,6 +343,7 @@ def _raw_browser_session(
                     "--no-default-browser-check",
                     "--disable-gpu",
                     "--disable-extensions",
+                    "--use-mock-keychain",
                     "--lang=zh-TW",
                     "--window-size=1280,2400",
                     "about:blank",

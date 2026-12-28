@@ -14,7 +14,7 @@ cp .env.example .env
 ```
 
 - Linux 若缺系統共享函式庫，可改執行 `.venv/bin/python -m playwright install --with-deps chromium`。
-- 純 HTTP 簽章路徑需要短命 raw headless 瀏覽器 subprocess 離線執行 Google 頁面的 `ridgeslice` challenge VM（不載入 Google 完整搜尋頁）；簽章失敗或被拒（HTTP 200 `ErrorResponse` code 13）時先刷新簽章重試純 HTTP 一次，仍失敗才以 Playwright 全頁 fallback（Playwright `connect_over_cdp` 控制 raw 啟動的瀏覽器，避免 `playwright.chromium.launch` 預設 headless-shell 的 automation 指紋）。`TRAVEL_BOT_CHROME_PATH` 若未設定或無效，會優先使用 Playwright `chromium.executable_path`，再 fallback 系統 Chrome／Chromium。
+- 純 HTTP 簽章路徑需要短命 raw headless 瀏覽器 subprocess 離線執行 Google 頁面的 `ridgeslice` challenge VM（不載入 Google 完整搜尋頁；啟動參數含 `--use-mock-keychain`，避免 macOS 每次啟動都讀取 Keychain／Chrome Safe Storage）；簽章失敗或被拒（HTTP 200 `ErrorResponse` code 13）時先刷新簽章重試純 HTTP 一次，仍失敗才以 Playwright 全頁 fallback（Playwright `connect_over_cdp` 控制 raw 啟動的瀏覽器，避免 `playwright.chromium.launch` 預設 headless-shell 的 automation 指紋）。`TRAVEL_BOT_CHROME_PATH` 若未設定或無效，會優先使用 Playwright `chromium.executable_path`，再 fallback 系統 Chrome／Chromium。
 
 - `config.json` 使用 `config.example.json` 的欄位格式；不受支援的欄位會造成啟動失敗（見 `configuration.md`）。
 - `.env` 的 `PUBLIC_BASE_URL` 為必填：合法 `https://` 根網址（例如 ngrok reserved domain），缺少或非法時啟動失敗；修改 `.env` 後重新啟動服務。
