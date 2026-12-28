@@ -24,8 +24,8 @@ from typing import Any, Callable, Iterable
 
 from .google_flights_query import GoogleFlightsQuery
 
-DEFAULT_SESSION_TTL_SECONDS = 300.0
-DEFAULT_SIGNATURE_TTL_SECONDS = 300.0
+DEFAULT_SESSION_TTL_SECONDS = 600.0
+DEFAULT_SIGNATURE_TTL_SECONDS = 600.0
 WIZ_GLOBAL_DATA_MARKER = "window.WIZ_global_data"
 DEFAULT_HTTP_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "

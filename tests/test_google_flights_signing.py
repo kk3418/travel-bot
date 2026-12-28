@@ -349,6 +349,20 @@ class SignerCacheTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 2)
         self.assertTrue(headers["initial"].startswith("sig-"))
 
+    def test_default_ttl_keeps_session_for_ten_minutes(self) -> None:
+        signer = GoogleFlightsSigner(
+            sign_func=lambda *args: [],
+            clock=self.clock,
+        )
+        session = parse_page_session(
+            make_search_html(), ds_token="tok", fetched_at=self.now
+        )
+        signer.store_session(session)
+        self.now += 600.0
+        self.assertIs(signer.get_session(), session)
+        self.now += 0.1
+        self.assertIsNone(signer.get_session())
+
     def test_signer_wraps_failures_and_validates_results(self) -> None:
         session = parse_page_session(make_search_html(), ds_token="tok")
 

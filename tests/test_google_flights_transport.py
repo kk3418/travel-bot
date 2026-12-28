@@ -957,9 +957,9 @@ class TransportTests(unittest.TestCase):
             + self._search_responses(f_sid="222", include_get=True),
             clock=clock,
         )
-        transport.fetch(self.query, timeout_seconds=400.0)
-        now[0] += 301.0
-        transport.fetch(self.query, timeout_seconds=400.0)
+        transport.fetch(self.query, timeout_seconds=700.0)
+        now[0] += 601.0
+        transport.fetch(self.query, timeout_seconds=700.0)
         self.assertEqual(len(client.gets), 2)
         self.assertEqual(len(signer.calls), 2)
         self.assertEqual(fallback_calls, [])
