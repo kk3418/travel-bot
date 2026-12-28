@@ -45,16 +45,21 @@ def _translate_browser_error(error: Exception) -> SkyscannerBrowserError:
     if isinstance(error, SkyscannerBrowserError):
         return error
     text = str(error).strip() or type(error).__name__
-    lowered = text.lower()
+    lowered = text.casefold()
     if "timed out" in lowered or "timeout" in lowered or "逾時" in text:
         return SkyscannerBrowserError("Skyscanner 瀏覽器 fallback 逾時。")
-    if "executable doesn't exist" in lowered or "找不到可用的 chromium" in text:
+    if (
+        "executable doesn't exist" in lowered
+        or "找不到可用的 chromium" in lowered
+        or "找不到可用的瀏覽器執行檔" in text
+        or "chromium 執行檔" in lowered
+    ):
         return SkyscannerBrowserError(
             "找不到可用的 Chromium 執行檔；請執行 "
             "`python -m playwright install chromium` 或設定 "
             "TRAVEL_BOT_CHROME_PATH。"
         )
-    if "找不到 playwright 套件" in text:
+    if "找不到 playwright 套件" in lowered or "playwright 套件" in lowered:
         return SkyscannerBrowserError(
             "找不到 Playwright 套件；請執行 `pip install -e .` 後再執行 "
             "`python -m playwright install chromium`。"
@@ -68,7 +73,6 @@ class _ResponseCollector:
 
     def __init__(self) -> None:
         self.complete_payload: dict[str, Any] | None = None
-        self.last_payload: dict[str, Any] | None = None
         self.blocked = False
         self.failure: str | None = None
 
@@ -118,7 +122,6 @@ class _ResponseCollector:
             if self._is_blocked_payload(payload):
                 self.blocked = True
                 return
-            self.last_payload = payload
             context = payload.get("context")
             itineraries = payload.get("itineraries")
             if (

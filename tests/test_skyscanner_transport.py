@@ -277,6 +277,66 @@ class SkyscannerTransportTests(unittest.TestCase):
             transport.fetch(QUERY, timeout_seconds=30.0, state=state)
         self.assertEqual(len(fallback_calls), 1)
 
+    def test_AC3_blocked_refreshes_once_then_succeeds_over_http_without_fallback(self) -> None:
+        page_count = 0
+        post_count = 0
+
+        def handler(method, url, kwargs):
+            nonlocal page_count, post_count
+            if method == "GET" and "/transport/flights/" in url:
+                page_count += 1
+                return FakeResponse(text=make_search_html(), url=url)
+            if method == "POST":
+                post_count += 1
+                if post_count == 1:
+                    return FakeResponse(
+                        status_code=403,
+                        payload={
+                            "reason": "blocked",
+                            "redirect_to": "/sttc/px/captcha-v2/index.html",
+                        },
+                    )
+                return FakeResponse(payload=make_complete())
+            raise AssertionError((method, url))
+
+        client = FakeClient(handler)
+        fallback_calls = []
+        state = _SearchFetchState()
+        transport = self.make_transport(
+            client,
+            fallback=lambda q, t: fallback_calls.append(q)
+            or SkyscannerPage(payload=make_complete()),
+        )
+        page = transport.fetch(QUERY, timeout_seconds=30.0, state=state)
+        self.assertEqual(page.payload["context"]["status"], "complete")
+        self.assertEqual(page_count, 2)
+        self.assertEqual(post_count, 2)
+        self.assertEqual(fallback_calls, [])
+        self.assertFalse(state.fallback_attempted)
+        self.assertEqual(client.cookies.clear_calls, 1)
+
+    def test_AC3_non_200_challenge_page_is_treated_as_blocked(self) -> None:
+        challenge_html = (
+            "<html><body>Are you a person or a robot? "
+            "/sttc/px/captcha-v2/index.html?uuid=SECRET-UUID</body></html>"
+        )
+        client = FakeClient(
+            lambda method, url, kwargs: FakeResponse(
+                status_code=503, text=challenge_html, url=url
+            )
+        )
+        fallback_calls = []
+
+        def fallback(query, timeout):
+            fallback_calls.append(query)
+            return SkyscannerPage(payload=make_complete())
+
+        transport = self.make_transport(client, fallback=fallback)
+        page = transport.fetch(QUERY, timeout_seconds=30.0)
+        self.assertEqual(page.payload["context"]["status"], "complete")
+        self.assertEqual(len(fallback_calls), 1)
+        self.assertEqual(len([c for c in client.calls if c[0] == "GET"]), 2)
+
     def test_AC3_blocked_search_page_and_fallback_failure_is_readable_without_secrets(self) -> None:
         challenge_html = (
             "<html><body>Are you a person or a robot? "
@@ -298,7 +358,12 @@ class SkyscannerTransportTests(unittest.TestCase):
         self.assertIn("Skyscanner", message)
         self.assertNotIn("Google Flights", message)
         self.assertNotIn("SECRET-UUID", message)
-        self.assertNotIn("SECRET-UUID", "\n".join(logs.output))
+        log_text = "\n".join(logs.output)
+        self.assertNotIn("SECRET-UUID", log_text)
+        self.assertIn(
+            "Skyscanner transport=playwright_fallback status=error reason=captcha",
+            log_text,
+        )
         self.assertEqual(len([c for c in client.calls if c[0] == "GET"]), 2)
 
     def test_AC8_non_blocked_errors_retryable_no_fallback_no_invalidation(self) -> None:

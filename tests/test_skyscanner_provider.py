@@ -231,6 +231,11 @@ class SkyscannerParserTests(unittest.TestCase):
             lambda i: i["legs"][0]["segments"][0].update(marketingCarrier=None),
             lambda i: i["legs"][0]["segments"][0].update(marketingCarrier={"displayCode": "!"}),
             lambda i: i["legs"][0]["segments"][0].update(operatingCarrier={"displayCode": "!"}),
+            lambda i: (
+                i["legs"][0]["origin"].pop("displayCode", None),
+                i["legs"][0]["origin"].pop("id", None),
+                i["legs"][0]["origin"].update(flightPlaceId="TPE"),
+            ),
         ):
             item = copy.deepcopy(base)
             mutation(item)
@@ -276,7 +281,6 @@ class SkyscannerProviderTests(unittest.IsolatedAsyncioTestCase):
         calls = []
         provider = SkyscannerProvider(
             fetch_page=lambda query: (calls.append(query), SkyscannerPage(payload=load_fixture()))[1],
-            request_interval_seconds=0,
             retry_delay_seconds=0,
         )
         results = await provider.search(CRITERIA, now=QUERIED_AT, max_stops=0)
@@ -290,7 +294,6 @@ class SkyscannerProviderTests(unittest.IsolatedAsyncioTestCase):
             fetch_page=lambda query: SkyscannerPage(
                 payload={"context": {"status": "complete"}, "itineraries": {"results": []}}
             ),
-            request_interval_seconds=0,
             retry_delay_seconds=0,
         )
         empty = await empty_provider.search(CRITERIA, now=QUERIED_AT)
@@ -309,7 +312,6 @@ class SkyscannerProviderTests(unittest.IsolatedAsyncioTestCase):
         provider = SkyscannerProvider(
             fetch_page=flaky,
             retry_delay_seconds=0,
-            request_interval_seconds=0,
             max_attempts=2,
             jitter_factor=lambda: 1.0,
         )
@@ -324,14 +326,20 @@ class SkyscannerProviderTests(unittest.IsolatedAsyncioTestCase):
                 SkyscannerSourceError("permanent error")
             ),
             retry_delay_seconds=0,
-            request_interval_seconds=0,
             max_attempts=2,
             jitter_factor=lambda: 1.0,
         )
-        result = await failing.search(CRITERIA, now=QUERIED_AT)
+        with self.assertLogs("travelbot.skyscanner_provider", level="WARNING") as logs:
+            result = await failing.search(CRITERIA, now=QUERIED_AT)
         self.assertEqual(result[0].status, "error")
         self.assertEqual(result[0].error_message, "permanent error")
         self.assertEqual(result[0].offers, ())
+        self.assertTrue(
+            any(
+                "Skyscanner search TPE->FUK failed reason=request_failed" in line
+                for line in logs.output
+            )
+        )
 
     async def test_AC1_AC3_fallback_attempted_stops_further_attempts(self) -> None:
         class FallbackFailedTransport:
@@ -352,7 +360,6 @@ class SkyscannerProviderTests(unittest.IsolatedAsyncioTestCase):
         provider = SkyscannerProvider(
             transport=transport,
             retry_delay_seconds=0,
-            request_interval_seconds=0,
             max_attempts=3,
         )
         result = await provider.search(CRITERIA, now=QUERIED_AT)

@@ -14,6 +14,7 @@ import asyncio
 import logging
 import math
 import random
+import re
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, time as datetime_time
@@ -33,6 +34,7 @@ SOURCE = SOURCE_LABELS[SOURCE_SKYSCANNER]
 QUERY_LOCALE = "zh-TW"
 QUERY_CURRENCY = "TWD"
 QUERY_MARKET = "TW"
+_HTTP_STATUS_PATTERN = re.compile(r"HTTP (\d{3})")
 
 
 class SkyscannerSourceError(RuntimeError):
@@ -110,7 +112,6 @@ class SkyscannerPage:
     """A complete radar payload (create or final poll)."""
 
     payload: dict[str, Any] | None = None
-    no_results: bool = False
 
 
 @dataclass
@@ -137,7 +138,7 @@ def build_query(
 def _airport_code(node: Any) -> str | None:
     if not isinstance(node, dict):
         return None
-    for key in ("displayCode", "id", "flightPlaceId"):
+    for key in ("displayCode", "id"):
         raw = node.get(key)
         if isinstance(raw, str) and raw.strip():
             code = raw.strip().upper()
@@ -488,6 +489,29 @@ def parse_skyscanner_offers(
     return tuple(offers)
 
 
+def _safe_failure_reason(error: Exception | None) -> str:
+    if error is None:
+        return "unknown"
+    text = str(error)
+    lowered = text.casefold()
+    if isinstance(error, TimeoutError) or "逾時" in text or "timeout" in lowered:
+        return "timeout"
+    if "captcha" in lowered or "反爬" in text:
+        return "captcha"
+    if "fallback" in lowered:
+        return "fallback_failed"
+    match = _HTTP_STATUS_PATTERN.search(text)
+    if match:
+        return f"http_{match.group(1)}"
+    if "malformed" in lowered or "missing" in lowered or "unexpected shape" in lowered:
+        return "malformed"
+    if "did not report a complete" in lowered or "unknown search status" in lowered:
+        return "incomplete"
+    if "did not match" in lowered:
+        return "route_mismatch"
+    return "request_failed"
+
+
 def _default_browser_fetch(
     query: SkyscannerQuery, timeout_seconds: float
 ) -> SkyscannerPage:
@@ -505,7 +529,6 @@ class SkyscannerProvider:
         fetch_page: Callable[[SkyscannerQuery], SkyscannerPage] | None = None,
         parse_page: Callable[..., tuple[FlightOffer, ...]] | None = None,
         transport: Any | None = None,
-        request_interval_seconds: float = 1.5,
         retry_delay_seconds: float = 2.0,
         per_request_timeout_seconds: float = 45.0,
         max_attempts: int = 2,
@@ -513,7 +536,6 @@ class SkyscannerProvider:
     ) -> None:
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1.")
-        self._request_interval_seconds = max(0.0, request_interval_seconds)
         self._retry_delay_seconds = max(0.0, retry_delay_seconds)
         self._per_request_timeout_seconds = per_request_timeout_seconds
         self._max_attempts = max_attempts
@@ -627,6 +649,11 @@ class SkyscannerProvider:
             except Exception as error:  # noqa: BLE001 - classify then retry
                 last_error = error
             if fetch_state.fallback_attempted:
+                logger.warning(
+                    "Skyscanner search %s->%s failed reason=fallback_failed",
+                    criteria.origin,
+                    criteria.destination,
+                )
                 break
             if attempt + 1 < self._max_attempts:
                 remaining_after = overall_deadline - time.monotonic()
@@ -640,12 +667,12 @@ class SkyscannerProvider:
                 if delay >= remaining_after:
                     break
                 logger.warning(
-                    "Skyscanner attempt %s/%s failed for %s on %s: %s",
+                    "Skyscanner attempt %s/%s failed for %s on %s: reason=%s",
                     attempt + 1,
                     self._max_attempts,
                     criteria.origin,
                     departure_date,
-                    last_error,
+                    _safe_failure_reason(last_error),
                 )
                 if delay > 0:
                     await asyncio.sleep(delay)
@@ -657,6 +684,13 @@ class SkyscannerProvider:
                 type(last_error).__name__
                 if last_error is not None
                 else "unknown error"
+            )
+        if not fetch_state.fallback_attempted:
+            logger.warning(
+                "Skyscanner search %s->%s failed reason=%s",
+                criteria.origin,
+                criteria.destination,
+                _safe_failure_reason(last_error),
             )
         return DateSearchResult(
             departure_date=departure_date,

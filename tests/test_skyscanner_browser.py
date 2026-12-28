@@ -217,7 +217,6 @@ class ResponseCollectorTests(unittest.TestCase):
             )
         )
         self.assertIsNone(collector.complete_payload)
-        self.assertEqual(collector.last_payload["context"]["status"], "complete")
 
 
 class SkyscannerBrowserTests(unittest.TestCase):
@@ -258,6 +257,8 @@ class SkyscannerBrowserTests(unittest.TestCase):
         )
         self.assertEqual(ua_call["acceptLanguage"], "zh-TW,zh;q=0.9,en;q=0.8")
         self.assertEqual(runtime.session_calls[0][0], "/fake/chrome")
+        self.assertGreater(runtime.session_calls[0][1], time.monotonic() - 0.1)
+        self.assertLessEqual(runtime.session_calls[0][1], time.monotonic() + 5.0)
 
     def test_AC4_fetch_detects_captcha_page_and_closes_context(self) -> None:
         page = FakePage(
@@ -302,11 +303,27 @@ class SkyscannerBrowserTests(unittest.TestCase):
 
         translated = _translate_browser_error(
             GoogleFlightsBrowserError(
-                "找不到可用的 Chromium 執行檔；請執行 `python -m playwright install chromium`"
+                "找不到可用的 Chromium 執行檔；請執行 `python -m playwright install chromium` 或設定 TRAVEL_BOT_CHROME_PATH。"
             )
         )
-        self.assertIn("Chromium", str(translated))
-        self.assertNotIn("Google Flights", str(translated))
+        self.assertEqual(
+            str(translated),
+            "找不到可用的 Chromium 執行檔；請執行 `python -m playwright install chromium` 或設定 TRAVEL_BOT_CHROME_PATH。",
+        )
+        translated = _translate_browser_error(
+            GoogleFlightsBrowserError(
+                "找不到 Playwright 套件；請執行 `pip install -e .` 後再執行 `python -m playwright install chromium`。"
+            )
+        )
+        self.assertEqual(
+            str(translated),
+            "找不到 Playwright 套件；請執行 `pip install -e .` 後再執行 `python -m playwright install chromium`。",
+        )
+        translated = _translate_browser_error(
+            GoogleFlightsBrowserError("找不到可用的瀏覽器執行檔；請安裝")
+        )
+        self.assertIn("找不到可用的 Chromium 執行檔", str(translated))
+        self.assertNotIn("fallback 失敗", str(translated))
 
         translated = _translate_browser_error(
             GoogleFlightsBrowserError("Google Flights page navigation failed: boom")

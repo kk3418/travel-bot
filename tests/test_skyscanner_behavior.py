@@ -144,7 +144,6 @@ class SkyscannerBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.scanner = SkyscannerProvider(
             transport=self.scanner_transport,
             max_attempts=1,
-            request_interval_seconds=0.0,
             retry_delay_seconds=0.0,
         )
         self.router = RoutingFlightProvider(

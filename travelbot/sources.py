@@ -7,8 +7,11 @@ Skyscanner), with a safe fallback for legacy or unknown values.
 
 from __future__ import annotations
 
+from typing import Literal
+
 SOURCE_GOOGLE = "google"
 SOURCE_SKYSCANNER = "skyscanner"
+Source = Literal["google", "skyscanner"]
 DEFAULT_SOURCE = SOURCE_GOOGLE
 SUPPORTED_SOURCES: tuple[str, ...] = (SOURCE_GOOGLE, SOURCE_SKYSCANNER)
 SOURCE_LABELS: dict[str, str] = {

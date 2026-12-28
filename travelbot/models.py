@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, time
 from typing import Literal
 
+from .sources import Source
+
 
 @dataclass(frozen=True)
 class SearchCriteria:
@@ -20,7 +22,7 @@ class SearchCriteria:
     # 1 = at most one stop, 2 = at most two stops.
     max_stops: int | None = None
     # Canonical source id ("google" / "skyscanner"); resolved, never None.
-    source: str = "google"
+    source: Source = "google"
 
     def as_key(self) -> tuple[object, ...]:
         return (
@@ -56,7 +58,7 @@ class UserSearchSettings:
     airlines: tuple[str, ...] | None = None
     max_stops: int | None = None
     # None means no per-user override (resolves to the default Google source).
-    source: str | None = None
+    source: Source | None = None
 
 
 @dataclass(frozen=True)

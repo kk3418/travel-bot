@@ -52,6 +52,24 @@ def _remaining(deadline: float, clock: Callable[[], float]) -> float:
     return remaining
 
 
+def _fallback_failure_reason(error: Exception) -> str:
+    text = str(error)
+    lowered = text.casefold()
+    if "captcha" in lowered or "反爬" in text:
+        return "captcha"
+    if isinstance(error, TimeoutError) or "逾時" in text or "timeout" in lowered:
+        return "timeout"
+    if (
+        "chromium" in lowered
+        or "playwright" in lowered
+        or "executable" in lowered
+    ):
+        return "browser_unavailable"
+    if "完整結果" in text or "invalid" in lowered:
+        return "incomplete"
+    return "fallback_failed"
+
+
 def _extract_balanced_object(html: str, marker: str) -> dict[str, Any] | None:
     marker_index = html.find(marker)
     if marker_index == -1:
@@ -300,6 +318,10 @@ class SkyscannerHttpTransport:
         try:
             page = fallback(query, remaining)
         except Exception as error:  # noqa: BLE001 - translate to search error
+            logger.warning(
+                "Skyscanner transport=playwright_fallback status=error reason=%s",
+                _fallback_failure_reason(error),
+            )
             if isinstance(error, SkyscannerSourceError):
                 message = str(error).replace("Google Flights", "Skyscanner")
                 raise SkyscannerSourceError(message or "Skyscanner fallback failed.") from error
@@ -307,10 +329,16 @@ class SkyscannerHttpTransport:
                 f"Skyscanner 瀏覽器 fallback 失敗（{type(error).__name__}）。"
             ) from error
         if not isinstance(page, SkyscannerPage):
+            logger.warning(
+                "Skyscanner transport=playwright_fallback status=error reason=invalid_response"
+            )
             raise SkyscannerSourceError(
                 "Skyscanner 瀏覽器 fallback 回傳格式無效。"
             )
         if page.payload is None or not _is_complete_payload(page.payload):
+            logger.warning(
+                "Skyscanner transport=playwright_fallback status=error reason=incomplete"
+            )
             raise SkyscannerSourceError(
                 "Skyscanner 瀏覽器 fallback 未取得完整結果。"
             )
@@ -413,11 +441,13 @@ class SkyscannerHttpTransport:
         text = _response_text(response)
         if _CHALLENGE_URL_MARKER in final_url:
             raise SkyscannerBlocked("Skyscanner 被反爬驗證擋下。")
-        if status == 403 and (
-            _is_challenge_html(text)
-            or _is_blocked_payload(_response_json(response))
-            or '"blocked"' in text
-            or "captcha" in text.lower()
+        if _is_challenge_html(text) or (
+            status == 403
+            and (
+                _is_blocked_payload(_response_json(response))
+                or '"blocked"' in text
+                or "captcha" in text.lower()
+            )
         ):
             raise SkyscannerBlocked("Skyscanner 被反爬驗證擋下。")
         if status != 200:
@@ -428,8 +458,6 @@ class SkyscannerHttpTransport:
             raise SkyscannerSourceError(
                 "Skyscanner search page returned an empty response."
             )
-        if _is_challenge_html(text):
-            raise SkyscannerBlocked("Skyscanner 被反爬驗證擋下。")
         return text
 
     @staticmethod
