@@ -98,6 +98,7 @@ function settingsData(overrides) {
     date_end: "2026-12-31",
     airlines: ["BR", "CI", "CX", "IT", "JL", "JX"],
     max_stops: null,
+    source: "google",
     notify: { enabled: false, time: null, result_limit: 5 },
     today: "2026-12-23",
     date_bounds: { start_min: "2026-12-23" },
@@ -153,7 +154,7 @@ function makeEnv(fetchImpl, options) {
     "bootStatus", "app", "authError", "authErrorMessage", "toastSuccess",
     "toastError", "routeSummary", "settingsForm", "destinationCombo",
     "destinationInput", "destinationClearButton", "destinationList",
-    "startDate", "endDate", "maxStops",
+    "startDate", "endDate", "maxStops", "source",
     "limitAirlinesCheckbox", "airlineFilterSection",
     "airlineSelection", "airlineCombo", "airlineDropdownButton",
     "airlinePanel", "airlineSearchInput", "airlineList",
@@ -312,6 +313,7 @@ function bootstrapFetch(calls, savedBodies, options) {
           date_end: body.date_end,
           airlines: body.airlines,
           max_stops: body.max_stops,
+          source: body.source,
           notify,
         }),
       };
@@ -523,6 +525,7 @@ class WebSettingsJsTests(unittest.TestCase):
     date_end: "2030-01-01",
     airlines: ["BR", "CI", "CX", "IT", "JL", "JX", "ZZ"],
     max_stops: null,
+    source: "google",
     notify: { enabled: true, time: "10:30", result_limit: 5 },
   });
   const putCall = calls.find((call) => call.method === "PUT");
@@ -1745,6 +1748,101 @@ class WebSettingsJsTests(unittest.TestCase):
   assert.strictEqual(savedBodies.length, 1);
   assert.match(env.elements.toastError.textContent, /回傳筆數需為 5、10、15、20 或 25/);
   env.runTimers();
+  console.log("OK");
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
+    def test_source_selector_apply_dirty_guard_and_result_link_label(self) -> None:
+        self._run(r"""
+(async () => {
+  const calls = [];
+  const savedBodies = [];
+  const env = makeEnv(bootstrapFetch(calls, savedBodies, {
+    getImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => settingsData({
+        source: savedBodies.length
+          ? savedBodies[savedBodies.length - 1].source
+          : "google",
+      }),
+    }),
+    queryImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        status: "results",
+        offers: [{
+          origin: "TPE",
+          destination: "FUK",
+          departure_date: "2026-12-24",
+          return_date: "2026-12-31",
+          departure_time: "12:00:00",
+          arrival_time: "15:20:00",
+          duration_minutes: 140,
+          total_price_twd: 7213,
+          stops: 0,
+          booking_url: "https://www.skyscanner.com.tw/transport/flights/tpe/fuk/261230/270106/",
+          source: "Skyscanner",
+          queried_at: "2026-12-23T09:00:00+08:00",
+          airline: "亞洲航空",
+          airline_code: "AK",
+        }],
+        failed_dates: [],
+      }),
+    }),
+  }), { hash: "#token=short-token" });
+  await env.fire();
+  assert.strictEqual(env.elements.source.value, "google");
+
+  // Changing source is draft-only and blocks immediate query until applied.
+  env.elements.source.value = "skyscanner";
+  assert.strictEqual(calls.length, 2);
+  env.elements.queryButton.click();
+  await flush(10);
+  assert.ok(!calls.some((call) => call.url === "/api/line-web/query"));
+  assert.match(env.elements.toastError.textContent, /尚未套用/);
+  env.runTimers();
+
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 1);
+  assert.strictEqual(savedBodies[0].source, "skyscanner");
+  assert.strictEqual(env.elements.source.value, "skyscanner");
+  assert.strictEqual(env.elements.toastSuccess.textContent, "設定已套用。");
+  env.runTimers();
+
+  // Query result link/source line follow the offer source label.
+  env.elements.queryButton.click();
+  await flush(10);
+  assert.strictEqual(env.elements.queryStatus.textContent, "共 1 筆結果");
+  let text = "";
+  let link = null;
+  walk(env.elements.resultsList, (node) => {
+    text += node.textContent || "";
+    if (node.tagName === "A") link = node;
+  });
+  assert.ok(text.includes("來源：Skyscanner"));
+  assert.ok(link);
+  assert.strictEqual(link.textContent, "查看 Skyscanner");
+  assert.strictEqual(
+    link.href,
+    "https://www.skyscanner.com.tw/transport/flights/tpe/fuk/261230/270106/"
+  );
+
+  // Invalid source is rejected client-side without calling PUT.
+  env.elements.source.value = "kiwi";
+  env.elements.applySettingsButton.click();
+  await flush(10);
+  assert.strictEqual(savedBodies.length, 1);
+  assert.match(env.elements.toastError.textContent, /機票來源需為 Google Flights 或 Skyscanner/);
+  env.runTimers();
+
+  // Revert restores the saved server source.
+  env.elements.source.value = "google";
+  env.elements.revertSettingsButton.click();
+  await flush(10);
+  assert.strictEqual(env.elements.source.value, "skyscanner");
   console.log("OK");
 })().catch((error) => { console.error(error); process.exit(1); });
 """)

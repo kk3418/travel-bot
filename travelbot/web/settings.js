@@ -39,6 +39,7 @@
       "toastError",
       "routeSummary",
       "settingsForm",
+      "source",
       "destinationCombo",
       "destinationInput",
       "destinationClearButton",
@@ -226,6 +227,7 @@
     const resultLimit = Logic.isValidPushResultLimit(rawResultLimit)
       ? rawResultLimit
       : Logic.DEFAULT_PUSH_RESULT_LIMIT;
+    const sourceValue = Logic.normalizeSource(data.source) || Logic.DEFAULT_SOURCE;
     return {
       origin: String(data.origin || ""),
       destination: String(data.destination || ""),
@@ -234,6 +236,7 @@
       airlines: limitedAirlines,
       limitAirlines: limitedAirlines !== null,
       maxStops: maxStops,
+      source: sourceValue,
       notifyEnabled: enabled,
       notifyTime:
         enabled && typeof notify.time === "string" ? notify.time : "",
@@ -269,12 +272,17 @@
     syncDestinationClearButton();
     renderDates();
     renderMaxStops();
+    renderSource();
     renderAirlineFilter();
     renderNotify();
   }
 
   function renderMaxStops() {
     elements.maxStops.value = state.maxStops;
+  }
+
+  function renderSource() {
+    elements.source.value = state.source || Logic.DEFAULT_SOURCE;
   }
 
   function renderAirlineFilter() {
@@ -496,6 +504,7 @@
       notifyTime: elements.notifyTime.value,
       resultLimit: elements.notifyResultLimit.value,
       maxStops: elements.maxStops.value,
+      source: elements.source.value,
     };
   }
 
@@ -510,6 +519,7 @@
       notifyTime: state.notifyTime,
       resultLimit: state.resultLimit,
       maxStops: state.maxStops,
+      source: state.source,
     };
   }
 
@@ -520,6 +530,14 @@
 
   function validateDraft(draft) {
     const normalized = Logic.normalizeDraft(draft, state.airports);
+    if (
+      draft &&
+      typeof draft === "object" &&
+      draft.source !== undefined &&
+      !Logic.isValidSource(draft.source)
+    ) {
+      return "機票來源需為 Google Flights 或 Skyscanner。";
+    }
     if (
       draft &&
       typeof draft === "object" &&
@@ -594,6 +612,7 @@
       date_end: normalized.dateEnd,
       airlines: normalized.limitAirlines ? normalized.airlines : null,
       max_stops: normalized.maxStops === "" ? null : Number(normalized.maxStops),
+      source: normalized.source,
       notify: normalized.notifyEnabled
         ? {
             enabled: true,
@@ -725,11 +744,12 @@
         "offer-price",
         Logic.formatPriceTwd(offer.total_price_twd) + " 來回總價"
       );
+      const sourceLabel = Logic.offerSourceLabel(offer.source);
       appendTextLine(
         item,
         "offer-meta",
         "來源：" +
-          String(offer.source || "") +
+          sourceLabel +
           "｜查詢：" +
           String(offer.queried_at || "")
       );
@@ -741,7 +761,7 @@
         link.href = safeUrl;
         link.target = "_blank";
         link.rel = "noopener noreferrer";
-        link.textContent = "查看 Google Flights";
+        link.textContent = "查看 " + sourceLabel;
         item.appendChild(link);
       }
       elements.resultsList.appendChild(item);

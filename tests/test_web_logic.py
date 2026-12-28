@@ -389,6 +389,38 @@ assert.strictEqual(
   ),
   true
 );
+assert.deepStrictEqual(Array.from(L.SOURCES), ["google", "skyscanner"]);
+assert.strictEqual(L.DEFAULT_SOURCE, "google");
+assert.strictEqual(L.normalizeSource(" Skyscanner "), "skyscanner");
+assert.strictEqual(L.normalizeSource("GOOGLE"), "google");
+assert.strictEqual(L.normalizeSource("kiwi"), "");
+assert.strictEqual(L.normalizeSource(null), "");
+assert.strictEqual(L.isValidSource("skyscanner"), true);
+assert.strictEqual(L.isValidSource(""), false);
+assert.strictEqual(L.offerSourceLabel("Skyscanner"), "Skyscanner");
+assert.strictEqual(L.offerSourceLabel("  "), "Google Flights");
+assert.strictEqual(L.offerSourceLabel(null), "Google Flights");
+assert.strictEqual(L.normalizeDraft({ destination: "FUK" }, airports).source, "google");
+assert.strictEqual(
+  L.normalizeDraft({ destination: "FUK", source: " SKYSCANNER " }, airports).source,
+  "skyscanner"
+);
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: "FUK", source: "google" },
+    { destination: "FUK", source: "skyscanner" },
+    airports
+  ),
+  false
+);
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: "FUK", source: " Skyscanner " },
+    { destination: "FUK", source: "skyscanner" },
+    airports
+  ),
+  true
+);
 console.log("OK");
 """
         result = subprocess.run(
@@ -417,6 +449,10 @@ console.log("OK");
         self.assertIn('id="limitAirlinesCheckbox"', html)
         self.assertIn('id="airlineFilterSection" hidden', html)
         self.assertIn("僅限特定航空", html)
+        self.assertIn('id="source"', html)
+        self.assertIn("機票來源", html)
+        self.assertIn('<option value="google">Google Flights</option>', html)
+        self.assertIn('<option value="skyscanner">Skyscanner</option>', html)
         self.assertIn('id="maxStops"', html)
         self.assertIn("轉機次數上限", html)
         self.assertIn('<option value="">不限航班</option>', html)

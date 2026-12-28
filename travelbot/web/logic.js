@@ -19,8 +19,26 @@
   const MAX_STOPS_VALUES = ["", "0", "1", "2"];
   const PUSH_RESULT_LIMIT_VALUES = ["5", "10", "15", "20", "25"];
   const DEFAULT_PUSH_RESULT_LIMIT = "5";
+  const SOURCES = ["google", "skyscanner"];
+  const DEFAULT_SOURCE = "google";
+  const DEFAULT_SOURCE_LABEL = "Google Flights";
   const CODESHARE_COMPACT_TAG_TEXT = "承攬";
   const AIRLINE_TAG_SEPARATOR = "：";
+
+  function normalizeSource(value) {
+    if (typeof value !== "string") return "";
+    const normalized = value.trim().toLowerCase();
+    return SOURCES.includes(normalized) ? normalized : "";
+  }
+
+  function isValidSource(value) {
+    return normalizeSource(value) !== "";
+  }
+
+  function offerSourceLabel(value) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+    return DEFAULT_SOURCE_LABEL;
+  }
 
   function transferTagText(stops) {
     if (typeof stops !== "number" || !Number.isInteger(stops) || stops < 1) {
@@ -243,6 +261,7 @@
     const resultLimit = isValidPushResultLimit(source.resultLimit)
       ? source.resultLimit
       : DEFAULT_PUSH_RESULT_LIMIT;
+    const sourceValue = normalizeSource(source.source) || DEFAULT_SOURCE;
     return {
       destination: resolveDestinationCode(source.destination, airports),
       dateStart:
@@ -255,6 +274,7 @@
       notifyTime,
       maxStops,
       resultLimit,
+      source: sourceValue,
     };
   }
 
@@ -269,7 +289,8 @@
       a.notifyTime !== b.notifyTime ||
       a.limitAirlines !== b.limitAirlines ||
       a.maxStops !== b.maxStops ||
-      a.resultLimit !== b.resultLimit
+      a.resultLimit !== b.resultLimit ||
+      a.source !== b.source
     ) {
       return false;
     }
@@ -376,6 +397,12 @@
     PUSH_RESULT_LIMIT_VALUES,
     DEFAULT_PUSH_RESULT_LIMIT,
     isValidPushResultLimit,
+    SOURCES,
+    DEFAULT_SOURCE,
+    DEFAULT_SOURCE_LABEL,
+    normalizeSource,
+    isValidSource,
+    offerSourceLabel,
     CODESHARE_COMPACT_TAG_TEXT,
   };
 });

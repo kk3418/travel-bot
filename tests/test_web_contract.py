@@ -30,6 +30,12 @@ from travelbot.codes import (
     DATE_PATTERN,
     NOTIFY_TIME_PATTERN,
 )
+from travelbot.sources import (
+    DEFAULT_SOURCE,
+    SOURCE_LABELS,
+    SUPPORTED_SOURCES,
+    normalize_source,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 LOGIC_JS = ROOT / "travelbot" / "web" / "logic.js"
@@ -120,8 +126,32 @@ for (const [sample, valid] of Object.entries(expected.notifyTimes)) {
   assert.strictEqual(L.isValidNotifyTime(sample), valid,
     `notify time ${JSON.stringify(sample)}`);
 }
+assert.deepStrictEqual(Array.from(L.SOURCES), expected.sources,
+  "source enum mirror");
+assert.strictEqual(L.DEFAULT_SOURCE, expected.defaultSource,
+  "default source mirror");
+assert.strictEqual(L.DEFAULT_SOURCE_LABEL, expected.defaultSourceLabel,
+  "default source label mirror");
+for (const [sample, normalized] of Object.entries(expected.sourceNormalization)) {
+  assert.strictEqual(L.normalizeSource(sample), normalized,
+    `normalizeSource(${JSON.stringify(sample)})`);
+  assert.strictEqual(L.isValidSource(sample), normalized !== "",
+    `isValidSource(${JSON.stringify(sample)})`);
+}
+for (const [sample, label] of Object.entries(expected.offerSourceLabels)) {
+  assert.strictEqual(L.offerSourceLabel(sample), label,
+    `offerSourceLabel(${JSON.stringify(sample)})`);
+}
 console.log("OK");
 """
+
+
+def _is_valid_source(value: object) -> bool:
+    try:
+        normalize_source(value)
+    except ValueError:
+        return False
+    return True
 
 
 class WebContractTests(unittest.TestCase):
@@ -158,6 +188,32 @@ class WebContractTests(unittest.TestCase):
             "notifyTimes": {
                 sample: bool(NOTIFY_TIME_PATTERN.fullmatch(sample))
                 for sample in NOTIFY_TIME_SAMPLES
+            },
+            "sources": list(SUPPORTED_SOURCES),
+            "defaultSource": DEFAULT_SOURCE,
+            "defaultSourceLabel": SOURCE_LABELS[DEFAULT_SOURCE],
+            "sourceNormalization": {
+                sample: (
+                    normalize_source(sample)
+                    if _is_valid_source(sample)
+                    else ""
+                )
+                for sample in (
+                    "google",
+                    "skyscanner",
+                    " Skyscanner ",
+                    "GOOGLE",
+                    "kiwi",
+                    "",
+                    "   ",
+                )
+            },
+            "offerSourceLabels": {
+                "Google Flights": "Google Flights",
+                "Skyscanner": "Skyscanner",
+                "  Skyscanner  ": "Skyscanner",
+                "": SOURCE_LABELS[DEFAULT_SOURCE],
+                "   ": SOURCE_LABELS[DEFAULT_SOURCE],
             },
         }
         script = (
