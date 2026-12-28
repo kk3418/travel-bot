@@ -22,6 +22,8 @@ from .criteria import (
     validate_criteria,
 )
 from .google_flights_provider import GoogleFlightsProvider
+from .skyscanner_provider import SkyscannerProvider
+from .sources import SOURCE_GOOGLE, SOURCE_SKYSCANNER
 from .bot.base import (
     ChatTransport,
     InboundEvent,
@@ -34,7 +36,7 @@ from .bot.base import (
 from .bot.line import HttpLineClient, verify_signature
 from .bot.telegram import HttpTelegramClient, TelegramPoller
 from .models import SearchCriteria
-from .provider import FlightProvider
+from .provider import FlightProvider, RoutingFlightProvider
 from .scheduler import DailyScheduler
 from .serialization import serialize_outcome as _serialize_outcome
 from .service import RATE_LIMITED_MESSAGE, TravelBotService
@@ -61,7 +63,12 @@ def create_app(
     notification_store = store or NotificationStore(settings.state_path)
     web_auth = LineWebAuth(notification_store)
     if provider is None:
-        flight_provider: FlightProvider = GoogleFlightsProvider()
+        flight_provider: FlightProvider = RoutingFlightProvider(
+            {
+                SOURCE_GOOGLE: GoogleFlightsProvider(),
+                SOURCE_SKYSCANNER: SkyscannerProvider(),
+            }
+        )
     else:
         flight_provider = provider
 

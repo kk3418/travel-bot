@@ -129,7 +129,7 @@ async def deliver_claimed_users(
             f"daily push {criteria.destination} "
             f"{criteria.date_start.isoformat()}..{criteria.date_end.isoformat()} "
             f"airlines={','.join(criteria.airlines)} "
-            f"max_stops={max_stops_label}"
+            f"max_stops={max_stops_label} source={criteria.source}"
         )
         try:
             outcome = await actions.search(

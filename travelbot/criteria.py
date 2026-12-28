@@ -9,6 +9,12 @@ from .codes import (
 )
 from .config import Settings
 from .models import SearchCriteria, UserSearchSettings
+from .sources import (
+    DEFAULT_SOURCE,
+    SOURCE_ERROR,
+    SUPPORTED_SOURCES,
+    normalize_source as _normalize_source_value,
+)
 
 DEFAULT_RETURN_OFFSET_DAYS = 7
 MAX_STOPS_VALUES = (0, 1, 2)
@@ -146,6 +152,14 @@ def normalize_max_stops(value: object, *, field: str = "max_stops") -> int | Non
     return value
 
 
+def normalize_source(value: object, *, field: str = "source") -> str:
+    """Validate and canonicalize a source id ("google" / "skyscanner")."""
+    try:
+        return _normalize_source_value(value)
+    except ValueError as error:
+        raise SearchValidationError(SOURCE_ERROR, field=field) from error
+
+
 def parse_max_stops_value(value: object, *, field: str = "max_stops") -> int | None:
     """Parse the optional HTTP query-string max_stops value.
 
@@ -208,6 +222,11 @@ def validate_criteria(
                 "航空公司代碼需為 2 碼英數。", field="airlines"
             )
     normalize_max_stops(criteria.max_stops)
+    if (
+        not isinstance(criteria.source, str)
+        or criteria.source not in SUPPORTED_SOURCES
+    ):
+        raise SearchValidationError(SOURCE_ERROR, field="source")
 
 
 def shift_expired_date_range(
@@ -270,11 +289,24 @@ def normalize_stored_overrides(
     if normalized_max_stops != max_stops:
         changed = True
     max_stops = normalized_max_stops
+    source = overrides.source
+    normalized_source: str | None
+    if source is None:
+        normalized_source = None
+    else:
+        try:
+            normalized_source = normalize_source(source)
+        except SearchValidationError:
+            normalized_source = None
+        if normalized_source != source:
+            changed = True
+    source = normalized_source
     if (
         date_start != overrides.date_start
         or date_end != overrides.date_end
         or airlines != overrides.airlines
         or max_stops != overrides.max_stops
+        or source != overrides.source
     ):
         changed = True
     return (
@@ -284,6 +316,7 @@ def normalize_stored_overrides(
             date_end=date_end,
             airlines=airlines,
             max_stops=max_stops,
+            source=source,
         ),
         changed,
     )
@@ -309,6 +342,11 @@ def resolve_criteria(
         else ()
     )
     max_stops = normalize_max_stops(overrides.max_stops)
+    source = (
+        normalize_source(overrides.source)
+        if overrides.source is not None
+        else DEFAULT_SOURCE
+    )
     criteria = SearchCriteria(
         origin=settings.origin,
         destination=destination,
@@ -316,6 +354,7 @@ def resolve_criteria(
         date_end=date_end,
         airlines=airlines,
         max_stops=max_stops,
+        source=source,
     )
     validate_criteria(criteria, today=today)
     return criteria
@@ -371,6 +410,14 @@ def recover_effective_criteria(
         normalized_max_stops = normalize_max_stops(overrides.max_stops)
     except SearchValidationError:
         normalized_max_stops = None
+    try:
+        normalized_source = (
+            normalize_source(overrides.source)
+            if overrides.source is not None
+            else DEFAULT_SOURCE
+        )
+    except SearchValidationError:
+        normalized_source = DEFAULT_SOURCE
     criteria = SearchCriteria(
         origin=settings.origin,
         destination=destination or settings.destination,
@@ -378,6 +425,7 @@ def recover_effective_criteria(
         date_end=date_end,
         airlines=normalized_airlines,
         max_stops=normalized_max_stops,
+        source=normalized_source,
     )
     try:
         validate_criteria(criteria, today=today)

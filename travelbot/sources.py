@@ -1,0 +1,37 @@
+"""Supported flight sources and display labels.
+
+Internal/API values are canonical lowercase identifiers. Offer ``source``
+fields and user-facing copy use the display labels (Google Flights /
+Skyscanner), with a safe fallback for legacy or unknown values.
+"""
+
+from __future__ import annotations
+
+SOURCE_GOOGLE = "google"
+SOURCE_SKYSCANNER = "skyscanner"
+DEFAULT_SOURCE = SOURCE_GOOGLE
+SUPPORTED_SOURCES: tuple[str, ...] = (SOURCE_GOOGLE, SOURCE_SKYSCANNER)
+SOURCE_LABELS: dict[str, str] = {
+    SOURCE_GOOGLE: "Google Flights",
+    SOURCE_SKYSCANNER: "Skyscanner",
+}
+SOURCE_ERROR = "機票來源需為 Google Flights 或 Skyscanner。"
+
+
+def normalize_source(value: object) -> str:
+    """Return a canonical lowercase source id or raise ValueError."""
+    if not isinstance(value, str):
+        raise ValueError("source must be a string")
+    normalized = value.strip().lower()
+    if normalized not in SUPPORTED_SOURCES:
+        raise ValueError("unsupported source")
+    return normalized
+
+
+def offer_source_label(value: object) -> str:
+    """Return display copy for an offer's source, with Google fallback."""
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped:
+            return stripped
+    return SOURCE_LABELS[DEFAULT_SOURCE]

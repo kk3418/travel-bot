@@ -4273,6 +4273,7 @@ class CompatibilityAndCacheTests(ServiceTestsBase):
                 date(2027, 2, 21),
                 ("BR", "CI"),
                 None,
+                "google",
             ),
         )
         await service.handle_immediate_query(

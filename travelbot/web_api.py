@@ -20,6 +20,7 @@ from .criteria import (
     normalize_destination,
     normalize_max_stops,
     normalize_push_result_limit,
+    normalize_source,
     parse_date_value,
     resolve_criteria,
 )
@@ -147,6 +148,17 @@ def register_line_web_routes(
                 max_stops = normalize_max_stops(data.get("max_stops"))
             except SearchValidationError as error:
                 return _invalid_field("max_stops", str(error))
+            if "source" in data:
+                try:
+                    source = normalize_source(data.get("source"))
+                except SearchValidationError as error:
+                    return _invalid_field("source", str(error))
+            else:
+                # Legacy settings pages omit source; preserve any saved
+                # choice instead of resetting it to the default source.
+                source = store.get_user_search_settings(
+                    recipient.key
+                ).source
             raw_notify = data.get("notify")
             if not isinstance(raw_notify, dict):
                 return _invalid_field("notify", "推播設定格式錯誤。")
@@ -183,6 +195,7 @@ def register_line_web_routes(
                 date_end=end,
                 airlines=airlines,
                 max_stops=max_stops,
+                source=source,
             )
             resolve_criteria(settings, candidate, today=today)
             store.save_web_settings_bundle(
@@ -197,6 +210,7 @@ def register_line_web_routes(
                 now=current,
                 max_stops=max_stops,
                 result_limit=result_limit,
+                source=source,
             )
             return _json(_settings_payload(recipient, service, store))
         except ValueError as error:
@@ -315,6 +329,7 @@ def _settings_payload(
         "date_end": criteria.date_end.isoformat(),
         "airlines": list(criteria.airlines) if criteria.airlines else None,
         "max_stops": criteria.max_stops,
+        "source": criteria.source,
         "notify": {
             "enabled": notify_setting.enabled,
             "time": notify_setting.daily_time
