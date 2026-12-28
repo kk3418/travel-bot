@@ -37,7 +37,7 @@ HOST=127.0.0.1
 PORT=8080
 LOG_LEVEL=INFO
 TRAVEL_BOT_CONFIG=config.json
-# 選填：覆寫 headless Chrome 執行檔路徑（預設 macOS Google Chrome app）
+# 選填：覆寫瀏覽器執行檔路徑（預設優先使用 Playwright 管理的 Chromium）
 TRAVEL_BOT_CHROME_PATH=
 ```
 

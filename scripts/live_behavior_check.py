@@ -5,6 +5,7 @@ This is intentionally not discovered by unittest: it uses the real Google
 Flights endpoint. Run it from the repo root after installing dependencies:
 
     .venv/bin/python scripts/live_behavior_check.py
+    .venv/bin/python scripts/live_behavior_check.py --check-fallback
 
 It creates a temp config and SQLite database, runs one daily search for the
 dynamic default single round-trip date pair (tomorrow departure, +7 days
@@ -14,16 +15,27 @@ one-time legacy env import), and verifies the same-day cache without sending a
 real LINE message. The query-endpoint check serves GET /explore-flights-price
 over a real HTTP socket with the real provider.
 
-Requires local Google Chrome (headless Chrome transport; override with
-TRAVEL_BOT_CHROME_PATH) and network access to Google Flights. If Chrome is
-missing or Google serves a verification page, the provider returns an error
-(not no_results); this script reports the failed live check.
+Requires Playwright Chromium (`python -m playwright install chromium`; an
+optional `TRAVEL_BOT_CHROME_PATH` override is supported) and network access to
+Google Flights. The default transport signs requests with a short-lived raw
+offline browser subprocess then uses pure HTTP RPCs; signature rejection or
+signing failure refreshes once and falls back to a Playwright full-page fetch.
+If the browser/signing path is unavailable or Google serves a verification
+page, the provider returns an error (not no_results); this script reports the
+failed live check rather than claiming success.
+
+`--check-fallback` additionally forces the offline signer to keep failing (both
+before and after the refresh attempt, with dynamic dates) to verify the provider
+refreshes and falls back to a Playwright full-page fetch; it may be skipped when
+Google is rate-limiting live requests.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import sys
 import tempfile
 import time
 from datetime import date, datetime, timedelta
@@ -44,7 +56,14 @@ from travelbot.bot.line import _message_objects, compose_carousel
 from travelbot.bot.message import CarouselMessage, Message
 from travelbot.config import ConfigurationError, load_settings
 from travelbot.criteria import default_date_range
-from travelbot.google_flights_provider import GoogleFlightsProvider
+from travelbot.google_flights_provider import (
+    GoogleFlightsHttpTransport,
+    GoogleFlightsProvider,
+)
+from travelbot.google_flights_signing import (
+    GoogleFlightsSigner,
+    GoogleFlightsSigningError,
+)
 from travelbot.models import (
     DateSearchResult,
     SearchCriteria,
@@ -427,17 +446,82 @@ def run_invalid_config() -> bool:
                 print(f"invalid config rejected: {error}")
             else:
                 return False
-    for value in ("", "http://example.test", "https://example.test/path"):
-        try:
-            load_settings(
-                write_config(root),
-                environ={"PUBLIC_BASE_URL": value},
-            )
-        except ConfigurationError as error:
-            print(f"invalid PUBLIC_BASE_URL rejected: {error}")
-        else:
-            return False
+        for value in ("", "http://example.test", "https://example.test/path"):
+            try:
+                load_settings(
+                    write_config(root),
+                    environ={"PUBLIC_BASE_URL": value},
+                )
+            except ConfigurationError as error:
+                print(f"invalid PUBLIC_BASE_URL rejected: {error}")
+            else:
+                return False
     return True
+
+
+class _CaptureLogHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+def _raise_signer_failure(*args, **kwargs):
+    raise GoogleFlightsSigningError("forced live signer failure")
+
+
+async def run_forced_fallback_live() -> bool:
+    """Force signer failure and verify the Playwright full-page fallback."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        root = Path(temp_dir)
+        settings = load_settings(
+            write_config(root),
+            environ={
+                "PUBLIC_BASE_URL": "https://line-settings.example.test"
+            },
+        )
+        signer = GoogleFlightsSigner(sign_func=_raise_signer_failure)
+        transport = GoogleFlightsHttpTransport(signer=signer)
+        provider = GoogleFlightsProvider(
+            transport=transport,
+            request_interval_seconds=1.5,
+            retry_delay_seconds=3.0,
+            max_attempts=1,
+        )
+        start_date, end_date = default_date_range(NOW.date())
+        criteria = SearchCriteria(
+            origin=settings.origin,
+            destination=settings.destination,
+            date_start=start_date,
+            date_end=end_date,
+            airlines=(),
+        )
+        logger = logging.getLogger("travelbot.google_flights_provider")
+        previous_level = logger.level
+        handler = _CaptureLogHandler()
+        logger.setLevel(logging.INFO)
+        logger.addHandler(handler)
+        try:
+            results = await provider.search(criteria, now=NOW, max_stops=None)
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(previous_level)
+            await provider.close()
+    if not results:
+        print("forced-fallback live: no results returned")
+        return False
+    result = results[0]
+    saw_fallback = any(
+        "playwright_fallback reason=signer_unavailable" in message
+        for message in handler.messages
+    )
+    print(
+        f"forced-fallback live: status={result.status} "
+        f"offers={len(result.offers)} saw_fallback={saw_fallback}"
+    )
+    return result.status == "ok" and bool(result.offers) and saw_fallback
 
 
 def validate_query_live_attempts(
@@ -589,6 +673,8 @@ async def main() -> int:
     checks.append(("past-dates", await run_past_dates_live()))
     checks.append(("invalid-config", run_invalid_config()))
     checks.append(("query-live", await run_query_live()))
+    if "--check-fallback" in sys.argv[1:]:
+        checks.append(("fallback-live", await run_forced_fallback_live()))
     print("\nchecks:")
     for name, ok in checks:
         print(f"  {name}: {'PASS' if ok else 'FAIL'}")

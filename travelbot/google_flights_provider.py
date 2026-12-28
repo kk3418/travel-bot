@@ -5,25 +5,46 @@ import json
 import logging
 import random
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as datetime_time
 from typing import Any, Callable, Iterable
 
+import httpx
 from selectolax.lexbor import LexborHTMLParser
 
 from .bot.texts import CODESHARE_TAG_PREFIX
 from .codes import AIRLINE_PATTERN as _AIRLINE_CODE
-from .google_flights_browser import fetch_page_with_chrome
+from .google_flights_browser import (
+    BrowserFetchResult,
+    GoogleFlightsBrowserError,
+    fetch_page_with_browser,
+)
 from .google_flights_query import FlightLegQuery, GoogleFlightsQuery
+from .google_flights_signing import (
+    DEFAULT_HTTP_USER_AGENT,
+    GoogleFlightsSession,
+    GoogleFlightsSigner,
+    GoogleFlightsSigningError,
+    build_rpc_freq,
+    extract_ds1_token,
+    parse_page_session,
+)
 from .models import DateSearchResult, FlightOffer, SearchCriteria
 
 logger = logging.getLogger(__name__)
 
 GOOGLE_FLIGHTS_URL = "https://www.google.com/travel/flights"
+RPC_ENDPOINT = (
+    "https://www.google.com/_/FlightsFrontendUi/data/"
+    "travel.frontend.flights.FlightsFrontendService/GetShoppingResults"
+)
+MAX_LOAD_MORE_BATCHES = 6
 SOURCE = "Google Flights"
 
 FetchPage = Callable[[GoogleFlightsQuery], "GoogleFlightsPage"]
 ParsePage = Callable[["GoogleFlightsPage"], "ParsedResultList"]
+FallbackFetch = Callable[[GoogleFlightsQuery, float], "GoogleFlightsPage"]
 
 
 @dataclass(frozen=True)
@@ -98,6 +119,25 @@ class ParsedResultList(list[ParsedFlight]):
 
 class GoogleFlightsSourceError(RuntimeError):
     """A retryable Google Flights response or transport error."""
+
+
+class _SignatureRejected(GoogleFlightsSourceError):
+    """Google rejected the x-goog-batchexecute-bgr request signature."""
+
+
+class _LoadMoreFinished(GoogleFlightsSourceError):
+    """Google signalled there are no more load-more results."""
+
+
+class _LoadMoreWithoutBatch(GoogleFlightsSourceError):
+    """Load-more signalled completion before any valid load-more batch."""
+
+
+@dataclass
+class _SearchFetchState:
+    """Per-search transport state (fallback may run at most once)."""
+
+    fallback_attempted: bool = False
 
 
 class _NoFlightsFound(Exception):
@@ -427,7 +467,8 @@ def _parse_batch_frames(response_text: str) -> list[Any]:
     return frames
 
 
-def _parse_rpc_payloads(response_text: str) -> list[list[Any]]:
+def _inspect_rpc_response(response_text: str) -> list[list[Any]]:
+    """Parse RPC payloads, distinguishing signature/load-more control frames."""
     frames = _parse_batch_frames(response_text)
     payloads: list[list[Any]] = []
     saw_result_entry = False
@@ -441,19 +482,37 @@ def _parse_rpc_payloads(response_text: str) -> list[list[Any]]:
                 continue
             saw_result_entry = True
             payload_text = entry[2] if len(entry) > 2 else None
+            status = entry[5] if len(entry) > 5 else None
+            status_code = (
+                status[0]
+                if isinstance(status, list)
+                and status
+                and isinstance(status[0], int)
+                and not isinstance(status[0], bool)
+                else None
+            )
+            if status_code == 9 and not isinstance(payload_text, str):
+                raise _LoadMoreFinished(
+                    "Google Flights RPC returned no more results."
+                )
+            error_details = ""
+            if status is not None:
+                try:
+                    error_details = json.dumps(status, ensure_ascii=False)
+                except (TypeError, ValueError):
+                    error_details = str(status)
+            if status_code == 13:
+                raise _SignatureRejected(
+                    "Google Flights RPC returned an error response."
+                )
+            if "ErrorResponse" in error_details:
+                raise GoogleFlightsSourceError(
+                    "Google Flights RPC returned an error response."
+                )
             if not isinstance(payload_text, str):
                 raise GoogleFlightsSourceError(
                     "Google Flights RPC returned an error response."
                 )
-            if len(entry) > 5 and entry[5] is not None:
-                try:
-                    error_details = json.dumps(entry[5], ensure_ascii=False)
-                except (TypeError, ValueError):
-                    error_details = str(entry[5])
-                if "ErrorResponse" in error_details:
-                    raise GoogleFlightsSourceError(
-                        "Google Flights RPC returned an error response."
-                    )
             try:
                 payload = json.loads(payload_text)
             except json.JSONDecodeError as error:
@@ -470,6 +529,10 @@ def _parse_rpc_payloads(response_text: str) -> list[list[Any]]:
             "Google Flights RPC response has no results payload."
         )
     return payloads
+
+
+def _parse_rpc_payloads(response_text: str) -> list[list[Any]]:
+    return _inspect_rpc_response(response_text)
 
 
 def _collect_metadata_airlines(
@@ -647,10 +710,68 @@ def parse_google_flights_page(page: GoogleFlightsPage) -> ParsedResultList:
     return result
 
 
-def _default_fetch_page(
-    query: GoogleFlightsQuery, *, timeout_seconds: float = 30.0
+def _payloads_have_items(payloads: Iterable[list[Any]]) -> bool:
+    for payload in payloads:
+        if any(True for _ in _payload_items(payload)):
+            return True
+    return False
+
+
+def _flight_identity(flight: ParsedFlight) -> tuple[Any, ...]:
+    segments: list[tuple[Any, ...]] = []
+    for segment in flight.flights:
+        details = segment.airline_details
+        marketing = (
+            tuple(carrier.code for carrier in details.marketing)
+            if details is not None
+            else ()
+        )
+        operating = (
+            details.operating.code
+            if details is not None and details.operating is not None
+            else ""
+        )
+        segments.append(
+            (
+                segment.from_airport.code,
+                segment.to_airport.code,
+                _date_from_tuple(segment.departure.date),
+                _time_from_tuple(segment.departure.time),
+                _date_from_tuple(segment.arrival.date),
+                _time_from_tuple(segment.arrival.time),
+                segment.duration,
+                marketing,
+                operating,
+            )
+        )
+    # Price changes on an otherwise identical itinerary are updates, not a
+    # new itinerary for load-more termination purposes.
+    return (flight.type, tuple(segments))
+
+
+def _collect_new_item_identities(
+    payloads: Iterable[list[Any]], seen: set[tuple[Any, ...]]
+) -> bool:
+    added = False
+    for payload in payloads:
+        for item in _payload_items(payload):
+            price = _item_price(item)
+            if price is None:
+                continue
+            parsed = _convert_raw_item(item, price)
+            if parsed is None:
+                continue
+            identity = _flight_identity(parsed)
+            if identity not in seen:
+                seen.add(identity)
+                added = True
+    return added
+
+
+def _default_browser_fetch(
+    query: GoogleFlightsQuery, timeout_seconds: float
 ) -> GoogleFlightsPage:
-    fetched = fetch_page_with_chrome(
+    fetched: BrowserFetchResult = fetch_page_with_browser(
         query, timeout_seconds=timeout_seconds
     )
     return GoogleFlightsPage(
@@ -661,18 +782,372 @@ def _default_fetch_page(
     )
 
 
+class GoogleFlightsHttpTransport:
+    """Pure-HTTP Google Flights transport with signed RPCs and fallback.
+
+    The primary path reuses a short-lived page session, signs each distinct
+    request body with an offline browser VM run, and posts the initial and
+    load-more RPCs over HTTP.  A rejected/failed signature is refreshed once;
+    if it still fails (or load-more completes before any batch), a single
+    Playwright full-page fallback is attempted.  Other failures remain
+    retryable errors and are never misclassified as no results.
+    """
+
+    def __init__(
+        self,
+        *,
+        signer: GoogleFlightsSigner | None = None,
+        fallback_fetch: FallbackFetch | None = None,
+        http_client: Any | None = None,
+        client_factory: Callable[[], Any] | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._clock = clock or time.monotonic
+        self._signer = signer or GoogleFlightsSigner(clock=self._clock)
+        self._fallback_fetch = fallback_fetch or _default_browser_fetch
+        self._http_client = http_client
+        self._client_factory = client_factory or (
+            lambda: httpx.Client(follow_redirects=True)
+        )
+
+    def _client(self) -> Any:
+        if self._http_client is None:
+            self._http_client = self._client_factory()
+        return self._http_client
+
+    def close(self) -> None:
+        client = self._http_client
+        self._http_client = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def _remaining(self, deadline: float) -> float:
+        remaining = deadline - self._clock()
+        if remaining <= 0:
+            raise TimeoutError("Google Flights 查詢逾時。")
+        return remaining
+
+    def fetch(
+        self,
+        query: GoogleFlightsQuery,
+        *,
+        timeout_seconds: float = 30.0,
+        state: _SearchFetchState | None = None,
+    ) -> GoogleFlightsPage:
+        if state is not None and state.fallback_attempted:
+            raise GoogleFlightsSourceError(
+                "Google Flights fallback was already attempted for this search."
+            )
+        deadline = self._clock() + max(0.05, float(timeout_seconds))
+        last_error: Exception | None = None
+        fallback_reason: str | None = None
+        origin = query.legs[0].from_airport if query.legs else "?"
+        destination = query.legs[0].to_airport if query.legs else "?"
+        for refresh in range(2):
+            try:
+                page = self._fetch_via_http(query, deadline)
+                logger.info(
+                    "Google Flights transport=signing_http %s->%s",
+                    origin,
+                    destination,
+                )
+                return page
+            except _LoadMoreWithoutBatch as error:
+                last_error = error
+                fallback_reason = "load_more_finished_without_batch"
+                break
+            except _SignatureRejected as error:
+                last_error = error
+                self._signer.invalidate()
+                if refresh == 0:
+                    logger.info(
+                        "Google Flights transport: refreshing signature "
+                        "after code 13 rejection"
+                    )
+                    continue
+                fallback_reason = "signature_rejected_code13"
+                break
+            except GoogleFlightsSigningError as error:
+                last_error = error
+                self._signer.invalidate()
+                if refresh == 0:
+                    logger.info(
+                        "Google Flights transport: refreshing signature "
+                        "after signer failure"
+                    )
+                    continue
+                fallback_reason = "signer_unavailable"
+                break
+        if fallback_reason is None:
+            if last_error is not None:
+                raise last_error
+            raise GoogleFlightsSourceError("Google Flights request failed.")
+        return self._fallback_fetch_page(query, fallback_reason, deadline, state)
+
+    def _fallback_fetch_page(
+        self,
+        query: GoogleFlightsQuery,
+        reason: str,
+        deadline: float,
+        state: _SearchFetchState | None,
+    ) -> GoogleFlightsPage:
+        remaining = self._remaining(deadline)
+        if state is not None:
+            state.fallback_attempted = True
+        logger.warning(
+            "Google Flights transport=playwright_fallback reason=%s",
+            reason,
+        )
+        try:
+            page = self._fallback_fetch(query, remaining)
+        except Exception as error:  # noqa: BLE001 - convert to search error
+            if isinstance(error, GoogleFlightsSourceError):
+                raise
+            message = str(error).strip() or type(error).__name__
+            raise GoogleFlightsSourceError(message) from error
+        logger.info(
+            "Google Flights transport=playwright_fallback status=%s",
+            "no_results" if page.no_results else "ok",
+        )
+        return page
+
+    def _fetch_via_http(
+        self, query: GoogleFlightsQuery, deadline: float
+    ) -> GoogleFlightsPage:
+        client = self._client()
+        session = self._signer.get_session()
+        if session is None:
+            html = self._get_search_html(client, query, deadline)
+            _ensure_usable_html(html)
+            try:
+                payload = _decode_html_payload(_extract_script_data(html))
+            except _NoFlightsFound:
+                return GoogleFlightsPage(html="", no_results=True)
+            try:
+                token = extract_ds1_token(payload)
+            except GoogleFlightsSigningError:
+                if not _payloads_have_items((payload,)):
+                    return GoogleFlightsPage(html="", no_results=True)
+                raise
+            session = parse_page_session(
+                html,
+                ds_token=token,
+                fetched_at=self._clock(),
+            )
+            self._signer.store_session(session)
+        initial_freq = build_rpc_freq(query, session.ds_token, load_more=False)
+        loadmore_freq = build_rpc_freq(query, session.ds_token, load_more=True)
+        headers = self._signer.sign(
+            session,
+            [("initial", initial_freq), ("loadmore", loadmore_freq)],
+            page_url=query.url(),
+            timeout_seconds=self._remaining(deadline),
+        )
+        try:
+            initial_text = self._post_rpc(
+                client,
+                session,
+                query,
+                initial_freq,
+                headers["initial"],
+                reqid=100001,
+                deadline=deadline,
+            )
+            initial_payloads = _inspect_rpc_response(initial_text)
+        except GoogleFlightsSourceError:
+            self._signer.invalidate()
+            raise
+        responses = [initial_text]
+        if not _payloads_have_items(initial_payloads):
+            return GoogleFlightsPage(html="", rpc_responses=tuple(responses))
+        seen_items: set[tuple[Any, ...]] = set()
+        _collect_new_item_identities(initial_payloads, seen_items)
+        valid_batches = 0
+        any_valid_batch = False
+        reqid = 100002
+        while True:
+            try:
+                response_text = self._post_rpc(
+                    client,
+                    session,
+                    query,
+                    loadmore_freq,
+                    headers["loadmore"],
+                    reqid=reqid,
+                    deadline=deadline,
+                )
+                reqid += 1
+                loadmore_payloads = _inspect_rpc_response(response_text)
+            except _LoadMoreFinished:
+                if not any_valid_batch:
+                    self._signer.invalidate()
+                    raise _LoadMoreWithoutBatch(
+                        "Google Flights returned no load-more results."
+                    ) from None
+                break
+            except GoogleFlightsSourceError:
+                self._signer.invalidate()
+                raise
+            any_valid_batch = True
+            if not _collect_new_item_identities(loadmore_payloads, seen_items):
+                break
+            if valid_batches >= MAX_LOAD_MORE_BATCHES:
+                raise GoogleFlightsSourceError(
+                    "Google Flights still returned more results after "
+                    "repeated load-more requests."
+                )
+            valid_batches += 1
+            responses.append(response_text)
+        return GoogleFlightsPage(html="", rpc_responses=tuple(responses))
+
+    def _get_search_html(
+        self,
+        client: Any,
+        query: GoogleFlightsQuery,
+        deadline: float,
+    ) -> str:
+        headers = {
+            "user-agent": DEFAULT_HTTP_USER_AGENT,
+            "accept": (
+                "text/html,application/xhtml+xml,application/xml;q=0.9,"
+                "*/*;q=0.8"
+            ),
+            "accept-language": "zh-TW,zh;q=0.9,en;q=0.8",
+        }
+        try:
+            response = client.get(
+                query.url(), headers=headers, timeout=self._remaining(deadline)
+            )
+        except httpx.TimeoutException as error:
+            raise TimeoutError("Google Flights 查詢逾時。") from error
+        except httpx.HTTPError as error:
+            raise GoogleFlightsSourceError(
+                f"Google Flights request failed: {error}"
+            ) from error
+        status = getattr(response, "status_code", None)
+        final_url = str(getattr(response, "url", "") or "")
+        if status != 200:
+            raise GoogleFlightsSourceError(
+                f"Google Flights returned HTTP {status}."
+            )
+        if "sgsync" in final_url or "/sorry/index" in final_url:
+            raise GoogleFlightsSourceError(
+                "Google Flights served a verification or unusual-traffic page."
+            )
+        html = getattr(response, "text", None)
+        if not isinstance(html, str) or not html:
+            raise GoogleFlightsSourceError(
+                "Google Flights returned an empty response."
+            )
+        return html
+
+    def _post_rpc(
+        self,
+        client: Any,
+        session: GoogleFlightsSession,
+        query: GoogleFlightsQuery,
+        f_req: str,
+        header: str,
+        *,
+        reqid: int,
+        deadline: float,
+    ) -> str:
+        params = urllib.parse.urlencode(
+            {
+                "f.sid": session.f_sid,
+                "bl": session.bl,
+                "hl": query.language,
+                "soc-app": "162",
+                "soc-platform": "1",
+                "soc-device": "1",
+                "_reqid": str(reqid),
+                "rt": "c",
+            }
+        )
+        url = f"{RPC_ENDPOINT}?{params}"
+        jspb = json.dumps(
+            [
+                query.language,
+                "TW",
+                query.currency,
+                1,
+                None,
+                [-480],
+                None,
+                None,
+                7,
+                [],
+            ],
+            separators=(",", ":"),
+        )
+        headers = {
+            "accept": "*/*",
+            "accept-language": "zh-TW,zh;q=0.9,en;q=0.8",
+            "content-type": "application/x-www-form-urlencoded;charset=utf-8",
+            "origin": "https://www.google.com",
+            "referer": query.url(),
+            "user-agent": DEFAULT_HTTP_USER_AGENT,
+            "x-same-domain": "1",
+            "x-goog-ext-259736195-jspb": jspb,
+            "x-goog-batchexecute-bgr": header,
+        }
+        body = "f.req=" + urllib.parse.quote(f_req, safe="") + "&"
+        try:
+            response = client.post(
+                url,
+                headers=headers,
+                content=body.encode("utf-8"),
+                timeout=self._remaining(deadline),
+            )
+        except httpx.TimeoutException as error:
+            raise TimeoutError("Google Flights 查詢逾時。") from error
+        except httpx.HTTPError as error:
+            raise GoogleFlightsSourceError(
+                f"Google Flights RPC request failed: {error}"
+            ) from error
+        status = getattr(response, "status_code", None)
+        if status != 200:
+            raise GoogleFlightsSourceError(
+                f"Google Flights RPC returned HTTP {status}."
+            )
+        text = getattr(response, "text", None)
+        if not isinstance(text, str) or not text:
+            raise GoogleFlightsSourceError(
+                "Google Flights RPC returned an empty response."
+            )
+        return text
+
+
 def _ensure_usable_html(html: str) -> None:
     if not html:
         raise GoogleFlightsSourceError("Google Flights returned an empty response.")
-    if "Verifying..." in html:
+    parser = LexborHTMLParser(html)
+    title_node = parser.css_first("title")
+    title = title_node.text().strip() if title_node is not None else ""
+    has_result_script = parser.css_first(r"script.ds\:1") is not None
+    for node in parser.css("script,style,noscript"):
+        node.decompose()
+    body_text = parser.body.text().strip() if parser.body is not None else ""
+    visible_text = f"{title}\n{body_text}"
+    lowered = visible_text.lower()
+    if "Verifying..." in visible_text or "automated queries" in lowered:
         raise GoogleFlightsSourceError("Google Flights served a verification page.")
-    if "sgsync" in html:
-        raise GoogleFlightsSourceError("Google Flights served an unusual traffic page.")
-    if "搜尋全球便宜航班並預訂機票" in html:
+    if (
+        "unusual traffic" in lowered
+        or "系統偵測到您的電腦網路送出的流量有異常情況" in visible_text
+        or "我們的系統偵測到您的電腦網路送出的流量有異常情況" in visible_text
+    ):
+        raise GoogleFlightsSourceError(
+            "Google Flights served an unusual traffic page."
+        )
+    if "搜尋全球便宜航班並預訂機票" in visible_text:
         raise GoogleFlightsSourceError(
             "Google Flights served a landing page instead of search results."
         )
-    if 'class="ds:1"' not in html:
+    if not has_result_script:
         raise GoogleFlightsSourceError(
             "Google Flights response has no result payload (possible challenge)."
         )
@@ -686,6 +1161,7 @@ class GoogleFlightsProvider:
         *,
         fetch_page: FetchPage | None = None,
         parse_page: ParsePage | None = None,
+        transport: GoogleFlightsHttpTransport | None = None,
         request_interval_seconds: float = 1.5,
         retry_delay_seconds: float = 2.0,
         per_request_timeout_seconds: float = 30.0,
@@ -703,13 +1179,21 @@ class GoogleFlightsProvider:
         )
         self._fetch_page = fetch_page
         self._parse_page = parse_page or parse_google_flights_page
+        self._transport = transport
 
     def _invoke_fetch(
-        self, query: GoogleFlightsQuery, timeout_seconds: float
+        self,
+        query: GoogleFlightsQuery,
+        timeout_seconds: float,
+        state: _SearchFetchState,
     ) -> GoogleFlightsPage:
         if self._fetch_page is not None:
             return self._fetch_page(query)
-        return _default_fetch_page(query, timeout_seconds=timeout_seconds)
+        if self._transport is None:
+            self._transport = GoogleFlightsHttpTransport()
+        return self._transport.fetch(
+            query, timeout_seconds=timeout_seconds, state=state
+        )
 
     def _wait_seconds(self, base: float) -> float:
         if base <= 0:
@@ -738,7 +1222,8 @@ class GoogleFlightsProvider:
         return (result,)
 
     async def close(self) -> None:
-        return None
+        if self._transport is not None:
+            self._transport.close()
 
     async def _search_date(
         self,
@@ -758,7 +1243,10 @@ class GoogleFlightsProvider:
             f"Google Flights 查詢逾時（超過 {overall_timeout:g} 秒）。"
         )
         last_error: Exception | None = None
+        fetch_state = _SearchFetchState()
         for attempt in range(self._max_attempts):
+            if fetch_state.fallback_attempted:
+                break
             remaining = overall_deadline - time.monotonic()
             if remaining <= 0:
                 if last_error is None:
@@ -766,7 +1254,9 @@ class GoogleFlightsProvider:
                 break
             try:
                 page = await asyncio.wait_for(
-                    asyncio.to_thread(self._invoke_fetch, query, remaining),
+                    asyncio.to_thread(
+                        self._invoke_fetch, query, remaining, fetch_state
+                    ),
                     timeout=remaining,
                 )
                 if page.html:
@@ -804,6 +1294,8 @@ class GoogleFlightsProvider:
                 last_error = TimeoutError(timeout_message)
             except Exception as error:  # noqa: BLE001 - classify then retry
                 last_error = error
+            if fetch_state.fallback_attempted:
+                break
             if attempt + 1 < self._max_attempts:
                 remaining_after = overall_deadline - time.monotonic()
                 if remaining_after <= 0:
