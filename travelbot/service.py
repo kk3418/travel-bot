@@ -31,7 +31,7 @@ from .bot.message import (
 # (api.py) and tests import them from travelbot.service.
 from .bot.texts import (
     GLOBAL_ERROR_MESSAGE,
-    LINE_HELP_MESSAGE,
+    LINE_SETTINGS_MESSAGE,
     LINE_WELCOME_MESSAGE_TEMPLATE,
     NO_PUSH_CONTENT_MESSAGE,
     QUERY_IN_PROGRESS_MESSAGE,
@@ -464,21 +464,21 @@ class TravelBotService:
         # A composed outcome is sent as a batch of 1-5 messages; one reply
         # carries the whole result and nothing remains to be pushed.
 
-    async def handle_help_command(
+    async def handle_settings_command(
         self,
         target: ReplyTarget,
         recipient: Recipient,
         command: SlashCommand,
     ) -> None:
-        """Handle LINE's /help command (Flex settings link + quick reply)."""
-        if command.action != "help" or recipient.channel != LINE_CHANNEL:
+        """Handle LINE's /settings command (Flex settings link)."""
+        if command.action != "settings" or recipient.channel != LINE_CHANNEL:
             return
         try:
             await self.transport.reply(
                 target,
                 (
                     StatusMessage(
-                        LINE_HELP_MESSAGE,
+                        LINE_SETTINGS_MESSAGE,
                         line_help_uri=self.line_settings_url(
                             recipient.user_id
                         ),
@@ -486,7 +486,7 @@ class TravelBotService:
                 ),
             )
         except TransportError:
-            logger.warning("Help reply failed.", exc_info=True)
+            logger.warning("Settings reply failed.", exc_info=True)
 
     @staticmethod
     def _telegram_settings_markup(url: str) -> dict[str, object]:
@@ -618,7 +618,7 @@ class TravelBotService:
             if command.action == "result":
                 await self.handle_immediate_query(event.target, event.recipient)
                 return
-            await self.handle_help_command(
+            await self.handle_settings_command(
                 event.target, event.recipient, command
             )
         except CommandError as error:

@@ -170,7 +170,7 @@ class LineWebAuthApiTests(LineWebApiTestBase):
         self.assertNotIn("SECRET-TOKEN-MARKER", echoed.text)
 
         expired = self.issue_short_token()
-        self.current = NOW + timedelta(minutes=10)
+        self.current = NOW + timedelta(minutes=30)
         response = await self.client.post(
             "/api/line-web/token/exchange", json={"token": expired}
         )
@@ -1822,7 +1822,7 @@ class LineWebWebhookTests(LineWebApiTestBase):
             body, self.settings.line_channel_secret
         )
 
-    async def test_AC9_removed_commands_help_and_result_through_webhook(self) -> None:
+    async def test_AC9_removed_commands_settings_and_result_through_webhook(self) -> None:
         body, headers = self._signed_payload(
             [
                 {
@@ -1830,7 +1830,7 @@ class LineWebWebhookTests(LineWebApiTestBase):
                     "webhookEventId": "evt-follow",
                     "replyToken": "rt-follow",
                     "source": {"type": "user", "userId": "U-new"},
-                    "message": {"id": "m-follow", "type": "text", "text": "/help"},
+                    "message": {"id": "m-follow", "type": "text", "text": "/settings"},
                 },
                 {
                     "type": "message",
@@ -1838,6 +1838,13 @@ class LineWebWebhookTests(LineWebApiTestBase):
                     "replyToken": "rt-old",
                     "source": {"type": "user", "userId": "U-unregistered"},
                     "message": {"id": "m-old", "type": "text", "text": "/destination KIX"},
+                },
+                {
+                    "type": "message",
+                    "webhookEventId": "evt-help-old",
+                    "replyToken": "rt-help-old",
+                    "source": {"type": "user", "userId": "U-help-old"},
+                    "message": {"id": "m-help-old", "type": "text", "text": "/help"},
                 },
                 {
                     "type": "postback",
@@ -1866,35 +1873,34 @@ class LineWebWebhookTests(LineWebApiTestBase):
             and bool(self.line.push_requests)
         )
 
-        # /help replies a Flex link with a real exchangeable short token
-        help_replies = [
+        # /settings replies a Flex link with a real exchangeable short token
+        settings_replies = [
             messages
             for key, messages in self.line.reply_requests
             if key == "rt-follow"
         ]
-        self.assertEqual(len(help_replies), 1)
-        help_message = help_replies[0][0]
-        self.assertIsInstance(help_message, StatusMessage)
-        self.assertTrue(help_message.line_help_uri.startswith(
+        self.assertEqual(len(settings_replies), 1)
+        settings_message = settings_replies[0][0]
+        self.assertIsInstance(settings_message, StatusMessage)
+        self.assertTrue(settings_message.line_help_uri.startswith(
             "https://line-settings.example.test/line/settings#token="
         ))
-        short_token = help_message.line_help_uri.split("#token=", 1)[1]
+        short_token = settings_message.line_help_uri.split("#token=", 1)[1]
         exchange = await self.client.post(
             "/api/line-web/token/exchange", json={"token": short_token}
         )
         self.assertEqual(exchange.status_code, 200)
         self.assertIn("token", exchange.json())
 
-        # Removed command / old postback: silent, no registry entry
-        self.assertNotIn(
-            "rt-old", [key for key, _ in self.line.reply_requests]
-        )
-        self.assertNotIn(
-            "rt-postback", [key for key, _ in self.line.reply_requests]
-        )
+        # Removed commands / old postback: silent, no registry entry
+        for key in ("rt-old", "rt-help-old", "rt-postback"):
+            self.assertNotIn(
+                key, [key for key, _ in self.line.reply_requests]
+            )
         registered = self.store.list_recipients()
         self.assertIn(("line", "U-new"), registered)
         self.assertNotIn(("line", "U-unregistered"), registered)
+        self.assertNotIn(("line", "U-help-old"), registered)
         self.assertNotIn(("line", "U-postback"), registered)
         self.assertEqual(
             self.store.get_user_search_settings("line:U-unregistered"),
@@ -1942,34 +1948,11 @@ class LineWebWebhookTests(LineWebApiTestBase):
         )
         self.assertNotIn("/destination", message.text)
         self.assertNotIn("/dates", message.text)
-        self.assertIn("/help", message.text)
+        self.assertIn("/settings", message.text)
+        self.assertIn("底部選單", message.text)
         rendered = self.line.rendered_reply_requests[0][0]
-        self.assertEqual(
-            rendered["quickReply"]["items"],
-            [
-                {
-                    "type": "action",
-                    "action": {
-                        "type": "message",
-                        "label": "立即查詢",
-                        "text": "/result",
-                    },
-                },
-                {
-                    "type": "action",
-                    "action": {
-                        "type": "uri",
-                        "label": "設定",
-                        "uri": rendered["quickReply"]["items"][1]["action"]["uri"],
-                    },
-                },
-            ],
-        )
-        self.assertTrue(
-            rendered["quickReply"]["items"][1]["action"]["uri"].startswith(
-                "https://line-settings.example.test/line/settings#token="
-            )
-        )
+        self.assertNotIn("quickReply", rendered)
+        self.assertEqual(rendered["type"], "text")
 
 
 if __name__ == "__main__":

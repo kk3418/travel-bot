@@ -12,8 +12,8 @@
 - 個人設定與 token 皆存 SQLite（資料表與 v3 additive migration 見 `configuration.md`）；schema version 不合時重建資料庫。升級注意：**既有使用者未設定回傳筆數者，個人查詢預設由最多 25 筆變 5 筆**。**舊版設定頁分頁**（未重新整理、載入舊 JS）與新 API 契約不完全相容：不送 top-level `result_limit`（按套用可能把回傳筆數重置為 5）、不送 `max_stops`（視為不限）、不送 `source`（保留既有選擇）、`airlines:null` 契約可能無法套用；**升級部署後請重新整理已開啟的設定頁分頁**。
 - 整表「套用」會把當下所有欄位（即使等於 config 預設）寫成個人 override；日後修改 config 預設不影響已按過套用的使用者。
 - 中斷後的 reply／push fallback（例如 `/result` ACK 後結果配送）為 at-least-once，可能重複一次；每日排程推播不補送、不重送；跨午夜才送達的推播只記入原本的 (日期, 時刻) slot，不占用新一天（隔天同時刻照常推）；排程 task 在送出前被取消會清除 claim，同日重新開啟未來時間仍可推播。
-- LINE quick reply 僅 iOS／Android 顯示；桌面版以 `/help` 的 Flex「開啟設定」按鈕作為設定入口。Telegram inline 按鈕與 LINE in-app browser 的實際開啟行為需真裝置確認。
-- 設定網頁 token：短效 10 分鐘一次性（在聊天訊息按鈕網址 fragment），長效 7 天存瀏覽器 `localStorage`；無登出／遠端撤銷 UI，清除瀏覽器資料或等過期即可（流程見 `web-settings.md`）。
+- LINE 訊息不附 quick reply；常駐底部 rich menu 只在行動版顯示（LINE for PC macOS／Windows 不顯示），桌面版以 `/settings` 的 Flex「開啟設定」按鈕作為設定入口。以 API 設定預設 rich menu（`selected:true` 預設展開、兩格「立即查詢」／「設定」）後，使用者需重新開啟聊天才生效（最長約 1 分鐘）。API 設定的 default 會覆蓋 LINE Official Account Manager 的 default，且 API `GET /v2/bot/richmenu/list` 看不到 OA Manager 建立的 rich menu；啟動 provisioning 只嘗試一次（失敗只 warning、需重啟服務重試）；若曾留下同名但無圖片的孤兒 rich menu（清理 DELETE 失敗），後續啟動只會 warning（set default 400，訊息提示需人工刪除）不自動重建，需人工刪除同名 rich menu。Telegram 只有 `/start` 歡迎訊息附 inline「開啟設定」按鈕；`/result`、每日推播、狀態／錯誤訊息都不附按鈕。Telegram inline 按鈕與 LINE in-app browser 的實際開啟行為需真裝置確認。
+- 設定網頁 token：短效 30 分鐘一次性（在聊天按鈕網址 fragment），於入口動作被處理當下簽發（LINE `/settings` 回覆、Telegram `/start`）；舊 URL 過期或已使用即失效、不自動續簽，需重新按 rich menu「設定」或傳 `/start` 取得新連結。長效 7 天存瀏覽器 `localStorage`；無登出／遠端撤銷 UI，清除瀏覽器資料或等過期即可（流程見 `web-settings.md`）。
 - 回傳筆數截取以原始最便宜前 N 筆為準：若前 N 筆有 LINE URL 過長或 Telegram 字元超限的 offer，依既有規則略過、不補入第 N 筆之後的行程。設定 25 時 Telegram 逐則送 5 個 `sendMessage`，短 burst 可能偶發 429（官方建議 ≤1 msg/sec），本服務不加額外節流，若遇到再評估。
 - 設定網頁日期使用原生 `<input type="date">`，實際手機外觀由瀏覽器／OS 決定；推播時間輸入使用一般文字鍵盤（可輸入冒號）；真手機鍵盤行為需人工確認。
 - 機場清單（16 國家／地區共 142 筆；亞洲僅收 2026 年 12 月冬季班表有定期直飛台灣的機場）與航空公司對照表（129 家）為 repo 內靜態資料，非即時外部清單（Google Flights 無可用的查詢 API）；清單外可手動輸入合法代碼。對照表僅供勾選與顯示名稱，**不限制**不限航空模式可回傳的航空公司。國家搜尋為子字串比對（輸入「德國」會同時命中機場名含「德國」的 LAS；「德國 法蘭克福」可精確選出 FRA）。

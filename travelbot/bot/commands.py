@@ -11,14 +11,15 @@ class CommandError(ValueError):
     pass
 
 
-# LINE keeps /result and /help; Telegram keeps /result (and /start, handled
-# by Telegram normalization). All personal settings moved to the shared web
-# settings page.
+# LINE keeps /result and /settings; Telegram keeps /result (and /start,
+# handled by Telegram normalization). All personal settings moved to the
+# shared web settings page.
 RESULT_COMMAND = "/result"
-HELP_COMMAND = "/help"
+SETTINGS_COMMAND = "/settings"
+REMOVED_HELP_COMMAND = "/help"
 
 RESULT_USAGE_MESSAGE = f"請直接傳送「{RESULT_COMMAND}」執行立即查詢。"
-HELP_USAGE_MESSAGE = f"請直接傳送「{HELP_COMMAND}」取得設定頁連結。"
+SETTINGS_USAGE_MESSAGE = f"請直接傳送「{SETTINGS_COMMAND}」取得設定頁連結。"
 
 REMOVED_SETTING_COMMANDS = frozenset(
     {
@@ -30,8 +31,11 @@ REMOVED_SETTING_COMMANDS = frozenset(
     }
 )
 REMOVED_QUERY_COMMAND = "/query"
-REMOVED_LINE_COMMANDS = REMOVED_SETTING_COMMANDS | {REMOVED_QUERY_COMMAND}
-REMOVED_TELEGRAM_COMMANDS = REMOVED_LINE_COMMANDS | {HELP_COMMAND}
+REMOVED_LINE_COMMANDS = (
+    REMOVED_SETTING_COMMANDS
+    | {REMOVED_QUERY_COMMAND, REMOVED_HELP_COMMAND}
+)
+REMOVED_TELEGRAM_COMMANDS = REMOVED_LINE_COMMANDS
 
 
 def _strip_bot_suffix(head: str) -> str:
@@ -90,8 +94,9 @@ def parse_slash_command(
 ) -> SlashCommand | None:
     """Parse one of the channel's supported slash commands.
 
-    LINE accepts ``/result`` and ``/help``; Telegram accepts only ``/result``
-    (``/start`` is handled by update normalization and ``/help`` was removed).
+    LINE accepts ``/result`` and ``/settings``; Telegram accepts only
+    ``/result`` (``/start`` is handled by update normalization and ``/help``
+    was removed).
     Telegram also strips an ``@botname`` suffix in group-style commands.
     Removed commands return None (the service ignores them before side
     effects); recognized commands with malformed arguments raise CommandError.
@@ -109,8 +114,8 @@ def parse_slash_command(
         if len(parts) != 1:
             raise CommandError(RESULT_USAGE_MESSAGE)
         return SlashCommand("result")
-    if channel == LINE_CHANNEL and head == HELP_COMMAND:
+    if channel == LINE_CHANNEL and head == SETTINGS_COMMAND:
         if len(parts) != 1:
-            raise CommandError(HELP_USAGE_MESSAGE)
-        return SlashCommand("help")
+            raise CommandError(SETTINGS_USAGE_MESSAGE)
+        return SlashCommand("settings")
     return None

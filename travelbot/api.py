@@ -63,6 +63,8 @@ def create_app(
     store: NotificationStore | None = None,
     start_scheduler: bool = True,
     clock: Callable[[], datetime] | None = None,
+    *,
+    provision_line_menu: bool = True,
 ) -> FastAPI:
     notification_store = store or NotificationStore(settings.state_path)
     web_auth = LineWebAuth(notification_store)
@@ -76,17 +78,11 @@ def create_app(
     else:
         flight_provider = provider
 
+    line_client: HttpLineClient | None = None
     telegram_client: HttpTelegramClient | None = None
-    service_holder: dict[str, TravelBotService] = {}
-
-    def line_settings_url(user_id: str) -> str:
-        return service_holder["service"].line_settings_url(user_id)
 
     if transport is None:
-        line_client = HttpLineClient(
-            settings.line_channel_access_token,
-            settings_url_factory=line_settings_url,
-        )
+        line_client = HttpLineClient(settings.line_channel_access_token)
         telegram_client = HttpTelegramClient(settings.telegram_bot_token)
         router = TransportRouter(
             {LINE_CHANNEL: line_client, TELEGRAM_CHANNEL: telegram_client}
@@ -105,7 +101,6 @@ def create_app(
         clock=clock,
         web_auth=web_auth,
     )
-    service_holder["service"] = service
     scheduler = DailyScheduler(settings, service)
 
     telegram_poller: TelegramPoller | None = None
@@ -115,13 +110,34 @@ def create_app(
         )
     background_tasks: set[asyncio.Task[Any]] = set()
 
+    async def _provision_line_rich_menu() -> None:
+        assert line_client is not None
+        try:
+            rich_menu_id = await line_client.ensure_default_rich_menu()
+            logger.info("LINE rich menu ready: %s", rich_menu_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("Could not provision LINE rich menu.", exc_info=True)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         if start_scheduler:
             await scheduler.start()
         if telegram_poller is not None:
             await telegram_poller.start()
+        provision_task: asyncio.Task[None] | None = None
+        if (
+            provision_line_menu
+            and line_client is not None
+            and line_client.configured
+        ):
+            provision_task = asyncio.create_task(_provision_line_rich_menu())
         yield
+        if provision_task is not None:
+            if not provision_task.done():
+                provision_task.cancel()
+            await asyncio.gather(provision_task, return_exceptions=True)
         if telegram_poller is not None:
             await telegram_poller.stop()
         await scheduler.stop()

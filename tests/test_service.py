@@ -35,7 +35,7 @@ from travelbot.bot.base import (
 from travelbot.bot.commands import parse_slash_command
 from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.bot.texts import (
-    LINE_HELP_MESSAGE,
+    LINE_SETTINGS_MESSAGE,
     SUPPORTED_COUNTRY_NAMES,
     SUPPORTED_COUNTRIES_LINE,
 )
@@ -188,7 +188,7 @@ class ServiceTestsBase(unittest.IsolatedAsyncioTestCase):
         if command.action == "result":
             await service.handle_immediate_query(target, recipient)
         else:
-            await service.handle_help_command(target, recipient, command)
+            await service.handle_settings_command(target, recipient, command)
 
     def seed_notify(
         self,
@@ -790,7 +790,7 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
                 recipient=line_recipient("U-new"),
                 target=ReplyTarget("r-new", user_id="U-new"),
                 kind="message",
-                text="/help",
+                text="/settings",
             )
         )
         self.assertEqual(
@@ -1034,10 +1034,10 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
         self.assertEqual(len(line.push_requests), pushes_before)
         self.assertEqual(len(provider.plans), 2)
 
-        # Non-search commands such as /help are not rate-limited.
+        # Non-search commands such as /settings are not rate-limited.
         replies_before = len(line.reply_requests)
         await service.handle_inbound(
-            make_inbound_event(LINE_CHANNEL, "U-a", "/help")
+            make_inbound_event(LINE_CHANNEL, "U-a", "/settings")
         )
         self.assertEqual(len(line.reply_requests), replies_before + 1)
         self.assertIn(
@@ -1647,7 +1647,7 @@ class DailyRunTests(ServiceTestsBase):
         )
         self.assertEqual(SUPPORTED_COUNTRIES_LINE, expected_line)
         self.assertNotIn("台灣", SUPPORTED_COUNTRIES_LINE)
-        self.assertNotIn("支援的國家／地區", LINE_HELP_MESSAGE)
+        self.assertNotIn("支援的國家／地區", LINE_SETTINGS_MESSAGE)
 
         service, provider, line = self.make_service(
             date_start=date(2027, 2, 8),
@@ -1660,9 +1660,10 @@ class DailyRunTests(ServiceTestsBase):
         self.assertIn("目前航線：TPE ⇄ FUK", text)
         self.assertIn("可用方式：", text)
         self.assertIn("/result", text)
-        self.assertIn("/help", text)
+        self.assertIn("/settings", text)
         self.assertIn("立即查詢", text)
         self.assertIn("設定", text)
+        self.assertNotIn("/help", text)
         self.assertEqual(provider.plans, [])
 
     async def test_follow_welcome_replies_with_current_route(self) -> None:
@@ -1701,7 +1702,8 @@ class DailyRunTests(ServiceTestsBase):
         self.assertIn("目前航線：TPE ⇄ KIX", text)
         self.assertNotIn("TPE ⇄ FUK", text)
         self.assertIn("/result", text)
-        self.assertIn("/help", text)
+        self.assertIn("/settings", text)
+        self.assertNotIn("/help", text)
         self.assertEqual(provider.plans, [])
         # Reading the welcome route must not persist normalized settings.
         self.assertEqual(

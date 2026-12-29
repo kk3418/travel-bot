@@ -28,8 +28,8 @@ class LineWebAuthTests(unittest.TestCase):
         self.store.close()
         self.temp_dir.cleanup()
 
-    def test_short_token_is_hashed_10_min_and_exchanged_for_7_day_long(self) -> None:
-        self.assertEqual(SHORT_TOKEN_TTL, timedelta(minutes=10))
+    def test_short_token_is_hashed_30_min_and_exchanged_for_7_day_long(self) -> None:
+        self.assertEqual(SHORT_TOKEN_TTL, timedelta(minutes=30))
         self.assertEqual(LONG_TOKEN_TTL, timedelta(days=7))
         short = self.auth.issue_short_token("line:U-1", now=NOW)
         self.assertGreaterEqual(len(short), 32)
@@ -43,15 +43,15 @@ class LineWebAuthTests(unittest.TestCase):
         self.assertIsNone(row["used_at_us"])
         self.assertEqual(
             row["expires_at_us"],
-            int((NOW + timedelta(minutes=10)).timestamp() * 1_000_000),
+            int((NOW + timedelta(minutes=30)).timestamp() * 1_000_000),
         )
 
         result = self.auth.exchange_short_token(
-            short, now=NOW + timedelta(minutes=9, seconds=59)
+            short, now=NOW + timedelta(minutes=29, seconds=59)
         )
         self.assertIsNotNone(result)
         long_token, expires_at = result
-        self.assertEqual(expires_at, NOW + timedelta(minutes=9, seconds=59, days=7))
+        self.assertEqual(expires_at, NOW + timedelta(minutes=29, seconds=59, days=7))
         self.assertNotEqual(long_token, short)
         long_row = self.store._connection.execute(
             "SELECT token_hash, user_key, expires_at_us FROM line_web_long_tokens"
@@ -69,7 +69,7 @@ class LineWebAuthTests(unittest.TestCase):
             "line:U-1",
         )
 
-    def test_AC11_short_token_is_single_use_and_expires_at_10_minutes(self) -> None:
+    def test_AC11_short_token_is_single_use_and_expires_at_30_minutes(self) -> None:
         short = self.auth.issue_short_token("line:U-1", now=NOW)
         first = self.auth.exchange_short_token(short, now=NOW)
         self.assertIsNotNone(first)
@@ -80,12 +80,12 @@ class LineWebAuthTests(unittest.TestCase):
         expired = self.auth.issue_short_token("line:U-2", now=NOW)
         self.assertIsNone(
             self.auth.exchange_short_token(
-                expired, now=NOW + timedelta(minutes=10)
+                expired, now=NOW + timedelta(minutes=30)
             )
         )
         self.assertIsNotNone(
             self.auth.exchange_short_token(
-                expired, now=NOW + timedelta(minutes=10) - timedelta(microseconds=1)
+                expired, now=NOW + timedelta(minutes=30) - timedelta(microseconds=1)
             )
         )
 

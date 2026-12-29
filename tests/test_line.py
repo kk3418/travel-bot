@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import itertools
 import json
 import unittest
 import unittest.mock
@@ -12,7 +11,6 @@ from datetime import date
 import httpx
 
 from tests.helpers import (
-    expected_line_quick_reply_items,
     make_offer,
     render_line_message,
 )
@@ -35,20 +33,12 @@ from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.models import SearchOutcome
 
 EMPTY_CAROUSEL = {"type": "carousel", "contents": []}
-SETTINGS_BASE = "https://line-settings.example.test/line/settings#token="
 
 
-def make_line_client(handler, *, factory=None) -> HttpLineClient:
-    if factory is None:
-        counter = itertools.count(1)
-
-        def factory(user_id: str) -> str:
-            return f"{SETTINGS_BASE}{user_id}-{next(counter)}"
-
+def make_line_client(handler) -> HttpLineClient:
     return HttpLineClient(
         "test-token",
         transport=httpx.MockTransport(handler),
-        settings_url_factory=factory,
     )
 
 
@@ -75,14 +65,7 @@ class LineApiClientTests(unittest.IsolatedAsyncioTestCase):
             requests.append(request)
             return httpx.Response(200, json={})
 
-        urls: list[str] = []
-
-        def factory(user_id: str) -> str:
-            url = f"{SETTINGS_BASE}{user_id}-{len(urls) + 1}"
-            urls.append(url)
-            return url
-
-        client = make_line_client(handler, factory=factory)
+        client = make_line_client(handler)
         await client.reply(
             ReplyTarget("reply-token", user_id="U-user"),
             (StatusMessage("查詢中"),),
@@ -99,21 +82,11 @@ class LineApiClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(push_payload["to"], "U-recipient")
         self.assertEqual(reply_payload["messages"][0]["text"], "查詢中")
         self.assertEqual(push_payload["messages"][0]["text"], "票價通知")
-        self.assertEqual(
-            reply_payload["messages"][0]["quickReply"]["items"],
-            expected_line_quick_reply_items(
-                SETTINGS_BASE + "U-user-1"
-            ),
-        )
-        self.assertEqual(
-            push_payload["messages"][0]["quickReply"]["items"],
-            expected_line_quick_reply_items(
-                SETTINGS_BASE + "U-recipient-2"
-            ),
-        )
+        self.assertNotIn("quickReply", reply_payload["messages"][0])
+        self.assertNotIn("quickReply", push_payload["messages"][0])
         self.assertNotEqual(reply_payload, push_payload)
 
-    async def test_each_message_object_gets_a_fresh_settings_url(self) -> None:
+    async def test_AC3_every_message_object_has_no_quick_reply(self) -> None:
         requests: list[httpx.Request] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -123,20 +96,24 @@ class LineApiClientTests(unittest.IsolatedAsyncioTestCase):
         client = make_line_client(handler)
         await client.push(
             "U-recipient",
-            (StatusMessage("一"), StatusMessage("二"), StatusMessage("三")),
+            (
+                StatusMessage("一"),
+                CarouselMessage(offers=(make_offer(),)),
+                StatusMessage(
+                    "需要調整設定嗎？",
+                    line_help_uri=(
+                        "https://line.example.test/line/settings#token=short"
+                    ),
+                ),
+            ),
         )
         await client.close()
         payload = json.loads(requests[0].read())
-        uris = [
-            message["quickReply"]["items"][1]["action"]["uri"]
-            for message in payload["messages"]
-        ]
-        self.assertEqual(len(set(uris)), 3)
-        self.assertTrue(
-            all(uri.startswith(SETTINGS_BASE) for uri in uris)
-        )
+        self.assertEqual(len(payload["messages"]), 3)
+        for message in payload["messages"]:
+            self.assertNotIn("quickReply", message)
 
-    async def test_reply_requires_user_id_and_factory(self) -> None:
+    async def test_reply_requires_user_id(self) -> None:
         client = make_line_client(
             lambda request: httpx.Response(200, json={})
         )
@@ -145,19 +122,6 @@ class LineApiClientTests(unittest.IsolatedAsyncioTestCase):
                 ReplyTarget("reply-token"), (StatusMessage("測試"),)
             )
         await client.close()
-
-        no_factory = HttpLineClient(
-            "test-token",
-            transport=httpx.MockTransport(
-                lambda request: httpx.Response(200, json={})
-            ),
-        )
-        with self.assertRaises(LineApiError):
-            await no_factory.reply(
-                ReplyTarget("reply-token", user_id="U-1"),
-                (StatusMessage("測試"),),
-            )
-        await no_factory.close()
 
     async def test_batch_request_accepts_five_message_objects(self) -> None:
         requests: list[httpx.Request] = []
@@ -210,12 +174,7 @@ class LineApiClientTests(unittest.IsolatedAsyncioTestCase):
             payload["messages"][0]["altText"],
             "TPE ⇄ FUK 低價機票提醒：1 筆，最低 NT$16,780",
         )
-        self.assertEqual(
-            payload["messages"][0]["quickReply"]["items"],
-            expected_line_quick_reply_items(
-                f"{SETTINGS_BASE}U-recipient-1"
-            ),
-        )
+        self.assertNotIn("quickReply", payload["messages"][0])
 
     async def test_line_api_error_is_reported(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -288,44 +247,22 @@ class LineRenderLimitTests(unittest.TestCase):
         self.assertFalse(flex_payload_fits(oversized))
 
 
-class LineQuickReplyAndHelpRenderTests(unittest.TestCase):
-    def test_AC8_text_message_has_two_buttons_in_order(self) -> None:
-        payload = render_line_message(
-            StatusMessage("查詢中"),
-            settings_uri="https://line.example.test/line/settings#token=abc",
-        )
-        self.assertEqual(payload["type"], "text")
-        self.assertEqual(
-            payload["quickReply"]["items"],
-            expected_line_quick_reply_items(
-                "https://line.example.test/line/settings#token=abc"
-            ),
-        )
-        self.assertEqual(len(payload["quickReply"]["items"]), 2)
-        self.assertLessEqual(len(payload["quickReply"]["items"]), 13)
-
-    def test_AC8_carousel_and_help_share_two_button_quick_reply(self) -> None:
+class LineRenderTests(unittest.TestCase):
+    def test_AC3_text_carousel_and_settings_flex_have_no_quick_reply(self) -> None:
         for message in (
+            StatusMessage("查詢中"),
             CarouselMessage(offers=(make_offer(),)),
             StatusMessage(
                 "需要調整設定嗎？",
-                line_help_uri="https://line.example.test/line/settings#token=help-short",
+                line_help_uri="https://line.example.test/line/settings#token=short",
             ),
         ):
             with self.subTest(message=type(message).__name__):
-                payload = render_line_message(
-                    message,
-                    settings_uri="https://line.example.test/line/settings#token=qr",
-                )
-                self.assertEqual(
-                    payload["quickReply"]["items"],
-                    expected_line_quick_reply_items(
-                        "https://line.example.test/line/settings#token=qr"
-                    ),
-                )
+                payload = render_line_message(message)
+                self.assertNotIn("quickReply", payload)
                 self.assertNotIn("datetimepicker", json.dumps(payload))
 
-    def test_AC_ADD6_help_renders_flex_bubble_with_uri_button(self) -> None:
+    def test_AC_ADD6_settings_renders_flex_bubble_with_uri_button(self) -> None:
         uri = "https://line.example.test/line/settings#token=short-1"
         payload = render_line_message(
             StatusMessage("需要調整設定嗎？", line_help_uri=uri)
@@ -347,9 +284,7 @@ class LineQuickReplyAndHelpRenderTests(unittest.TestCase):
                 },
             },
         )
-        items = payload["quickReply"]["items"]
-        self.assertEqual(items[0]["action"]["label"], "立即查詢")
-        self.assertEqual(items[1]["action"]["label"], "設定")
+        self.assertNotIn("quickReply", payload)
 
     def test_help_uri_must_be_https_within_limit(self) -> None:
         for bad_uri in (
@@ -364,26 +299,26 @@ class LineQuickReplyAndHelpRenderTests(unittest.TestCase):
                         StatusMessage("說明", line_help_uri=bad_uri)
                     )
 
-    def test_AC8_uri_action_accepts_uppercase_https_scheme(self) -> None:
+    def test_help_uri_accepts_uppercase_https_scheme(self) -> None:
         payload = render_line_message(
-            StatusMessage("查詢中"),
-            settings_uri="HTTPS://line.example.test/line/settings#token=abc",
+            StatusMessage(
+                "說明",
+                line_help_uri="HTTPS://line.example.test/line/settings#token=abc",
+            )
         )
         self.assertEqual(
-            payload["quickReply"]["items"][1]["action"]["uri"],
+            payload["contents"]["body"]["contents"][1]["action"]["uri"],
             "HTTPS://line.example.test/line/settings#token=abc",
         )
 
-    def test_AC8_uri_action_rejects_backslash(self) -> None:
+    def test_help_uri_rejects_backslash(self) -> None:
         with self.assertRaises(LineApiError):
             render_line_message(
-                StatusMessage("查詢中"),
-                settings_uri="https://line.example.test\\line#token=abc",
+                StatusMessage(
+                    "查詢中",
+                    line_help_uri="https://line.example.test\\line#token=abc",
+                )
             )
-
-    def test_message_objects_requires_factory(self) -> None:
-        with self.assertRaises(LineApiError):
-            _message_objects((StatusMessage("查詢中"),))
 
 
 class LineResultCompositionTests(unittest.TestCase):
@@ -405,10 +340,7 @@ class LineResultCompositionTests(unittest.TestCase):
         for message in messages:
             payload = render_line_message(message)
             self.assertEqual(payload["type"], "flex")
-            self.assertEqual(
-                payload["quickReply"]["items"],
-                expected_line_quick_reply_items(),
-            )
+            self.assertNotIn("quickReply", payload)
             self.assertIn(
                 f"{len(message.offers)} 筆",
                 payload["altText"],
@@ -673,13 +605,7 @@ class LineResultCompositionTests(unittest.TestCase):
         )
         delivered = [offer for message in messages for offer in message.offers]
         self.assertEqual(delivered, list(offers[:25]))
-        payloads = [
-            _message_objects(
-                (message,),
-                settings_url_factory=lambda: "https://example.test/settings",
-            )[0]
-            for message in messages
-        ]
+        payloads = [_message_objects((message,))[0] for message in messages]
         self.assertEqual(len(payloads), 5)
         for payload in payloads:
             self.assertEqual(payload["type"], "flex")

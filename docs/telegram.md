@@ -9,12 +9,12 @@ bot 同時支援 Telegram（long polling，不需 HTTPS tunnel）；與 LINE 共
 
 ## 指令與設定入口
 
-Telegram 提供兩個 slash 指令（英文指令、繁中回覆）；設定入口在 `/start` 的 inline URL 按鈕。
+Telegram 提供兩個 slash 指令（英文指令、繁中回覆）；設定入口只在 `/start` 歡迎訊息的 inline URL 按鈕（`/result` ACK／結果／狀態、每日推播、錯誤狀態都不附按鈕）。
 
 | 指令 | 行為 |
 | --- | --- |
-| `/result` | 立即查詢目前設定；帶參數回「請直接傳送「/result」執行立即查詢。」。查詢、ACK、push、快取與限流流程與 LINE 相同（見 `line.md`）。`/result@botname` 後綴亦接受。 |
-| `/start` | 歡迎訊息：顯示該 chat 當下有效航線（個人設定優先、未設定 fallback config，純讀不寫回）、支援的國家／地區（16 個、不含台灣）、引導 `/result`，附 inline URL 按鈕「**開啟設定**」（`{PUBLIC_BASE_URL}/line/settings#token=<短效 token>`，綁定 `telegram:<chat id>`、10 分鐘、一次性）。`/start@botname` 亦接受。 |
+| `/result` | 立即查詢目前設定；帶參數回「請直接傳送「/result」執行立即查詢。」。查詢、ACK、push、快取與限流流程與 LINE 相同（見 `line.md`）；ACK、結果與狀態訊息都不附按鈕。`/result@botname` 後綴亦接受。 |
+| `/start` | 歡迎訊息：顯示該 chat 當下有效航線（個人設定優先、未設定 fallback config，純讀不寫回）、支援的國家／地區（16 個、不含台灣）、引導 `/result`，附 inline URL 按鈕「**開啟設定**」（`{PUBLIC_BASE_URL}/line/settings#token=<短效 token>`，綁定 `telegram:<chat id>`；token 在 `/start` 被處理當下簽發，30 分鐘、一次性）。`/start@botname` 亦接受。 |
 
 - 啟動 polling 時自動 `setMyCommands` 註冊 `start`「開始使用與查看指令說明」、`result`「立即查詢」；失敗記 warning、不影響 polling，下次成功時更新選單。
 - 「開啟設定」開啟與 LINE 相同的設定網頁；token 換發與認證見 `web-settings.md`。

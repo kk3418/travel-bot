@@ -33,7 +33,7 @@ Node.js 僅用於前端 JS 測試；其餘測試使用離線 fixtures 與 fake t
 | 文件 | 內容 |
 | --- | --- |
 | [docs/overview.md](docs/overview.md) | 架構與資料流、查詢管線、快取／限流模型 |
-| [docs/line.md](docs/line.md) | LINE 行為：quick reply 按鈕、`/result`、`/help`、設定頁入口、登記與 unfollow |
+| [docs/line.md](docs/line.md) | LINE 行為：rich menu、`/result`、`/settings`、設定頁入口、登記與 unfollow |
 | [docs/web-settings.md](docs/web-settings.md) | LINE＋Telegram 共用設定網頁、`/api/line-web/*` 契約、token 認證、各欄位與套用／還原行為 |
 | [docs/telegram.md](docs/telegram.md) | Telegram 行為：long polling、`/result`／`/start`、inline 開啟設定按鈕、呈現格式 |
 | [docs/configuration.md](docs/configuration.md) | `config.json` 全欄位、`.env` 變數（含必填 `PUBLIC_BASE_URL`）、個人設定與 token 儲存 |
