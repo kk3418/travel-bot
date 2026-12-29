@@ -8,7 +8,7 @@ LINE 與 Telegram 使用者都透過同一個單頁設定網頁 `GET /line/setti
 | --- | --- |
 | `GET /line/settings` | 單頁 HTML（無設定值、無 token）；CSS／JS 直接內嵌於同一份 HTML（CSP 以 `sha256-...` hash 放行），瀏覽器只需一次文件請求，避免 ngrok 免費方案瀏覽器警告頁攔截子資源；頁面先顯示「正在載入設定，請稍候…」，載入完成或錯誤才切換畫面。回應含 `Cache-Control: no-store`、`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff` 與嚴格 CSP（僅同源 API 連線）。 |
 | `GET /line/settings/assets/settings.css` | 樣式表資源（頁面已內嵌；保留路徑供測試／直接檢視）。 |
-| `GET /line/settings/assets/logic.js` | 前端純邏輯（日期調整、機場／航空公司搜尋、航空公司代碼正規化、草稿比較、通知時間驗證、金額／時長格式、URL 驗證），可由 Node 測試；已內嵌於頁面。 |
+| `GET /line/settings/assets/logic.js` | 前端純邏輯（日期調整、機場／航空公司搜尋、航空公司代碼正規化、草稿比較、通知時間驗證、金額／時長／班機時間格式、URL 驗證），可由 Node 測試；已內嵌於頁面。 |
 | `GET /line/settings/assets/settings.js` | 頁面控制、token 換發、草稿／套用／還原、toast、API 呼叫與結果列表渲染（動態文字一律 `textContent`，不用 `innerHTML`／`eval`）；已內嵌於頁面。 |
 
 ## 認證流程（短效 token → 長效 token）
