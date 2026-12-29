@@ -107,7 +107,6 @@ class DateSearchResult:
 class SearchOutcome:
     status: Literal[
         "unconfigured",
-        "quota_exhausted",
         "rate_limited",
         "error",
         "no_results",

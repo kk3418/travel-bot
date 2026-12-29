@@ -2,9 +2,8 @@
   "timezone": "Asia/Taipei",
   "origin": "TPE",
   "destination": "FUK",
-  "daily_search_limit": 10,
   "rate_limit": {
-    "max_queries": 10,
+    "max_queries": 15,
     "window_minutes": 60
   },
   "state_file": "data/travelbot.sqlite3"

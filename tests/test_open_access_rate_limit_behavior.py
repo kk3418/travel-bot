@@ -1,11 +1,11 @@
-"""Real-socket smoke tests for open access and the global rate limit.
+"""Real-socket smoke tests for open access and the per-user rate limit.
 
 Retained from the previous full behavior layer: this file now keeps two
 end-to-end smokes over a real uvicorn socket (signed LINE webhook, real
 SQLite, in-process fakes for provider/transports) — open-access
-registration/import/unfollow and the short-window rate limit over HTTP and
-chat. The detailed per-AC matrices live in test_api.py / test_service.py /
-test_explore_flights_price_api.py.
+registration/import/unfollow and the per-user short-window rate limit over
+HTTP and chat. The detailed per-AC matrices live in test_api.py /
+test_service.py / test_explore_flights_price_api.py.
 """
 
 from __future__ import annotations
@@ -41,7 +41,6 @@ BASE_CONFIG = {
     "timezone": "Asia/Taipei",
     "origin": "TPE",
     "destination": "FUK",
-    "daily_search_limit": 10,
     "state_file": "data/travelbot.sqlite3",
 }
 
@@ -336,13 +335,12 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
         finally:
             app2.state.store.close()
 
-    async def test_AC6_AC7_AC8_AC9_AC10_real_http_rate_limit_cache_http_and_push(
+    async def test_AC4_AC5_AC9_real_http_per_user_rate_limit_cache_and_push(
         self,
     ) -> None:
         config_path = write_config(
             self.root,
-            rate_limit={"max_queries": 2, "window_minutes": 60},
-            daily_search_limit=10,
+            rate_limit={"max_queries": 1, "window_minutes": 60},
         )
         settings = load_settings(
             config_path,
@@ -367,7 +365,8 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
             async with httpx.AsyncClient(
                 base_url=f"http://127.0.0.1:{port}"
             ) as client:
-                # Search 1: chat /result from the legacy user (FUK).
+                # Search 1: chat /result from the legacy user (FUK) uses up
+                # line:U-a's one-query window.
                 line.reply_event.clear()
                 line.push_event.clear()
                 await self._post_line_events(
@@ -378,12 +377,39 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(line.reply_event.wait(), timeout=2)
                 await asyncio.wait_for(line.push_event.wait(), timeout=2)
                 self.assertEqual(len(provider.plans), 1)
-                self.assertEqual(app.state.store.search_count(NOW.date()), 1)
                 self.assertEqual(
-                    app.state.store.recent_search_count(NOW, 60), 1
+                    app.state.store.recent_search_count(
+                        NOW, 60, user_key="line:U-a"
+                    ),
+                    1,
                 )
 
-                # Search 2: HTTP query with another destination.
+                # AC-5: the exhausted user's same-criteria repeat is a cache
+                # hit — replied with a carousel, not rate-limited, uncounted.
+                line.reply_event.clear()
+                push_requests_before = len(line.push_requests)
+                await self._post_line_events(
+                    client,
+                    settings,
+                    [self._message_event("q-a-cache", "U-a", "/result")],
+                )
+                await asyncio.wait_for(line.reply_event.wait(), timeout=2)
+                self.assertIsInstance(
+                    line.reply_requests[-1][1][0], CarouselMessage
+                )
+                self.assertEqual(
+                    len(line.push_requests), push_requests_before
+                )
+                self.assertEqual(len(provider.plans), 1)
+                self.assertEqual(
+                    app.state.store.recent_search_count(
+                        NOW, 60, user_key="line:U-a"
+                    ),
+                    1,
+                )
+
+                # AC-4: another entry (the HTTP pseudo-user) is unaffected by
+                # line:U-a's exhausted window.
                 headers = {"Authorization": f"Bearer {TOKEN}"}
                 second = await client.get(
                     QUERY_PATH,
@@ -393,12 +419,15 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(second.status_code, 200)
                 self.assertEqual(second.json()["status"], "results")
                 self.assertEqual(len(provider.plans), 2)
-                self.assertEqual(app.state.store.search_count(NOW.date()), 2)
                 self.assertEqual(
-                    app.state.store.recent_search_count(NOW, 60), 2
+                    app.state.store.recent_search_count(
+                        NOW, 60, user_key="http:query-token"
+                    ),
+                    1,
                 )
 
-                # HTTP short-window limit returns 429 without provider/quota.
+                # AC-9: the HTTP entry hits its own limit on the next cache
+                # miss and returns the documented 429 contract.
                 limited = await client.get(
                     QUERY_PATH,
                     headers=headers,
@@ -413,9 +442,8 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                     },
                 )
                 self.assertEqual(len(provider.plans), 2)
-                self.assertEqual(app.state.store.search_count(NOW.date()), 2)
 
-                # Cache hit still succeeds over HTTP while rate-limited.
+                # AC-5: cache hit still succeeds over HTTP while limited.
                 cached_http = await client.get(
                     QUERY_PATH,
                     headers=headers,
@@ -425,8 +453,8 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(cached_http.json()["status"], "results")
                 self.assertEqual(len(provider.plans), 2)
 
-                # A new user can call /help (accepted and registered), then
-                # their uncached /result gets a direct rate reply (no ACK/push).
+                # AC-4: a fresh user still searches while the others are
+                # limited; their uncached NRT query reaches the provider.
                 line.reply_event.clear()
                 line.push_event.clear()
                 await self._post_line_events(
@@ -448,30 +476,37 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                     [self._message_event("q-c", "U-c", "/result")],
                 )
                 await asyncio.wait_for(line.reply_event.wait(), timeout=2)
+                await asyncio.wait_for(line.push_event.wait(), timeout=2)
+                self.assertEqual(len(provider.plans), 3)
                 self.assertEqual(
-                    line.reply_requests[-1][1][0].text, RATE_LIMITED_MESSAGE
+                    app.state.store.recent_search_count(
+                        NOW, 60, user_key="line:U-c"
+                    ),
+                    1,
                 )
-                # No push request for the rate-limited direct reply.
-                self.assertEqual(len(line.push_requests), 1)
-                self.assertEqual(len(line.pushes), 1)
-                self.assertEqual(len(provider.plans), 2)
-                self.assertEqual(app.state.store.search_count(NOW.date()), 2)
 
-                # Chat cache hit (U-a default FUK) still replies with carousel.
+                # The now-exhausted U-c gets a direct rate-limited reply (no
+                # ACK, no push) on their next cache miss.
+                app.state.store.save_user_search_settings(
+                    "line:U-c",
+                    UserSearchSettings(destination="OKA"),
+                    NOW,
+                )
                 line.reply_event.clear()
                 push_requests_before = len(line.push_requests)
                 await self._post_line_events(
                     client,
                     settings,
-                    [self._message_event("q-a-cache", "U-a", "/result")],
+                    [self._message_event("q-c-limited", "U-c", "/result")],
                 )
                 await asyncio.wait_for(line.reply_event.wait(), timeout=2)
-                self.assertIsInstance(
-                    line.reply_requests[-1][1][0], CarouselMessage
+                self.assertEqual(
+                    line.reply_requests[-1][1][0].text, RATE_LIMITED_MESSAGE
                 )
                 self.assertEqual(
                     len(line.push_requests), push_requests_before
                 )
+                self.assertEqual(len(provider.plans), 3)
 
                 # Non-search commands keep working while rate-limited: /days
                 # is silent, while /help returns the settings link.
@@ -485,7 +520,7 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(line.reply_requests), replies_before)
                 self.assertEqual(
                     app.state.store.get_user_search_settings("line:U-c"),
-                    UserSearchSettings(destination="NRT"),
+                    UserSearchSettings(destination="OKA"),
                 )
                 line.reply_event.clear()
                 await self._post_line_events(
@@ -511,18 +546,18 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                         app.state.store, key, "09:00", NOW.date(), NOW
                     )
 
-                # Daily push is not blocked by the short limit but still
-                # records a provider search event. U-a and U-b have cached
-                # groups (U-b is not registered yet? use U-c's uncached NRT).
+                # The daily push is never blocked by the per-user limit even
+                # though both recipients are at theirs; U-c's uncached OKA
+                # group reaches the provider as an unattributed search.
                 result = await app.state.service.run_daily_search(NOW)
                 self.assertEqual(result.status, "notified")
-                self.assertEqual(len(provider.plans), 3)
-                self.assertEqual(app.state.store.search_count(NOW.date()), 3)
+                self.assertEqual(len(provider.plans), 4)
                 self.assertEqual(
-                    app.state.store.recent_search_count(NOW, 60), 3
+                    app.state.store.recent_search_count(
+                        NOW, 60, user_key="line:U-c"
+                    ),
+                    1,
                 )
-                # U-a received the LINE daily push for its cached FUK group
-                # and U-c's NRT group was searched and pushed.
                 self.assertTrue(
                     any(
                         recipient == "U-a"
@@ -537,7 +572,6 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 )
         finally:
             await _stop_server(server, task)
-
 
 if __name__ == "__main__":
     unittest.main()

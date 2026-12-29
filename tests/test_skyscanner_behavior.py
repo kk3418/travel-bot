@@ -17,6 +17,7 @@ from pathlib import Path
 import httpx
 
 from tests.helpers import (
+    search_event_count,
     NOW,
     FakeLineClient,
     FakeTelegramClient,
@@ -239,7 +240,7 @@ class SkyscannerBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 for method, url in self.skyscanner_client.calls
             )
         )
-        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(search_event_count(self.store), 1)
 
         # Cache hit: same selected source/date returns cached offers without
         # another provider/HTTP call.
@@ -250,7 +251,7 @@ class SkyscannerBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(query_a_cached.status_code, 200)
         self.assertEqual(query_a_cached.json(), payload_a)
         self.assertEqual(len(self.skyscanner_client.calls), calls_before)
-        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(search_event_count(self.store), 1)
 
         # Legacy settings payload omitting source preserves Skyscanner.
         legacy = self.settings_body(destination="KIX")
@@ -289,7 +290,7 @@ class SkyscannerBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(query_b.json()["offers"][0]["source"], "Google Flights")
         self.assertEqual(len(self.google.plans), 1)
         self.assertEqual(self.google.plans[0].source, "google")
-        self.assertEqual(self.store.search_count(NOW.date()), 2)
+        self.assertEqual(search_event_count(self.store), 2)
 
         # HTTP API has no per-user setting and uses the system default
         # Skyscanner; it shares the same criteria cache (quota unchanged).
@@ -307,7 +308,7 @@ class SkyscannerBehaviorTests(unittest.IsolatedAsyncioTestCase):
             api_response.json()["offers"][0]["source"], "Skyscanner"
         )
         self.assertEqual(len(self.google.plans), 1)
-        self.assertEqual(self.store.search_count(NOW.date()), 2)
+        self.assertEqual(search_event_count(self.store), 2)
 
     async def test_AC6_legacy_v3_db_serves_and_migrates_source_over_real_http(self) -> None:
         # Reuse the temp database by writing a legacy-shaped current row and

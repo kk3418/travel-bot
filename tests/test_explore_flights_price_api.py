@@ -11,6 +11,7 @@ import httpx
 
 from travelbot.bot.base import ReplyTarget
 from tests.helpers import (
+    search_event_count,
     NOW,
     BlockingProvider,
     FakeFlightProvider,
@@ -23,6 +24,7 @@ from tests.helpers import (
     seed_notify_setting,
 )
 from travelbot.api import (
+    HTTP_API_RATE_LIMIT_KEY,
     QUERY_TOKEN_UNCONFIGURED_MESSAGE,
     _authorized,
     _serialize_outcome,
@@ -32,7 +34,7 @@ from travelbot.serialization import QUERY_NO_RESULTS_MESSAGE
 from travelbot.models import SearchOutcome, UserSearchSettings
 from travelbot.service import (
     GLOBAL_ERROR_MESSAGE,
-    QUOTA_EXHAUSTED_MESSAGE,
+    QUERY_IN_PROGRESS_MESSAGE,
     RATE_LIMITED_MESSAGE,
     SOURCE_UNCONFIGURED_MESSAGE,
 )
@@ -77,7 +79,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.settings = make_settings(
-            Path(self.temp_dir.name), query_token=TOKEN, daily_search_limit=10
+            Path(self.temp_dir.name), query_token=TOKEN
         )
         self.store = NotificationStore(Path(self.temp_dir.name) / "state.sqlite3")
         self.provider = FakeFlightProvider(results=pair_results())
@@ -158,7 +160,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.status_code, 200)
         self.assertEqual(first.content, second.content)
         self.assertEqual(len(self.provider.plans), 1)
-        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(search_event_count(self.store), 1)
 
     async def test_ac9_parameters_override_config_and_share_cache_by_effective_key(
         self,
@@ -236,7 +238,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(again_unrestricted.content, unrestricted.content)
         self.assertEqual(again_restricted.content, restricted.content)
         self.assertEqual(len(self.provider.plans), 2)
-        self.assertEqual(self.store.search_count(NOW.date()), 2)
+        self.assertEqual(search_event_count(self.store), 2)
 
     async def test_ac9_partial_parameters_fallback_independently(self) -> None:
         response = await self.client.get(
@@ -297,7 +299,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(body["field"], "date_start")
                 self.assertTrue(body["message"])
         self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(NOW.date()), 0)
+        self.assertEqual(search_event_count(self.store), 0)
 
         explicit_end = date(2027, 2, 21)
         self.provider.results = pair_results(DEFAULT_START, explicit_end)
@@ -384,7 +386,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(body["field"], field)
                 self.assertTrue(body["message"])
         self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(NOW.date()), 0)
+        self.assertEqual(search_event_count(self.store), 0)
 
     async def test_AC_A16_trip_days_is_ignored(self) -> None:
         self.provider.results = pair_results(EXPLICIT_START, EXPLICIT_END)
@@ -420,7 +422,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.content, first.content)
         self.assertEqual(len(self.provider.plans), 1)
-        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(search_event_count(self.store), 1)
 
         self.provider.results = pair_results()
         default_response = await self.client.get(
@@ -481,7 +483,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.status_code, 200)
         self.assertEqual(response.content, second.content)
         self.assertEqual(len(self.provider.plans), 1)
-        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(search_event_count(self.store), 1)
 
         third = await self.client.get(
             QUERY_PATH,
@@ -495,7 +497,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(third.status_code, 200)
         self.assertEqual(len(self.provider.plans), 2)
         self.assertEqual(self.provider.plans[1].airlines, ("CI",))
-        self.assertEqual(self.store.search_count(NOW.date()), 2)
+        self.assertEqual(search_event_count(self.store), 2)
 
     async def test_AC_A15_invalid_airlines_return_400_field_airlines(
         self,
@@ -524,7 +526,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(body["field"], "airlines")
                 self.assertTrue(body["message"])
         self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(NOW.date()), 0)
+        self.assertEqual(search_event_count(self.store), 0)
 
     async def test_AC_A16_same_day_and_destination_validation(self) -> None:
         self.provider.results = (
@@ -653,7 +655,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.status_code, 200)
         self.assertEqual(first.content, second.content)
         self.assertEqual(len(self.provider.plans), 1)
-        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(search_event_count(self.store), 1)
 
         third = await self.client.get(
             QUERY_PATH,
@@ -667,7 +669,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(third.status_code, 200)
         self.assertEqual(len(self.provider.plans), 2)
         self.assertEqual(self.provider.plans[1].airlines, ("BR", "CI", "JL"))
-        self.assertEqual(self.store.search_count(NOW.date()), 2)
+        self.assertEqual(search_event_count(self.store), 2)
 
         fourth = await self.client.get(
             QUERY_PATH,
@@ -681,7 +683,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fourth.status_code, 200)
         self.assertEqual(first.content, fourth.content)
         self.assertEqual(len(self.provider.plans), 2)
-        self.assertEqual(self.store.search_count(NOW.date()), 2)
+        self.assertEqual(search_event_count(self.store), 2)
 
     async def test_AC_A17_failed_date_keeps_error_contract_and_failed_dates_field(
         self,
@@ -713,23 +715,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
             EXPLICIT_START,
         )
         self.assertEqual(len(self.provider.plans), 1)
-        self.assertEqual(self.store.search_count(NOW.date()), 1)
-
-    async def test_ac3_quota_exhausted_returns_status_without_search(self) -> None:
-        for _ in range(10):
-            self.assertEqual(
-                self.store.claim_search(
-                    NOW.date(), NOW, daily_limit=self.settings.daily_search_limit
-                ),
-                "claimed",
-            )
-        response = await self.client.get(QUERY_PATH, headers=self._auth_headers())
-        self.assertEqual(response.status_code, 200)
-        payload = response.json()
-        self.assertEqual(payload["status"], "quota_exhausted")
-        self.assertEqual(payload["message"], QUOTA_EXHAUSTED_MESSAGE)
-        self.assertEqual(payload["offers"], [])
-        self.assertEqual(len(self.provider.plans), 0)
+        self.assertEqual(search_event_count(self.store), 1)
 
     async def test_AC9_rate_limited_returns_429_and_cache_still_works(self) -> None:
         settings = make_settings(
@@ -768,7 +754,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(first.status_code, 200)
                 self.assertEqual(first.json()["status"], "results")
                 self.assertEqual(len(provider.plans), 1)
-                self.assertEqual(store.search_count(NOW.date()), 1)
+                self.assertEqual(search_event_count(store), 1)
 
                 limited = await client.get(
                     QUERY_PATH, headers=self._auth_headers()
@@ -782,8 +768,8 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
                     },
                 )
                 self.assertEqual(len(provider.plans), 1)
-                self.assertEqual(store.search_count(NOW.date()), 1)
-                self.assertEqual(store.recent_search_count(NOW, 60), 1)
+                self.assertEqual(search_event_count(store), 1)
+                self.assertEqual(store.recent_search_count(NOW, 60, user_key=HTTP_API_RATE_LIMIT_KEY), 1)
 
                 cached = await client.get(
                     QUERY_PATH,
@@ -798,13 +784,13 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(cached.json()["status"], "results")
                 self.assertEqual(cached.content, first.content)
                 self.assertEqual(len(provider.plans), 1)
-                self.assertEqual(store.search_count(NOW.date()), 1)
+                self.assertEqual(search_event_count(store), 1)
                 self.assertEqual(line.replies, [])
                 self.assertEqual(line.pushes, [])
         finally:
             store.close()
 
-    async def test_AC9_rate_limit_preserves_auth_validation_and_quota_contracts(
+    async def test_AC9_rate_limit_preserves_auth_and_validation_contracts(
         self,
     ) -> None:
         settings = make_settings(
@@ -812,7 +798,6 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
             query_token=TOKEN,
             rate_limit_max_queries=1,
             rate_limit_window_minutes=60,
-            daily_search_limit=1,
         )
         store = NotificationStore(":memory:")
         provider = FakeFlightProvider(results=pair_results())
@@ -841,8 +826,8 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
                         QUERY_PATH, headers=headers, params=params
                     )
                     self.assertEqual(response.status_code, expected)
-                self.assertEqual(store.search_count(NOW.date()), 0)
-                self.assertEqual(store.recent_search_count(NOW, 60), 0)
+                self.assertEqual(search_event_count(store), 0)
+                self.assertEqual(store.recent_search_count(NOW, 60, user_key=HTTP_API_RATE_LIMIT_KEY), 0)
 
                 first = await client.get(
                     QUERY_PATH,
@@ -862,19 +847,23 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(invalid.status_code, 400)
 
-                # Daily quota exhaustion takes precedence over the short limit.
+                # The endpoint's own window is exhausted on a cache miss.
                 exhausted = await client.get(
                     QUERY_PATH, headers=self._auth_headers()
                 )
-                self.assertEqual(exhausted.status_code, 200)
-                payload = exhausted.json()
-                self.assertEqual(payload["status"], "quota_exhausted")
-                self.assertEqual(payload["message"], QUOTA_EXHAUSTED_MESSAGE)
+                self.assertEqual(exhausted.status_code, 429)
+                self.assertEqual(
+                    exhausted.json(),
+                    {
+                        "error": "rate_limited",
+                        "message": RATE_LIMITED_MESSAGE,
+                    },
+                )
                 self.assertEqual(len(provider.plans), 1)
         finally:
             store.close()
 
-    async def test_AC9_http_search_counts_toward_global_chat_limit(self) -> None:
+    async def test_AC4_http_search_does_not_consume_chat_users_window(self) -> None:
         settings = make_settings(
             Path(self.temp_dir.name),
             query_token=TOKEN,
@@ -906,16 +895,24 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(provider.plans), 1)
 
             service = app.state.service
+            # The HTTP pseudo-user key is at its limit; the chat user's own
+            # window is untouched, so their uncached query still searches.
             await service.handle_immediate_query(
                 ReplyTarget("chat-reply"), line_recipient("U-a")
             )
             self.assertEqual(len(line.reply_requests), 1)
             self.assertEqual(
-                line.reply_requests[0][1][0].text, RATE_LIMITED_MESSAGE
+                line.reply_requests[0][1][0].text, QUERY_IN_PROGRESS_MESSAGE
             )
-            self.assertEqual(line.push_requests, [])
-            self.assertEqual(len(provider.plans), 1)
-            self.assertEqual(store.search_count(NOW.date()), 1)
+            self.assertEqual(len(line.push_requests), 1)
+            self.assertEqual(len(provider.plans), 2)
+            self.assertEqual(search_event_count(store), 2)
+            self.assertEqual(
+                store.recent_search_count(
+                    NOW, 60, user_key="line:U-a"
+                ),
+                1,
+            )
         finally:
             store.close()
 
@@ -1027,7 +1024,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/query", headers=self._auth_headers())
         self.assertEqual(response.status_code, 404)
         self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(NOW.date()), 0)
+        self.assertEqual(search_event_count(self.store), 0)
 
     async def test_docs_and_openapi_are_disabled(self) -> None:
         for path in ("/docs", "/redoc", "/openapi.json"):
@@ -1143,7 +1140,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(outcome.status, "results")
         self.assertEqual(len(self.provider.plans), 1)
-        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(search_event_count(self.store), 1)
 
 
     async def test_AC2_AC4_omitted_or_blank_max_stops_is_unrestricted(self) -> None:
@@ -1161,7 +1158,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(blank.content, omitted.content)
         self.assertEqual(self.provider.max_stops_calls, [None])
         self.assertEqual(len(self.provider.plans), 1)
-        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(search_event_count(self.store), 1)
 
     async def test_AC3_AC4_max_stops_values_are_parsed_and_cached_separately(
         self,
@@ -1177,7 +1174,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
                 self.provider.plans[-1].max_stops, int(value.strip())
             )
         self.assertEqual(self.provider.max_stops_calls, [0, 1, 2])
-        self.assertEqual(self.store.search_count(NOW.date()), 3)
+        self.assertEqual(search_event_count(self.store), 3)
         repeat = await self.client.get(
             QUERY_PATH,
             headers=self._auth_headers(),
@@ -1185,7 +1182,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(repeat.status_code, 200)
         self.assertEqual(self.provider.max_stops_calls, [0, 1, 2])
-        self.assertEqual(self.store.search_count(NOW.date()), 3)
+        self.assertEqual(search_event_count(self.store), 3)
 
     async def test_AC4_invalid_max_stops_returns_400_without_provider_or_quota(
         self,
@@ -1203,7 +1200,7 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(response.json()["field"], "max_stops")
         self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(NOW.date()), 0)
+        self.assertEqual(search_event_count(self.store), 0)
 
 
     async def test_AC1_API_caps_results_at_twenty_five(self) -> None:
@@ -1320,8 +1317,7 @@ class ExploreFlightsPriceCrossMidnightTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     [plan.max_stops for plan in provider.plans], [None, None]
                 )
-                self.assertEqual(store.search_count(date(2026, 12, 14)), 1)
-                self.assertEqual(store.search_count(date(2026, 12, 15)), 1)
+                self.assertEqual(search_event_count(store), 2)
             finally:
                 store.close()
 
@@ -1411,10 +1407,10 @@ class ExploreFlightsPriceSerializationUnitTests(unittest.TestCase):
         self.assertEqual(payload["error_message"], "boom")
 
     def test_empty_outcome_serializes_to_empty_collections(self) -> None:
-        payload = _serialize_outcome(SearchOutcome(status="quota_exhausted"))
+        payload = _serialize_outcome(SearchOutcome(status="rate_limited"))
         self.assertEqual(payload["offers"], [])
         self.assertEqual(payload["failed_dates"], [])
-        self.assertEqual(payload["message"], QUOTA_EXHAUSTED_MESSAGE)
+        self.assertEqual(payload["message"], RATE_LIMITED_MESSAGE)
 
 
 class ExploreFlightsPriceConfigTests(unittest.TestCase):

@@ -45,6 +45,10 @@ from .web_api import register_line_web_routes
 from .web_auth import LineWebAuth, parse_bearer_token
 
 logger = logging.getLogger(__name__)
+
+# The /explore-flights-price endpoint authenticates with one static token and
+# has no per-caller identity; all its searches share this rate-limit key.
+HTTP_API_RATE_LIMIT_KEY = "http:query-token"
 MAX_WEBHOOK_BODY_BYTES = 1_000_000
 
 QUERY_TOKEN_UNCONFIGURED_MESSAGE = (
@@ -209,7 +213,9 @@ def create_app(
         public ngrok tunnel forwards remote traffic that this process cannot
         distinguish from local traffic. Empty HTTP_QUERY_TOKEN fails closed.
         Query parameters are accepted as raw strings so invalid values return
-        the documented HTTP 400 JSON error instead of FastAPI's 422.
+        the documented HTTP 400 JSON error instead of FastAPI's 422. The
+        endpoint has no per-caller identity (one static token), so its
+        searches share one fixed pseudo-user rate-limit key.
         """
         if not settings.query_token:
             return JSONResponse(
@@ -251,7 +257,7 @@ def create_app(
             outcome = await service.search(
                 manual=True,
                 criteria_factory=criteria_factory,
-                enforce_rate_limit=True,
+                rate_limit_user_key=HTTP_API_RATE_LIMIT_KEY,
             )
         except SearchValidationError as error:
             return _invalid_query_parameters_response(error)

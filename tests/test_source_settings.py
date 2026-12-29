@@ -9,6 +9,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from tests.helpers import (
+    search_event_count,
     NOW,
     FakeFlightProvider,
     FakeLineClient,
@@ -413,14 +414,14 @@ class SourceRoutingTests(unittest.IsolatedAsyncioTestCase):
         cached_a = await service.search(manual=True, criteria=criteria_a)
         self.assertEqual(cached_a, outcome_a)
         self.assertEqual(len(scanner.plans), 1)
-        self.assertEqual(store.search_count(NOW.date()), 1)
+        self.assertEqual(search_event_count(store), 1)
 
         outcome_b = await service.search(manual=True, criteria=criteria_b)
         self.assertEqual(outcome_b.status, "results")
         self.assertEqual(outcome_b.offers[0].source, "Google Flights")
         self.assertEqual(len(google.plans), 1)
         self.assertEqual(google.plans[0].source, "google")
-        self.assertEqual(store.search_count(NOW.date()), 2)
+        self.assertEqual(search_event_count(store), 2)
 
     async def test_AC5_daily_push_groups_and_routes_by_source(self) -> None:
         temp_dir = tempfile.TemporaryDirectory()
@@ -462,7 +463,7 @@ class SourceRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(line.push_requests), 2)
         # Different sources form separate delivery groups, each claiming
         # one provider search for the day.
-        self.assertEqual(store.search_count(NOW.date()), 2)
+        self.assertEqual(search_event_count(store), 2)
 
 
 class SourceCopyTests(unittest.TestCase):

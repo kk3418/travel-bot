@@ -236,7 +236,7 @@ def register_line_web_routes(
                 criteria_factory=lambda today: service.effective_criteria(
                     recipient, today=today
                 ),
-                enforce_rate_limit=True,
+                rate_limit_user_key=recipient.key,
             )
             limited = limit_outcome(
                 outcome,

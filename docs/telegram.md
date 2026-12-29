@@ -1,6 +1,6 @@
 # Telegram
 
-bot 同時支援 Telegram（long polling，不需 HTTPS tunnel）；與 LINE 共用查價管線、當日快取、短時限流與每日額度（見 `overview.md`），每日推播同時送到兩個管道已登記且已開啟的使用者。
+bot 同時支援 Telegram（long polling，不需 HTTPS tunnel）；與 LINE 共用查價管線、當日快取與 per-user 限流（見 `overview.md`），每日推播同時送到兩個管道已登記且已開啟的使用者。
 
 - `TELEGRAM_BOT_TOKEN` 空白＝Telegram 停用（不 poll、不推播、不回覆，LINE 與 HTTP 照常運作）。
 - 只接受私人聊天（`chat.type == "private"`）；群組／supergroup／頻道／缺 `chat.type` 的 update 靜默忽略。`/start` 或首次私人訊息登記 `(telegram, chat id)` 供每日推播（去重、重啟保留）。
@@ -13,7 +13,7 @@ Telegram 提供兩個 slash 指令（英文指令、繁中回覆）；設定入�
 
 | 指令 | 行為 |
 | --- | --- |
-| `/result` | 立即查詢目前設定；帶參數回「請直接傳送「/result」執行立即查詢。」。查詢、ACK、push、快取、額度與限流流程與 LINE 相同（見 `line.md`）。`/result@botname` 後綴亦接受。 |
+| `/result` | 立即查詢目前設定；帶參數回「請直接傳送「/result」執行立即查詢。」。查詢、ACK、push、快取與限流流程與 LINE 相同（見 `line.md`）。`/result@botname` 後綴亦接受。 |
 | `/start` | 歡迎訊息：顯示該 chat 當下有效航線（個人設定優先、未設定 fallback config，純讀不寫回）、支援的國家／地區（16 個、不含台灣）、引導 `/result`，附 inline URL 按鈕「**開啟設定**」（`{PUBLIC_BASE_URL}/line/settings#token=<短效 token>`，綁定 `telegram:<chat id>`、10 分鐘、一次性）。`/start@botname` 亦接受。 |
 
 - 啟動 polling 時自動 `setMyCommands` 註冊 `start`「開始使用與查看指令說明」、`result`「立即查詢」；失敗記 warning、不影響 polling，下次成功時更新選單。
@@ -22,7 +22,7 @@ Telegram 提供兩個 slash 指令（英文指令、繁中回覆）；設定入�
 
 ## 其他訊息與 callback
 
-- `/result`、`/start` 與其他接受的個人文字訊息會登記收件者；未支援的指令與文字不回覆、不改設定、不查價、不扣額度。
+- `/result`、`/start` 與其他接受的個人文字訊息會登記收件者；未支援的指令與文字不回覆、不改設定、不查價、不計限流。
 - 任何 `callback_query` 僅以 `answerCallbackQuery` 回應（避免用戶端轉圈），不編輯訊息、不改設定、不登記；失敗只記 warning。`getUpdates` 的 `allowed_updates` 同時接收 `message` 與 `callback_query`。
 
 ## 呈現與共用管線

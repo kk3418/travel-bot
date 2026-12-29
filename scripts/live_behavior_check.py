@@ -442,7 +442,7 @@ def run_invalid_config() -> bool:
             {"trip_days": 6},
             {"schedule": {"daily_at": "09:00"}},
             {"daily_at": "09:00"},
-            {"daily_search_limit": 0},
+            {"daily_search_limit": 40},
             {"date_start": "2027-02-08", "date_end": "2027-02-22"},
         ):
             path = write_config(root, **overrides)
@@ -542,10 +542,11 @@ def validate_query_live_attempts(
     max_stops_calls: list[int | None],
 ) -> None:
     """Check expected provider attempts for the live query smoke run."""
+    # The 429 rate-limit path returns an error payload, never a 200 status,
+    # and the smoke run's fresh DB cannot reach the limit anyway.
     assert status in {
         "results",
         "no_results",
-        "quota_exhausted",
         "unconfigured",
         "error",
     }, status
