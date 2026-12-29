@@ -2,7 +2,8 @@
 
 The web app keeps a client-side mirror of server-side rules: the
 airport/airline/date/HH:MM validation patterns, the 25-offer display cap,
-the transfer tag text and the duration formatter. Each rule now has one
+the transfer tag text, the duration formatter and the HH:MM flight-time
+formatter. Each rule now has one
 Python single source (travelbot.codes, bot.compose, bot.texts); these
 tests evaluate the JS mirror with Node and lock behavioral equivalence on
 sample matrices, rather than duplicating the values or the regex source
@@ -18,7 +19,9 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from travelbot.bot.compose import MAX_COMPOSED_OFFERS, _format_duration
+from datetime import time
+
+from travelbot.bot.compose import MAX_COMPOSED_OFFERS, _format_duration, _format_time
 from travelbot.bot.texts import CODESHARE_COMPACT_TAG_TEXT, transfer_tag_text
 from travelbot.criteria import (
     DEFAULT_PUSH_RESULT_LIMIT,
@@ -47,6 +50,14 @@ SETTINGS_CSS = ROOT / "travelbot" / "web" / "settings.css"
 # comparison (the JS parser additionally rejects impossible dates such as
 # 2026-02-30, which the Python shape pattern intentionally does not).
 DURATION_SAMPLES = (0, 1, 30, 45, 59, 60, 61, 90, 119, 120, 210, 359, 600, 1440, 1441)
+FLIGHT_TIME_SAMPLES = (
+    time(0, 0),
+    time(0, 5),
+    time(8, 30),
+    time(8, 30, 45),
+    time(12, 0),
+    time(23, 59),
+)
 AIRPORT_SAMPLES = ("TPE", "FUK", "KIX", "NRT", "", "tpe", "Tp", "TPEE", "T1", "123", "TPE ", "T-P")
 AIRLINE_SAMPLES = ("CI", "BR", "JX", "5X", "", "ci", "C", "CIX", "C!", "一二")
 DATE_SAMPLES = (
@@ -110,6 +121,10 @@ assert.strictEqual(
 for (const [minutes, text] of Object.entries(expected.durations)) {
   assert.strictEqual(L.formatDuration(Number(minutes)), text,
     `formatDuration(${minutes})`);
+}
+for (const [sample, text] of Object.entries(expected.flightTimes)) {
+  assert.strictEqual(L.formatFlightTime(sample), text,
+    `formatFlightTime(${sample})`);
 }
 for (const [sample, valid] of Object.entries(expected.airports)) {
   assert.strictEqual(L.isValidAirportCode(sample), valid,
@@ -175,6 +190,10 @@ class WebContractTests(unittest.TestCase):
             "durations": {
                 str(minutes): _format_duration(minutes)
                 for minutes in DURATION_SAMPLES
+            },
+            "flightTimes": {
+                sample.isoformat(): _format_time(sample)
+                for sample in FLIGHT_TIME_SAMPLES
             },
             "airports": {
                 sample: bool(AIRPORT_PATTERN.fullmatch(sample))

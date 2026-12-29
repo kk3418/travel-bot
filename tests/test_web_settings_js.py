@@ -1328,6 +1328,84 @@ class WebSettingsJsTests(unittest.TestCase):
 """)
 
 
+    def test_AC1_AC2_AC3_web_results_render_flight_times_as_hh_mm(self) -> None:
+        self._run(r"""
+(async () => {
+  const calls = [];
+  const savedBodies = [];
+  const baseOffer = {
+    origin: "TPE",
+    destination: "FUK",
+    departure_date: "2026-12-24",
+    return_date: "2026-12-31",
+    departure_time: "08:30:00",
+    arrival_time: "12:00:00",
+    duration_minutes: 210,
+    total_price_twd: 16780,
+    booking_url: "https://www.google.com/travel/flights/search?x=1",
+    source: "Google Flights",
+    queried_at: "2026-12-23T09:00:00+08:00",
+    airline: "台灣虎航",
+    airline_code: "IT",
+  };
+  const env = makeEnv(
+    bootstrapFetch(calls, savedBodies, {
+      queryImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: "results",
+          offers: [
+            Object.assign({}, baseOffer),
+            Object.assign({}, baseOffer, {
+              departure_time: "00:05:00",
+              arrival_time: "23:59:00",
+              duration_minutes: 45,
+              total_price_twd: 15980,
+            }),
+            Object.assign({}, baseOffer, {
+              departure_time: "",
+              arrival_time: null,
+              duration_minutes: 60,
+              total_price_twd: 14980,
+            }),
+          ],
+          failed_dates: [],
+        }),
+      }),
+    }),
+    { stored: "long-token" }
+  );
+  await env.fire();
+  env.elements.queryButton.click();
+  await flush(10);
+  const cards = env.elements.resultsList.children;
+  assert.strictEqual(cards.length, 3);
+  function timeLines(card) {
+    return card.children.filter((child) => child.className === "offer-line");
+  }
+  assert.strictEqual(timeLines(cards[0]).length, 2);
+  assert.strictEqual(
+    timeLines(cards[0])[1].textContent,
+    "08:30–12:00（3 小時 30 分）"
+  );
+  assert.strictEqual(
+    timeLines(cards[1])[1].textContent,
+    "00:05–23:59（45 分）"
+  );
+  assert.strictEqual(timeLines(cards[2])[1].textContent, "–（1 小時）");
+  let allText = "";
+  walk(env.elements.resultsList, (node) => {
+    allText += node.textContent || "";
+  });
+  assert.ok(!allText.includes("08:30:00"));
+  assert.ok(!allText.includes("12:00:00"));
+  assert.ok(!allText.includes("undefined"));
+  assert.ok(!allText.includes("null"));
+  console.log("OK");
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
     def test_AC5_web_results_show_codeshare_tag_and_compact_fallback_parts(self) -> None:
         self._run(r"""
 (async () => {
