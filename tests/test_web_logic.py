@@ -449,13 +449,23 @@ console.log("OK");
         self.assertIn('id="limitAirlinesCheckbox"', html)
         self.assertIn('id="airlineFilterSection" hidden', html)
         self.assertIn("僅限特定航空", html)
-        self.assertIn('id="source"', html)
         self.assertIn("機票來源", html)
         self.assertIn('<option value="google">Google Flights</option>', html)
         self.assertIn('<option value="skyscanner">Skyscanner</option>', html)
-        self.assertGreater(
-            html.index('id="source"'), html.index('id="limitAirlinesCheckbox"')
+        search_start = html.index(
+            '<section class="card" aria-labelledby="search-heading">'
         )
+        search_end = html.index("</section>", search_start)
+        search_html = html[search_start:search_end]
+        source_pos = search_html.index('id="source"')
+        self.assertGreater(source_pos, search_html.index("</fieldset>"))
+        source_field_start = search_html.rfind('<div class="field">', 0, source_pos)
+        source_field_end = search_html.index("</div>", source_pos) + len("</div>")
+        source_field = search_html[source_field_start:source_field_end]
+        self.assertIn('id="source"', source_field)
+        self.assertIn('<label for="source">機票來源</label>', source_field)
+        self.assertNotIn("<p", source_field)
+        self.assertNotIn("hint", source_field)
         self.assertNotIn("用於立即查詢", html)
         self.assertIn('id="maxStops"', html)
         self.assertIn("轉機次數上限", html)
