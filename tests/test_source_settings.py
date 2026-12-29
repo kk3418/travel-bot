@@ -201,7 +201,7 @@ class SourceValueAndStoreTests(unittest.TestCase):
             store.get_user_search_settings("line:U-a").source, "skyscanner"
         )
 
-        # Corrupted stored values are logged and ignored (default google).
+        # Corrupted stored values are logged and ignored (default skyscanner).
         store._connection.execute(
             "UPDATE user_search_settings SET source = ? WHERE user_id = ?",
             ("bad", "line:U-a"),
