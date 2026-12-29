@@ -235,6 +235,18 @@ class LineWebAuthTests(unittest.TestCase):
             self.auth.authenticate_long_token("boundary-7d", now=NOW)
         )
 
+        # expires_at is still in the future, but created_at + 7 days has
+        # already passed: only the read-time max_age cap rejects it.
+        self.store.create_web_long_token(
+            hash_token("cap-only-7d"),
+            "telegram:3",
+            NOW + timedelta(days=3),
+            NOW - timedelta(days=8),
+        )
+        self.assertIsNone(
+            self.auth.authenticate_long_token("cap-only-7d", now=NOW)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

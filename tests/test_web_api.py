@@ -286,6 +286,22 @@ class LineWebAuthApiTests(LineWebApiTestBase):
         )
         self.assertEqual(at_early.status_code, 401)
 
+        # expires_at is still in the future, but created_at + 7 days has
+        # already passed: only the read-time max_age cap rejects it.
+        self.current = NOW
+        self.store.create_web_long_token(
+            hash_token("cap-only-token"),
+            "line:U-cap",
+            NOW + timedelta(days=3),
+            NOW - timedelta(days=8),
+        )
+        capped = await self.client.get(
+            "/api/line-web/settings",
+            headers=self.bearer("cap-only-token"),
+        )
+        self.assertEqual(capped.status_code, 401)
+        self.assertEqual(capped.json(), {"error": "unauthorized"})
+
         for raw_token, user_key in (
             ("bad-channel-token", "foo:1"),
             ("missing-user-token", "telegram:"),
