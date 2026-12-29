@@ -11,10 +11,6 @@ class FlightSourceNotConfigured(RuntimeError):
     """No live flight provider is configured."""
 
 
-class FlightProviderError(RuntimeError):
-    """A configured provider failed to complete a search."""
-
-
 class FlightProvider(Protocol):
     @property
     def configured(self) -> bool: ...

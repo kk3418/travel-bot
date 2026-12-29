@@ -34,7 +34,6 @@ from .models import DateSearchResult, FlightOffer, SearchCriteria
 
 logger = logging.getLogger(__name__)
 
-GOOGLE_FLIGHTS_URL = "https://www.google.com/travel/flights"
 RPC_ENDPOINT = (
     "https://www.google.com/_/FlightsFrontendUi/data/"
     "travel.frontend.flights.FlightsFrontendService/GetShoppingResults"
