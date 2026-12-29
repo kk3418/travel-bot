@@ -332,9 +332,8 @@
   function formatReturnLine(offer) {
     if (!offer || typeof offer !== "object") return "";
     const date =
-      offer.return_date === null || offer.return_date === undefined
-        ? ""
-        : String(offer.return_date);
+      typeof offer.return_date === "string" ? offer.return_date.trim() : "";
+    if (!date) return "";
     const base = "回程 " + date;
     const departure = formatFlightTime(offer.return_departure_time);
     const arrival = formatFlightTime(offer.return_arrival_time);
@@ -348,9 +347,8 @@
     if (
       !departureValid ||
       !arrivalValid ||
-      typeof minutes !== "number" ||
-      !Number.isFinite(minutes) ||
-      minutes < 0
+      !Number.isInteger(minutes) ||
+      minutes <= 0
     ) {
       return base;
     }

@@ -45,7 +45,13 @@ def format_return_line(offer: FlightOffer) -> str:
     departure = offer.return_departure_time
     arrival = offer.return_arrival_time
     duration = offer.return_duration_minutes
-    if departure is None or arrival is None or duration is None:
+    if (
+        departure is None
+        or arrival is None
+        or isinstance(duration, bool)
+        or not isinstance(duration, int)
+        or duration <= 0
+    ):
         return line
     return (
         f"{line}｜{_format_time(departure)}–{_format_time(arrival)}"

@@ -1472,6 +1472,12 @@ class WebSettingsJsTests(unittest.TestCase):
               return_duration_minutes: -5,
               total_price_twd: 16280,
             }),
+            Object.assign({}, baseOffer, {
+              return_departure_time: "14:00:00",
+              return_arrival_time: "16:00:00",
+              return_duration_minutes: 0,
+              total_price_twd: 16380,
+            }),
           ],
           failed_dates: [],
         }),
@@ -1483,7 +1489,7 @@ class WebSettingsJsTests(unittest.TestCase):
   env.elements.queryButton.click();
   await flush(10);
   const cards = env.elements.resultsList.children;
-  assert.strictEqual(cards.length, 6);
+  assert.strictEqual(cards.length, 7);
   function offerLines(card) {
     return card.children.filter((child) => child.className === "offer-line");
   }

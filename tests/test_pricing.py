@@ -348,6 +348,26 @@ class OfferFormattingTests(unittest.TestCase):
                 "return_arrival_time": time(16, 0),
                 "return_duration_minutes": 120,
             },
+            {
+                "return_departure_time": time(14, 0),
+                "return_arrival_time": time(16, 0),
+                "return_duration_minutes": 0,
+            },
+            {
+                "return_departure_time": time(14, 0),
+                "return_arrival_time": time(16, 0),
+                "return_duration_minutes": -5,
+            },
+            {
+                "return_departure_time": time(14, 0),
+                "return_arrival_time": time(16, 0),
+                "return_duration_minutes": 2.5,
+            },
+            {
+                "return_departure_time": time(14, 0),
+                "return_arrival_time": time(16, 0),
+                "return_duration_minutes": True,
+            },
         )
         for fields in partial_cases:
             with self.subTest(fields=fields):

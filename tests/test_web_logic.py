@@ -324,7 +324,7 @@ assert.strictEqual(
   }),
   "回程 2027-02-13"
 );
-for (const badDuration of [null, undefined, "", -1, NaN, Infinity, "120"]) {
+for (const badDuration of [null, undefined, "", -1, 0, 0.5, NaN, Infinity, "120"]) {
   assert.strictEqual(
     L.formatReturnLine({
       return_date: "2027-02-13",
@@ -349,6 +349,18 @@ for (const badTime of [null, undefined, "", "not-a-time", "8:30:00", "24:00:00"]
   );
 }
 assert.strictEqual(L.formatReturnLine(null), "");
+assert.strictEqual(L.formatReturnLine({}), "");
+assert.strictEqual(L.formatReturnLine({ return_date: "" }), "");
+assert.strictEqual(L.formatReturnLine({ return_date: "   " }), "");
+assert.strictEqual(L.formatReturnLine({ return_date: null }), "");
+assert.strictEqual(
+  L.formatReturnLine({
+    return_departure_time: "14:00:00",
+    return_arrival_time: "16:00:00",
+    return_duration_minutes: 120,
+  }),
+  ""
+);
 assert.strictEqual(L.formatPriceTwd(16780), "NT$16,780");
 assert.strictEqual(L.formatPriceTwd(1234567), "NT$1,234,567");
 

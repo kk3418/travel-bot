@@ -85,6 +85,12 @@ RETURN_LINE_SAMPLES = (
     },
     {
         "return_date": "2027-01-06",
+        "return_departure_time": "14:00:00",
+        "return_arrival_time": "16:00:00",
+        "return_duration_minutes": 0,
+    },
+    {
+        "return_date": "2027-01-06",
         "return_departure_time": None,
         "return_arrival_time": None,
         "return_duration_minutes": None,
