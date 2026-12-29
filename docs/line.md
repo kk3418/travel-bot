@@ -2,7 +2,7 @@
 
 ## 訊息與查詢行為
 
-- 查詢結果為 **1～5 則 Flex carousel**（每則最多 5 個 offer bubble，最多 25 筆），依總價由低到高分包（例如 12 筆→5/5/2、≤5 筆→1 則）；每頁 bubble 含航線、航空公司、去程日期／時間／時長、回程日期（來源有回程起降時間／時長時一併顯示回程行，格式見 `overview.md` compose 段）、來回總價（TWD）、來源、查詢時間（`YYYY-MM-DD HH:MM`，24 小時制，不顯示秒／時區）與連結按鈕（依 offer `source` 顯示「查看 Google Flights」／「查看 Skyscanner」，免責文案「回程航班明細以 {來源} 為準」）。回傳筆數截取、轉機與承攬 tag、空間不足的降級規則見 `overview.md` compose 段；每日推播與立即查詢共用相同 compose。輪播 altText 為「`TPE ⇄ FUK 低價機票提醒：N 筆，最低 NT$…`」。
+- 查詢結果為 **1～5 則 Flex carousel**（每則最多 5 個 offer bubble，最多 25 筆），依總價由低到高分包（例如 12 筆→5/5/2、≤5 筆→1 則）；每頁 bubble 含航線、航空公司、去程日期／時間／時長、回程日期（來源有回程起降時間／時長時一併顯示回程行，格式見 `overview.md` compose 段）、來回總價（TWD）、來源、查詢時間（`YYYY-MM-DD HH:MM`，24 小時制，不顯示秒／時區）與連結按鈕（依 offer `source` 顯示「查看 Google Flights」／「查看 Skyscanner」，免責文案「來回總價含稅／費，回程航班明細以 {來源} 為準」）。回傳筆數截取、轉機與承攬 tag、空間不足的降級規則見 `overview.md` compose 段；每日推播與立即查詢共用相同 compose。輪播 altText 為「`TPE ⇄ FUK 低價機票提醒：N 筆，最低 NT$…`」。
 - 每則 LINE bot 訊息（歡迎、文字狀態／錯誤、`/result` ACK／結果、每日推播、Flex、`/help`）的 quick reply 恰為 **2 顆按鈕**：
   1. **立即查詢**：message action，送出 `/result`。
   2. **設定**：URI action，開啟 `{PUBLIC_BASE_URL}/line/settings#token=<短效 token>`；每則訊息各自簽發新短效 token（10 分鐘、一次性）。

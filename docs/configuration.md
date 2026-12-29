@@ -23,7 +23,7 @@
 - `daily_search_limit`：每日實際呼叫 provider 的上限（整數 1～1000，預設 10）；全體使用者與所有入口共用，次數存 SQLite、重啟不重置、跨日歸零；模型見 `overview.md` 快取／額度／限流。
 - `rate_limit`：選填物件，`max_queries`（整數 1～1000，預設 10）與 `window_minutes`（整數 1～1440，預設 60）；省略或 `{}` 用預設，非物件／非整數／布林／`null`／超出範圍啟動失敗。全域滑動視窗，事件時間戳存 SQLite、重啟不重置；行為見 `overview.md`。
 - `state_file`：SQLite 檔案路徑，預設 `data/travelbot.sqlite3`；相對路徑以 config 檔所在目錄為準。
-- `config.json` 只接受上列欄位；不受支援的欄位會造成啟動失敗。每日推播為個人設定（預設全體關閉），在共用設定網頁管理。
+- 已移除的舊欄位（`REMOVED_CONFIG_KEYS` 清單，如 `trip_days`、`schedule`、`monitors`）殘留在 config 會啟動失敗並提示移除；其他未知欄位（含 `airlines`）靜默忽略。每日推播為個人設定（預設全體關閉），在共用設定網頁管理。
 
 ## `.env`
 

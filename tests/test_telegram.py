@@ -4,7 +4,7 @@ import asyncio
 import json
 import tempfile
 import unittest
-from datetime import date, datetime, time, timedelta
+from datetime import date, time
 from html.parser import HTMLParser
 from pathlib import Path
 from unittest import mock
