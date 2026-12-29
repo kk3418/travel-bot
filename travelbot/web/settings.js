@@ -743,9 +743,9 @@
       appendTextLine(
         item,
         "offer-line",
-        String(offer.departure_time || "") +
+        Logic.formatFlightTime(offer.departure_time) +
           "–" +
-          String(offer.arrival_time || "") +
+          Logic.formatFlightTime(offer.arrival_time) +
           "（" +
           Logic.formatDuration(offer.duration_minutes) +
           "）"

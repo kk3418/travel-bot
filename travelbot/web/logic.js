@@ -317,6 +317,18 @@
     return `${rest} 分`;
   }
 
+  function formatFlightTime(value) {
+    if (typeof value !== "string") return "";
+    const text = value.trim();
+    if (!text) return "";
+    // Matches the API's isoformat (HH:MM:SS) and already-short HH:MM,
+    // mirroring the bot messages' strftime("%H:%M") 24-hour display.
+    const match = /^([01][0-9]|2[0-3]):([0-5][0-9])(?::[0-5][0-9](?:\.\d+)?)?$/.exec(
+      text
+    );
+    return match ? `${match[1]}:${match[2]}` : text;
+  }
+
   function formatPriceTwd(value) {
     const number = Number(value);
     if (!Number.isFinite(number)) return "";
@@ -388,6 +400,7 @@
     draftsEqual,
     isValidNotifyTime,
     formatDuration,
+    formatFlightTime,
     formatPriceTwd,
     safeHttpUrl,
     offerAirlineLabel,
