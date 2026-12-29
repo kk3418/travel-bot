@@ -143,7 +143,7 @@ class LineWebAuthApiTests(LineWebApiTestBase):
         self.assertEqual(payload["token_type"], "Bearer")
         self.assertEqual(
             payload["expires_at"],
-            (self.current + timedelta(days=1)).isoformat(),
+            (self.current + timedelta(days=7)).isoformat(),
         )
         self.assertGreaterEqual(len(payload["token"]), 32)
         self.assertNotEqual(payload["token"], short)
@@ -209,24 +209,24 @@ class LineWebAuthApiTests(LineWebApiTestBase):
             )
             self.assertEqual(response.status_code, 200)
 
-    async def test_AC10_long_token_expiry_1_day(self) -> None:
+    async def test_AC2_long_token_expiry_7_days(self) -> None:
         long_token = await self.long_token()
-        self.current = NOW + timedelta(days=1) - timedelta(seconds=1)
+        self.current = NOW + timedelta(days=7) - timedelta(seconds=1)
         self.assertEqual(
             (await self.client.get(
                 "/api/line-web/settings", headers=self.bearer(long_token)
             )).status_code,
             200,
         )
-        self.current = NOW + timedelta(days=1)
+        self.current = NOW + timedelta(days=7)
         expired = await self.client.get(
             "/api/line-web/settings", headers=self.bearer(long_token)
         )
         self.assertEqual(expired.status_code, 401)
         self.assertEqual(expired.json(), {"error": "unauthorized"})
 
-    async def test_AC10_existing_long_tokens_are_shortened_on_read(self) -> None:
-        created = NOW - timedelta(hours=25)
+    async def test_AC3_existing_long_tokens_are_capped_on_read(self) -> None:
+        created = NOW - timedelta(days=7, hours=1)
         self.store.create_web_long_token(
             hash_token("old-7d-token"),
             "line:U-old",
@@ -252,7 +252,7 @@ class LineWebAuthApiTests(LineWebApiTestBase):
             headers=self.bearer("recent-7d-token"),
         )
         self.assertEqual(recent.status_code, 200)
-        cutoff = recent_created + timedelta(hours=24)
+        cutoff = recent_created + timedelta(days=7)
         self.current = cutoff - timedelta(microseconds=1)
         before_cutoff = await self.client.get(
             "/api/line-web/settings",
@@ -286,6 +286,22 @@ class LineWebAuthApiTests(LineWebApiTestBase):
         )
         self.assertEqual(at_early.status_code, 401)
 
+        # expires_at is still in the future, but created_at + 7 days has
+        # already passed: only the read-time max_age cap rejects it.
+        self.current = NOW
+        self.store.create_web_long_token(
+            hash_token("cap-only-token"),
+            "line:U-cap",
+            NOW + timedelta(days=3),
+            NOW - timedelta(days=8),
+        )
+        capped = await self.client.get(
+            "/api/line-web/settings",
+            headers=self.bearer("cap-only-token"),
+        )
+        self.assertEqual(capped.status_code, 401)
+        self.assertEqual(capped.json(), {"error": "unauthorized"})
+
         for raw_token, user_key in (
             ("bad-channel-token", "foo:1"),
             ("missing-user-token", "telegram:"),
@@ -295,7 +311,7 @@ class LineWebAuthApiTests(LineWebApiTestBase):
                 self.store.create_web_long_token(
                     hash_token(raw_token),
                     user_key,
-                    NOW + timedelta(days=1),
+                    NOW + timedelta(days=7),
                     NOW,
                 )
                 rejected = await self.client.get(

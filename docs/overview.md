@@ -5,7 +5,7 @@
 - **FastAPI（`travelbot/api.py`）**：單一 process 監聽 `127.0.0.1:8080`（可用 `HOST`／`PORT` 覆寫），提供：
   - `GET /health` 健康檢查；
   - LINE webhook（簽名驗證）；
-  - LINE／Telegram 共用設定單頁 `GET /line/settings` 與 `/api/line-web/*` JSON API（短效換 1 天長效 token、整表原子儲存、讀取設定、查詢，見 `web-settings.md`）；
+  - LINE／Telegram 共用設定單頁 `GET /line/settings` 與 `/api/line-web/*` JSON API（短效換 7 天長效 token、整表原子儲存、讀取設定、查詢，見 `web-settings.md`）；
   - 以 `HTTP_QUERY_TOKEN` 保護的 `GET /explore-flights-price` JSON 查詢（見 `http-api.md`）。
 - **APScheduler（`travelbot/scheduler.py`）**：每分鐘 tick，把「每日推播已開啟（每位使用者在共用設定網頁開啟）、到點（config `timezone` 的本地 HH:MM）且仍在登記名單」的使用者分組推播；服務在該分鐘未運行或時間已過**不補推**，每人每日最多一次。
 - **Telegram long poller（`travelbot/bot/telegram.py`）**：`TELEGRAM_BOT_TOKEN` 空白＝停用；HTTP read timeout 大於長輪詢 timeout（預設 50 秒，read 60 秒）。
@@ -35,7 +35,7 @@
 ## 多使用者模型
 
 - 任何個人 1:1 聊天使用者加入或互動即可使用；無 allowlist。
-- LINE 與 Telegram 的個人設定都由共用設定網頁編輯（網頁 API 以換發的 **1 天**長效 token 驗證，短效 token 10 分鐘一次性、存 SHA-256 雜湊；長效 token 有效期為簽發後 24 小時）。個人設定（目的地、航空公司限制（可為不限）、出發／回程日期、轉機次數上限、回傳筆數、每日推播開關／時間）存在 SQLite（key 為 `channel:user_id`，例如 `line:Uxxx`、`telegram:<chat id>`），重啟後保留；未設定欄位 fallback 到 config 或當日動態預設（航空公司未設定＝不限）。
+- LINE 與 Telegram 的個人設定都由共用設定網頁編輯（網頁 API 以換發的 **7 天**長效 token 驗證，短效 token 10 分鐘一次性、存 SHA-256 雜湊；長效 token 有效期為簽發後 7 天）。個人設定（目的地、航空公司限制（可為不限）、出發／回程日期、轉機次數上限、回傳筆數、每日推播開關／時間）存在 SQLite（key 為 `channel:user_id`，例如 `line:Uxxx`、`telegram:<chat id>`），重啟後保留；未設定欄位 fallback 到 config 或當日動態預設（航空公司未設定＝不限）。
 - 設定網頁的機場清單與航空公司名稱對照表（129 家，僅供勾選與顯示名稱，不限制不限航空模式可搜尋的航空公司）為 repo 內靜態資料（`travelbot/web_data.py`）；`PUBLIC_BASE_URL` 必填用於組 LINE／Telegram 設定頁連結（見 `configuration.md`）。
 - 每日推播依每位使用者的完整有效條件（含 `source`）分組；相同條件與相同來源共用一次 provider 搜尋與當日快取，不同回傳筆數設定在同一群組內各自以 `outcome.offers[:N]` 組合自己的推播訊息與個人查詢結果（不重複查價）；不同條件或不同來源各自搜尋、各自計入每日額度。所有人未設定時預設回傳筆數為 5、來源為 Skyscanner。
 - 每日推播計入短時限流事件但不會被短時限流阻擋；`/result` 立即查詢不受推播開關影響。

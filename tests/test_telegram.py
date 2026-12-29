@@ -791,7 +791,7 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNotNone(welcome_exchanged)
         welcome_long, expires_at = welcome_exchanged  # type: ignore[misc]
-        self.assertEqual(expires_at, NOW + timedelta(days=1))
+        self.assertEqual(expires_at, NOW + timedelta(days=7))
         self.assertEqual(
             self.service.web_auth.authenticate_long_token(
                 welcome_long, now=NOW
@@ -853,7 +853,7 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
         exchanged = self.service.web_auth.exchange_short_token(short, now=NOW)
         self.assertIsNotNone(exchanged)
         long_token, expires_at = exchanged  # type: ignore[misc]
-        self.assertEqual(expires_at, NOW + timedelta(days=1))
+        self.assertEqual(expires_at, NOW + timedelta(days=7))
         self.assertEqual(
             self.service.web_auth.authenticate_long_token(long_token, now=NOW),
             "telegram:777",
