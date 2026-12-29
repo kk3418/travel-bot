@@ -221,6 +221,9 @@ def make_offer(
     queried_at: datetime | None = None,
     stops: int = 0,
     airline_tag: str = "",
+    return_departure_time: time | None = None,
+    return_arrival_time: time | None = None,
+    return_duration_minutes: int | None = None,
 ) -> FlightOffer:
     return FlightOffer(
         origin=origin,
@@ -233,6 +236,9 @@ def make_offer(
         departure_time=departure_time,
         arrival_time=arrival_time,
         duration_minutes=duration_minutes,
+        return_departure_time=return_departure_time,
+        return_arrival_time=return_arrival_time,
+        return_duration_minutes=return_duration_minutes,
         total_price_twd=total_price_twd,
         booking_url=booking_url,
         source=source,

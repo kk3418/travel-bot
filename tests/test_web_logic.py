@@ -285,6 +285,70 @@ assert.strictEqual(L.formatFlightTime("8:30:00"), "8:30:00");
 assert.strictEqual(L.formatFlightTime("24:00:00"), "24:00:00");
 assert.strictEqual(L.formatFlightTime("08:60:00"), "08:60:00");
 assert.strictEqual(L.formatFlightTime("08:30abc"), "08:30abc");
+assert.strictEqual(
+  L.formatReturnLine({
+    return_date: "2027-02-13",
+    return_departure_time: "14:00:00",
+    return_arrival_time: "16:00:00",
+    return_duration_minutes: 120,
+  }),
+  "回程 2027-02-13｜14:00–16:00（2 小時）"
+);
+assert.strictEqual(
+  L.formatReturnLine({
+    return_date: "2027-01-06",
+    return_departure_time: "00:05:00",
+    return_arrival_time: "23:59:00",
+    return_duration_minutes: 45,
+  }),
+  "回程 2027-01-06｜00:05–23:59（45 分）"
+);
+assert.strictEqual(
+  L.formatReturnLine({ return_date: "2027-02-13" }),
+  "回程 2027-02-13"
+);
+assert.strictEqual(
+  L.formatReturnLine({
+    return_date: "2027-02-13",
+    return_departure_time: null,
+    return_arrival_time: null,
+    return_duration_minutes: null,
+  }),
+  "回程 2027-02-13"
+);
+assert.strictEqual(
+  L.formatReturnLine({
+    return_date: "2027-02-13",
+    return_departure_time: "14:00:00",
+    return_arrival_time: "16:00:00",
+  }),
+  "回程 2027-02-13"
+);
+for (const badDuration of [null, undefined, "", -1, NaN, Infinity, "120"]) {
+  assert.strictEqual(
+    L.formatReturnLine({
+      return_date: "2027-02-13",
+      return_departure_time: "14:00:00",
+      return_arrival_time: "16:00:00",
+      return_duration_minutes: badDuration,
+    }),
+    "回程 2027-02-13",
+    `invalid return duration ${String(badDuration)}`
+  );
+}
+for (const badTime of [null, undefined, "", "not-a-time", "8:30:00", "24:00:00"]) {
+  assert.strictEqual(
+    L.formatReturnLine({
+      return_date: "2027-02-13",
+      return_departure_time: badTime,
+      return_arrival_time: "16:00:00",
+      return_duration_minutes: 120,
+    }),
+    "回程 2027-02-13",
+    `invalid return departure ${String(badTime)}`
+  );
+}
+assert.strictEqual(L.formatReturnLine(null), "");
 assert.strictEqual(L.formatPriceTwd(16780), "NT$16,780");
 assert.strictEqual(L.formatPriceTwd(1234567), "NT$1,234,567");
 

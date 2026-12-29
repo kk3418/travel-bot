@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import json
 import unittest
-from datetime import date, time
+from datetime import date, datetime, time
+from zoneinfo import ZoneInfo
 
 from tests.helpers import (
     make_criteria,
     make_date_result,
     make_offer,
 )
+from travelbot.bot.compose import format_return_line
 from travelbot.bot.line import (
     _offer_detail_lines,
     build_offer_bubble,
@@ -280,6 +282,80 @@ class OfferFormattingTests(unittest.TestCase):
         self.assertNotIn("去程 NT$", text)
         self.assertNotIn("回程 NT$", text)
         self.assertIn("回程航班明細以 Google Flights 為準", text)
+        self.assertEqual(_offer_detail_lines(offer)[2], "回程 2027-02-13")
+
+    def test_AC1_line_query_time_formats_as_yyyy_mm_dd_hh_mm(self) -> None:
+        queried_at = datetime(
+            2026,
+            12,
+            29,
+            12,
+            38,
+            57,
+            96043,
+            tzinfo=ZoneInfo("Asia/Taipei"),
+        )
+        lines = _offer_detail_lines(make_offer(queried_at=queried_at))
+        self.assertEqual(
+            lines[-1], "來源：Google Flights｜查詢：2026-12-29 12:38"
+        )
+        self.assertNotIn(":57", lines[-1])
+        self.assertNotIn("T12:38", lines[-1])
+        # Keep the timestamp's own wall-clock time instead of converting zones.
+        offset_queried_at = queried_at.replace(
+            tzinfo=ZoneInfo("Asia/Kolkata")
+        )
+        offset_lines = _offer_detail_lines(
+            make_offer(queried_at=offset_queried_at)
+        )
+        self.assertEqual(
+            offset_lines[-1],
+            "來源：Google Flights｜查詢：2026-12-29 12:38",
+        )
+
+    def test_AC3_line_shows_return_times_and_duration_when_present(self) -> None:
+        offer = make_offer(
+            return_departure_time=time(14, 0),
+            return_arrival_time=time(16, 0),
+            return_duration_minutes=120,
+        )
+        self.assertEqual(
+            format_return_line(offer),
+            "回程 2027-02-13｜14:00–16:00（2 小時）",
+        )
+        lines = _offer_detail_lines(offer)
+        self.assertEqual(lines[2], "回程 2027-02-13｜14:00–16:00（2 小時）")
+        bubble = build_offer_bubble(offer)
+        self.assertIn(
+            "回程 2027-02-13｜14:00–16:00（2 小時）",
+            str(bubble["body"]),
+        )
+
+    def test_AC4_line_hides_partial_return_details(self) -> None:
+        partial_cases = (
+            {"return_departure_time": time(14, 0)},
+            {"return_arrival_time": time(16, 0)},
+            {"return_duration_minutes": 120},
+            {
+                "return_departure_time": time(14, 0),
+                "return_arrival_time": time(16, 0),
+            },
+            {
+                "return_departure_time": time(14, 0),
+                "return_duration_minutes": 120,
+            },
+            {
+                "return_arrival_time": time(16, 0),
+                "return_duration_minutes": 120,
+            },
+        )
+        for fields in partial_cases:
+            with self.subTest(fields=fields):
+                offer = make_offer(**fields)
+                self.assertEqual(format_return_line(offer), "回程 2027-02-13")
+                self.assertEqual(
+                    _offer_detail_lines(offer)[2], "回程 2027-02-13"
+                )
 
     def test_flex_bubble_has_google_flights_button_and_no_split_amounts(self) -> None:
         offer = make_offer()

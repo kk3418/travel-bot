@@ -1381,19 +1381,24 @@ class WebSettingsJsTests(unittest.TestCase):
   await flush(10);
   const cards = env.elements.resultsList.children;
   assert.strictEqual(cards.length, 3);
-  function timeLines(card) {
+  function offerLines(card) {
     return card.children.filter((child) => child.className === "offer-line");
   }
-  assert.strictEqual(timeLines(cards[0]).length, 2);
+  assert.strictEqual(offerLines(cards[0]).length, 3);
+  assert.strictEqual(offerLines(cards[0])[0].textContent, "TPE ⇄ FUK");
   assert.strictEqual(
-    timeLines(cards[0])[1].textContent,
-    "08:30–12:00（3 小時 30 分）"
+    offerLines(cards[0])[1].textContent,
+    "去程 2026-12-24｜08:30–12:00（3 小時 30 分）"
+  );
+  assert.strictEqual(offerLines(cards[0])[2].textContent, "回程 2026-12-31");
+  assert.strictEqual(
+    offerLines(cards[1])[1].textContent,
+    "去程 2026-12-24｜00:05–23:59（45 分）"
   );
   assert.strictEqual(
-    timeLines(cards[1])[1].textContent,
-    "00:05–23:59（45 分）"
+    offerLines(cards[2])[1].textContent,
+    "去程 2026-12-24｜–（1 小時）"
   );
-  assert.strictEqual(timeLines(cards[2])[1].textContent, "–（1 小時）");
   let allText = "";
   walk(env.elements.resultsList, (node) => {
     allText += node.textContent || "";
@@ -1402,6 +1407,98 @@ class WebSettingsJsTests(unittest.TestCase):
   assert.ok(!allText.includes("12:00:00"));
   assert.ok(!allText.includes("undefined"));
   assert.ok(!allText.includes("null"));
+  console.log("OK");
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
+    def test_AC3_AC4_AC5_web_results_render_return_times_and_fallback(self) -> None:
+        self._run(r"""
+(async () => {
+  const calls = [];
+  const savedBodies = [];
+  const baseOffer = {
+    origin: "TPE",
+    destination: "FUK",
+    departure_date: "2026-12-24",
+    return_date: "2026-12-31",
+    departure_time: "08:30:00",
+    arrival_time: "12:00:00",
+    duration_minutes: 210,
+    total_price_twd: 16780,
+    booking_url: "https://www.google.com/travel/flights/search?x=1",
+    source: "Google Flights",
+    queried_at: "2026-12-23T09:00:00+08:00",
+    airline: "台灣虎航",
+    airline_code: "IT",
+  };
+  const env = makeEnv(
+    bootstrapFetch(calls, savedBodies, {
+      queryImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: "results",
+          offers: [
+            Object.assign({}, baseOffer, {
+              return_departure_time: "14:00:00",
+              return_arrival_time: "16:00:00",
+              return_duration_minutes: 120,
+              total_price_twd: 15780,
+            }),
+            Object.assign({}, baseOffer, {
+              total_price_twd: 15880,
+            }),
+            Object.assign({}, baseOffer, {
+              return_departure_time: "14:00:00",
+              return_arrival_time: "16:00:00",
+              return_duration_minutes: null,
+              total_price_twd: 15980,
+            }),
+            Object.assign({}, baseOffer, {
+              return_departure_time: null,
+              return_arrival_time: null,
+              return_duration_minutes: null,
+              total_price_twd: 16080,
+            }),
+            Object.assign({}, baseOffer, {
+              return_departure_time: "not-a-time",
+              return_arrival_time: "16:00:00",
+              return_duration_minutes: 120,
+              total_price_twd: 16180,
+            }),
+            Object.assign({}, baseOffer, {
+              return_departure_time: "14:00:00",
+              return_arrival_time: "16:00:00",
+              return_duration_minutes: -5,
+              total_price_twd: 16280,
+            }),
+          ],
+          failed_dates: [],
+        }),
+      }),
+    }),
+    { stored: "long-token" }
+  );
+  await env.fire();
+  env.elements.queryButton.click();
+  await flush(10);
+  const cards = env.elements.resultsList.children;
+  assert.strictEqual(cards.length, 6);
+  function offerLines(card) {
+    return card.children.filter((child) => child.className === "offer-line");
+  }
+  assert.strictEqual(offerLines(cards[0]).length, 3);
+  assert.strictEqual(
+    offerLines(cards[0])[2].textContent,
+    "回程 2026-12-31｜14:00–16:00（2 小時）"
+  );
+  for (let index = 1; index < cards.length; index += 1) {
+    assert.strictEqual(
+      offerLines(cards[index])[2].textContent,
+      "回程 2026-12-31",
+      `fallback card ${index}`
+    );
+  }
   console.log("OK");
 })().catch((error) => { console.error(error); process.exit(1); });
 """)

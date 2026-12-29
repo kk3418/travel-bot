@@ -34,6 +34,25 @@ def _format_duration(minutes: int) -> str:
     return f"{remainder} 分"
 
 
+def format_return_line(offer: FlightOffer) -> str:
+    """Return the shared return-leg line shown by LINE and Telegram.
+
+    Full return times/duration are shown only when all three are present;
+    otherwise the line keeps the return date alone so partial data never
+    renders guessed durations or empty time ranges.
+    """
+    line = f"回程 {offer.return_date.isoformat()}"
+    departure = offer.return_departure_time
+    arrival = offer.return_arrival_time
+    duration = offer.return_duration_minutes
+    if departure is None or arrival is None or duration is None:
+        return line
+    return (
+        f"{line}｜{_format_time(departure)}–{_format_time(arrival)}"
+        f"（{_format_duration(duration)}）"
+    )
+
+
 def compact_offer_airline_tag(offer: FlightOffer) -> FlightOffer:
     """Return a copy with the compact shared-flight tag ("承攬")."""
     if not offer.airline_tag or offer.airline_tag == CODESHARE_COMPACT_TAG_TEXT:

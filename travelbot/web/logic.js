@@ -329,6 +329,36 @@
     return match ? `${match[1]}:${match[2]}` : text;
   }
 
+  function formatReturnLine(offer) {
+    if (!offer || typeof offer !== "object") return "";
+    const date =
+      offer.return_date === null || offer.return_date === undefined
+        ? ""
+        : String(offer.return_date);
+    const base = "回程 " + date;
+    const departure = formatFlightTime(offer.return_departure_time);
+    const arrival = formatFlightTime(offer.return_arrival_time);
+    const departureValid =
+      typeof offer.return_departure_time === "string" &&
+      /^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(departure);
+    const arrivalValid =
+      typeof offer.return_arrival_time === "string" &&
+      /^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(arrival);
+    const minutes = offer.return_duration_minutes;
+    if (
+      !departureValid ||
+      !arrivalValid ||
+      typeof minutes !== "number" ||
+      !Number.isFinite(minutes) ||
+      minutes < 0
+    ) {
+      return base;
+    }
+    const duration = formatDuration(minutes);
+    if (!duration) return base;
+    return base + "｜" + departure + "–" + arrival + "（" + duration + "）";
+  }
+
   function formatPriceTwd(value) {
     const number = Number(value);
     if (!Number.isFinite(number)) return "";
@@ -401,6 +431,7 @@
     isValidNotifyTime,
     formatDuration,
     formatFlightTime,
+    formatReturnLine,
     formatPriceTwd,
     safeHttpUrl,
     offerAirlineLabel,

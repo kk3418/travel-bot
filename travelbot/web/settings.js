@@ -734,22 +734,22 @@
         "offer-line",
         String(offer.origin || "") +
           " ⇄ " +
-          String(offer.destination || "") +
-          "｜去程 " +
-          String(offer.departure_date || "") +
-          "｜回程 " +
-          String(offer.return_date || "")
+          String(offer.destination || "")
       );
       appendTextLine(
         item,
         "offer-line",
-        Logic.formatFlightTime(offer.departure_time) +
+        "去程 " +
+          String(offer.departure_date || "") +
+          "｜" +
+          Logic.formatFlightTime(offer.departure_time) +
           "–" +
           Logic.formatFlightTime(offer.arrival_time) +
           "（" +
           Logic.formatDuration(offer.duration_minutes) +
           "）"
       );
+      appendTextLine(item, "offer-line", Logic.formatReturnLine(offer));
       appendTextLine(
         item,
         "offer-price",

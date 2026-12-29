@@ -23,6 +23,7 @@ from .compose import (
     _format_duration,
     _format_time,
     compact_offer_airline_tag,
+    format_return_line,
     paginate_with_tail_degradation,
 )
 from .message import CarouselMessage, Message, StatusMessage
@@ -92,7 +93,7 @@ def offer_text(offer: FlightOffer) -> str:
                 f"{_escape(_format_time(offer.arrival_time))}"
                 f"（{_escape(_format_duration(offer.duration_minutes))}）"
             ),
-            f"回程 {_escape(offer.return_date.isoformat())}",
+            _escape(format_return_line(offer)),
         )
     )
     return (

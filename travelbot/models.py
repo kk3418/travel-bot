@@ -67,7 +67,9 @@ class FlightOffer:
     """One bookable round-trip fare from a configured flight source.
 
     Source payloads expose the outbound segments and the total round-trip
-    price; `return_date` is derived from the query, not from the payload.
+    price; `return_date` is derived from the query. Sources that also expose
+    return-leg details populate the optional return time/duration fields;
+    sources without them keep them None.
     """
 
     origin: str
@@ -86,6 +88,10 @@ class FlightOffer:
     stops: int = 0
     # Full shared-flight tag ("承攬：…") or "" when no segment is shared.
     airline_tag: str = ""
+    # Optional return-leg details; None when the source does not expose them.
+    return_departure_time: time | None = None
+    return_arrival_time: time | None = None
+    return_duration_minutes: int | None = None
 
 
 @dataclass(frozen=True)

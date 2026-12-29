@@ -4,7 +4,7 @@ import asyncio
 import json
 import tempfile
 import unittest
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
 from unittest import mock
@@ -453,6 +453,41 @@ class TelegramRenderTests(unittest.TestCase):
                 for offer in offers
             ],
         )
+
+    def test_AC3_AC4_telegram_shows_return_times_when_present_and_keeps_date_only_otherwise(self) -> None:
+        with_return = make_offer(
+            return_departure_time=time(14, 0),
+            return_arrival_time=time(16, 0),
+            return_duration_minutes=120,
+        )
+        text = str(
+            message_payloads(
+                (compose_telegram(make_outcome((with_return,)))[0],)
+            )[0]["text"]
+        )
+        self.assertIn("回程 2027-02-13｜14:00–16:00（2 小時）", text)
+        self.assertNotIn("回程 2027-02-13</blockquote>", text)
+
+        without_return = make_offer()
+        fallback_text = str(
+            message_payloads(
+                (compose_telegram(make_outcome((without_return,)))[0],)
+            )[0]["text"]
+        )
+        self.assertIn("回程 2027-02-13</blockquote>", fallback_text)
+        self.assertNotIn("回程 2027-02-13｜", fallback_text)
+
+        partial = make_offer(
+            return_departure_time=time(14, 0),
+            return_arrival_time=time(16, 0),
+        )
+        partial_text = str(
+            message_payloads(
+                (compose_telegram(make_outcome((partial,)))[0],)
+            )[0]["text"]
+        )
+        self.assertIn("回程 2027-02-13</blockquote>", partial_text)
+        self.assertNotIn("回程 2027-02-13｜", partial_text)
 
     def test_AC_A14_failed_dates_are_silently_omitted_from_results(self) -> None:
         offer = make_offer()

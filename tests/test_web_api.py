@@ -5,7 +5,7 @@ import json
 import tempfile
 import unittest
 import unittest.mock
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 import httpx
@@ -1383,6 +1383,9 @@ class LineWebQueryTests(LineWebApiTestBase):
                 airline="中華航空",
                 airline_code="CI",
                 total_price_twd=15800,
+                return_departure_time=time(14, 0),
+                return_arrival_time=time(16, 0),
+                return_duration_minutes=120,
             ),
         )
         self.provider.results = default_results(offers=offers)
@@ -1410,12 +1413,18 @@ class LineWebQueryTests(LineWebApiTestBase):
             "departure_time",
             "arrival_time",
             "duration_minutes",
+            "return_departure_time",
+            "return_arrival_time",
+            "return_duration_minutes",
             "total_price_twd",
             "booking_url",
             "source",
             "queried_at",
         ):
             self.assertIn(field, first)
+        self.assertEqual(first["return_departure_time"], "14:00:00")
+        self.assertEqual(first["return_arrival_time"], "16:00:00")
+        self.assertEqual(first["return_duration_minutes"], 120)
         self.assertEqual(first["airline_code"], "CI")
         self.assertEqual(first["airline_tag"], "")
         self.assertNotIn("error_message", data)
