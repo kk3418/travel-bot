@@ -60,7 +60,7 @@ from .models import (
     SearchOutcome,
     UserSearchSettings,
 )
-from .pricing import MAX_RESULT_OFFERS, select_outcome
+from .pricing import MAX_RESULT_OFFERS, limit_outcome, select_outcome
 from .provider import FlightProvider, FlightSourceNotConfigured
 from .store import NotificationStore, mask_user_id
 from .web_auth import LineWebAuth, build_settings_url
@@ -395,7 +395,12 @@ class TravelBotService:
         prechecked = self._precheck_outcome(local_date, criteria)
         if prechecked is not None:
             await self._reply_outcome(
-                target, recipient, prechecked
+                target,
+                recipient,
+                limit_outcome(
+                    prechecked,
+                    self.store.get_notify_setting(recipient.key).result_limit,
+                ),
             )
             return
 
@@ -440,7 +445,11 @@ class TravelBotService:
             criteria_factory=criteria_factory,
             enforce_rate_limit=True,
         )
-        messages = self.format_outcome_messages(recipient.channel, outcome)
+        limited = limit_outcome(
+            outcome,
+            self.store.get_notify_setting(recipient.key).result_limit,
+        )
+        messages = self.format_outcome_messages(recipient.channel, limited)
         await self._push_message_batches(
             recipient,
             messages,

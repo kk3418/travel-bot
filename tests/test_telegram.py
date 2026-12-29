@@ -1079,6 +1079,14 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
             ),
             NOW,
         )
+        seed_notify_setting(
+            self.store,
+            "telegram:123",
+            "09:00",
+            NOW.date(),
+            NOW,
+            result_limit=25,
+        )
         await self.service.handle_inbound(self._telegram_event("/result"))
         self.assertEqual(
             self.telegram.replies[-1][1].text, QUERY_IN_PROGRESS_MESSAGE
@@ -1119,6 +1127,51 @@ class TelegramCommandFlowTests(unittest.IsolatedAsyncioTestCase):
                 parser.tags.count("blockquote"),
                 len(message.offers),  # type: ignore[union-attr]
             )
+
+    async def test_AC2_telegram_result_applies_personal_result_limit(self) -> None:
+        offers = make_offers(12)
+        self.provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8), offers=tuple(reversed(offers))
+                ),
+            )
+        )
+        self.service = TravelBotService(
+            self.settings,
+            self.provider,
+            TransportRouter(
+                {LINE_CHANNEL: self.line, TELEGRAM_CHANNEL: self.telegram}
+            ),
+            self.store,
+            clock=lambda: NOW,
+        )
+        self.store.save_user_search_settings(
+            "telegram:123",
+            UserSearchSettings(
+                date_start=date(2027, 2, 8), date_end=date(2027, 2, 13)
+            ),
+            NOW,
+        )
+        seed_notify_setting(
+            self.store,
+            "telegram:123",
+            "09:00",
+            NOW.date(),
+            NOW,
+            result_limit=5,
+        )
+        await self.service.handle_inbound(self._telegram_event("/result"))
+        self.assertEqual(len(self.telegram.push_requests), 1)
+        messages = self.telegram.push_requests[0][1]
+        self.assertEqual(len(messages), 1)
+        delivered = [
+            offer for message in messages for offer in message.offers  # type: ignore[union-attr]
+        ]
+        self.assertEqual(
+            [offer.total_price_twd for offer in delivered],
+            list(range(10000, 10005)),
+        )
 
     async def test_AC_A14_query_all_failed_returns_error_status_without_warning(
         self,

@@ -476,9 +476,19 @@ console.log("OK");
         self.assertIn('<option value="0">直飛</option>', html)
         self.assertIn('<option value="1">最多轉機 1 次</option>', html)
         self.assertIn('<option value="2">最多轉機 2 次</option>', html)
-        self.assertIn('id="notifyResultLimit"', html)
-        self.assertIn("回傳筆數", html)
-        self.assertIn("僅影響每日自動推播", html)
+        result_pos = search_html.index('id="resultLimit"')
+        self.assertGreater(result_pos, source_pos)
+        self.assertIn('<label for="resultLimit">回傳筆數</label>', search_html)
+        self.assertIn(
+            "適用每日推播、LINE／Telegram 立即查詢與設定頁查詢；每則訊息最多 5 筆。",
+            search_html,
+        )
+        notify_start = html.index('aria-labelledby="notify-heading"')
+        notify_end = html.index("</section>", notify_start)
+        notify_html = html[notify_start:notify_end]
+        self.assertNotIn('id="resultLimit"', notify_html)
+        self.assertNotIn("回傳筆數", notify_html)
+        self.assertNotIn("僅影響每日自動推播", html)
         for value in ("5", "10", "15", "20", "25"):
             self.assertIn(f'<option value="{value}">{value} 筆</option>', html)
         self.assertIn('id="destinationClearButton"', html)

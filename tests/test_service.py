@@ -3868,7 +3868,7 @@ class ResultCompositionServiceTests(ServiceTestsBase):
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 15),
         )
-        self.seed_notify("line:U-a")
+        self.seed_notify("line:U-a", result_limit=25)
         await service.handle_immediate_query(
             ReplyTarget("q1"), line_recipient("U-a")
         )
@@ -3926,17 +3926,18 @@ class ResultCompositionServiceTests(ServiceTestsBase):
         self.assertEqual(provider.calls, 1)
         self.assertEqual(len(line.push_requests), 1)
 
-        # Daily push reuses the cache but defaults to the 5-offer result_limit.
+        # Daily push reuses the cache and applies the same 25-offer limit.
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified")
-        self.assertEqual(result.matches, 5)
+        self.assertEqual(result.matches, 23)
         self.assertEqual(len(line.push_requests), 2)
         daily = line.push_requests[1][1]
-        self.assertEqual(len(daily), 1)
-        self.assertEqual([len(m.offers) for m in daily], [5])
+        self.assertEqual(len(daily), 5)
+        self.assertEqual([len(m.offers) for m in daily], [5, 5, 5, 5, 3])
+        delivered = [offer for m in daily for offer in m.offers]
         self.assertEqual(
-            [offer.total_price_twd for offer in daily[0].offers],
-            list(range(10000, 10005)),
+            [offer.total_price_twd for offer in delivered],
+            list(range(10000, 10023)),
         )
         self.assertEqual(provider.calls, 1)
         self.assertEqual(self.store.search_count(NOW.date()), 1)
@@ -3964,7 +3965,7 @@ class ResultCompositionServiceTests(ServiceTestsBase):
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 15),
         )
-        self.seed_notify("telegram:123")
+        self.seed_notify("telegram:123", result_limit=25)
         recipient = Recipient(TELEGRAM_CHANNEL, "123")
         target = ReplyTarget("123", channel=TELEGRAM_CHANNEL)
         await service.handle_immediate_query(target, recipient)
@@ -4007,14 +4008,15 @@ class ResultCompositionServiceTests(ServiceTestsBase):
 
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified")
-        self.assertEqual(result.matches, 5)
+        self.assertEqual(result.matches, 23)
         self.assertEqual(len(telegram.push_requests), 2)
         daily = telegram.push_requests[1][1]
-        self.assertEqual(len(daily), 1)
-        self.assertEqual([len(m.offers) for m in daily], [5])
+        self.assertEqual(len(daily), 5)
+        self.assertEqual([len(m.offers) for m in daily], [5, 5, 5, 5, 3])
+        delivered = [offer for m in daily for offer in m.offers]
         self.assertEqual(
-            [offer.total_price_twd for offer in daily[0].offers],
-            list(range(10000, 10005)),
+            [offer.total_price_twd for offer in delivered],
+            list(range(10000, 10023)),
         )
         self.assertEqual(provider.calls, 1)
         self.assertEqual(self.store.search_count(NOW.date()), 1)
@@ -5046,7 +5048,7 @@ class PushResultLimitTests(ServiceTestsBase):
             list(range(10000, 10007)),
         )
 
-    async def test_AC1_AC4_result_limit_does_not_limit_immediate_query(
+    async def test_AC2_AC3_result_limit_limits_immediate_query_and_daily_push(
         self,
     ) -> None:
         departure = date(2027, 2, 8)
@@ -5071,11 +5073,14 @@ class PushResultLimitTests(ServiceTestsBase):
         pushed = line.push_requests[0][1]
         self.assertEqual(
             [len(message.offers) for message in pushed],  # type: ignore[union-attr]
-            [5, 5, 2],
+            [5],
         )
+        delivered = [
+            offer for message in pushed for offer in message.offers  # type: ignore[union-attr]
+        ]
         self.assertEqual(
-            sum(len(message.offers) for message in pushed),  # type: ignore[union-attr]
-            12,
+            [offer.total_price_twd for offer in delivered],
+            list(range(10000, 10005)),
         )
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified")
@@ -5084,6 +5089,86 @@ class PushResultLimitTests(ServiceTestsBase):
         self.assertEqual(len(daily), 1)
         self.assertEqual([len(m.offers) for m in daily], [5])
         self.assertEqual(provider.calls, 1)
+
+    async def test_AC2_immediate_query_uses_larger_result_limit_from_cache(
+        self,
+    ) -> None:
+        departure = date(2027, 2, 8)
+        return_date = date(2027, 2, 13)
+        provider = PairOfferProvider(
+            lambda plan: make_offers_for(
+                12,
+                departure_date=plan.date_start,
+                return_date=plan.date_end,
+            )
+        )
+        service, provider, line = self.make_service(
+            provider,  # type: ignore[arg-type]
+            line_user_ids=("U-a",),
+            date_start=departure,
+            date_end=return_date,
+        )
+        self.seed_notify("line:U-a", result_limit=10)
+        await service.handle_immediate_query(
+            ReplyTarget("q1"), line_recipient("U-a")
+        )
+        pushed = line.push_requests[0][1]
+        self.assertEqual(
+            [len(message.offers) for message in pushed],  # type: ignore[union-attr]
+            [5, 5],
+        )
+        # A cache hit (precheck path) applies the same personal limit.
+        replies_before = len(line.reply_requests)
+        await service.handle_immediate_query(
+            ReplyTarget("q2"), line_recipient("U-a")
+        )
+        self.assertEqual(len(line.reply_requests), replies_before + 1)
+        self.assertEqual(line.reply_requests[-1][1], pushed)
+        self.assertEqual(provider.calls, 1)
+
+    async def test_AC2_immediate_query_result_limit_updated_during_search(
+        self,
+    ) -> None:
+        departure = date(2027, 2, 8)
+        return_date = date(2027, 2, 13)
+        store = self.store
+
+        class UpdatingProvider:
+            configured = True
+
+            async def search(self, criteria, *, now, max_stops=None):
+                store._connection.execute(
+                    "UPDATE user_push_settings SET result_limit = 10 "
+                    "WHERE user_id = ?",
+                    ("line:U-a",),
+                )
+                return (
+                    make_date_result(
+                        criteria.date_start,
+                        return_date=criteria.date_end,
+                        offers=make_offers_for(
+                            20,
+                            departure_date=criteria.date_start,
+                            return_date=criteria.date_end,
+                        ),
+                    ),
+                )
+
+        service, _, line = self.make_service(
+            UpdatingProvider(),  # type: ignore[arg-type]
+            line_user_ids=("U-a",),
+            date_start=departure,
+            date_end=return_date,
+        )
+        self.seed_notify("line:U-a", result_limit=25)
+        await service.handle_immediate_query(
+            ReplyTarget("q1"), line_recipient("U-a")
+        )
+        pushed = line.push_requests[0][1]
+        self.assertEqual(
+            [len(message.offers) for message in pushed],  # type: ignore[union-attr]
+            [5, 5],
+        )
 
     async def test_AC3_AC8_raw_prefix_limit_applied_before_channel_filtering(
         self,

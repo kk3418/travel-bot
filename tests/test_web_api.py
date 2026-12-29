@@ -399,7 +399,8 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
         self.assertEqual(data["date_end"], DEFAULT_END.isoformat())
         self.assertIsNone(data["airlines"])
         self.assertIsNone(data["max_stops"])
-        self.assertEqual(data["notify"], {"enabled": False, "time": None, "result_limit": 5})
+        self.assertEqual(data["result_limit"], 5)
+        self.assertEqual(data["notify"], {"enabled": False, "time": None})
         self.assertEqual(data["today"], TODAY.isoformat())
         self.assertEqual(
             data["date_bounds"],
@@ -510,9 +511,10 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
         self.assertEqual(data["date_start"], "2028-01-01")
         self.assertEqual(data["date_end"], "2028-01-10")
         self.assertEqual(data["airlines"], ["CI", "ZZ"])
+        self.assertEqual(data["result_limit"], 5)
         self.assertEqual(
             data["notify"],
-            {"enabled": True, "time": "10:30", "result_limit": 5},
+            {"enabled": True, "time": "10:30"},
         )
 
         applied = await self.client.put(
@@ -649,7 +651,8 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
         self.assertEqual(data["date_start"], "2030-01-01")
         self.assertEqual(data["date_end"], "2030-03-01")
         self.assertEqual(data["airlines"], ["BR", "CI"])
-        self.assertEqual(data["notify"], {"enabled": True, "time": "10:30", "result_limit": 5})
+        self.assertEqual(data["result_limit"], 5)
+        self.assertEqual(data["notify"], {"enabled": True, "time": "10:30"})
         self.assertEqual(data["date_bounds"], {"start_min": TODAY.isoformat()})
 
         saved = self.store.get_user_search_settings("line:U-user")
@@ -860,7 +863,8 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
         self.assertEqual(response.status_code, 200, response.text)
         data = response.json()
         self.assertEqual(data["destination"], "NRT")
-        self.assertEqual(data["notify"], {"enabled": False, "time": None, "result_limit": 5})
+        self.assertEqual(data["result_limit"], 5)
+        self.assertEqual(data["notify"], {"enabled": False, "time": None})
         self.assertEqual(
             self.store.get_notify_setting("line:U-user").enabled, False
         )
@@ -1142,7 +1146,7 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
             reopened.close()
 
 
-    async def test_AC2_AC5_AC6_result_limit_default_roundtrip_disable_and_validation(
+    async def test_AC5_AC6_AC7_AC8_result_limit_top_level_legacy_and_validation(
         self,
     ) -> None:
         token = await self.long_token()
@@ -1150,9 +1154,10 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
         initial = await self.client.get(
             "/api/line-web/settings", headers=headers
         )
+        self.assertEqual(initial.json()["result_limit"], 5)
         self.assertEqual(
             initial.json()["notify"],
-            {"enabled": False, "time": None, "result_limit": 5},
+            {"enabled": False, "time": None},
         )
         body = {
             "destination": "KIX",
@@ -1165,13 +1170,11 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
             response = await self.client.put(
                 "/api/line-web/settings",
                 headers=headers,
-                json={
-                    **body,
-                    "notify": {"enabled": False, "result_limit": value},
-                },
+                json={**body, "result_limit": value},
             )
             self.assertEqual(response.status_code, 200, response.text)
-            self.assertEqual(response.json()["notify"]["result_limit"], value)
+            self.assertEqual(response.json()["result_limit"], value)
+            self.assertNotIn("result_limit", response.json()["notify"])
             self.assertEqual(
                 self.store.get_notify_setting("line:U-user").result_limit,
                 value,
@@ -1179,80 +1182,123 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
             reloaded = await self.client.get(
                 "/api/line-web/settings", headers=headers
             )
-            self.assertEqual(reloaded.json()["notify"]["result_limit"], value)
+            self.assertEqual(reloaded.json()["result_limit"], value)
+            self.assertEqual(
+                reloaded.json()["notify"], {"enabled": False, "time": None}
+            )
 
-        # Clearing/changing push state preserves the stored result limit.
-        await self.client.put(
-            "/api/line-web/settings",
-            headers=headers,
-            json={
-                **body,
-                "notify": {
-                    "enabled": True,
-                    "time": "10:30",
-                    "result_limit": 25,
-                },
-            },
-        )
-        disabled = await self.client.put(
-            "/api/line-web/settings",
-            headers=headers,
-            json={
-                **body,
-                "notify": {"enabled": False, "result_limit": 25},
-            },
-        )
-        self.assertEqual(disabled.status_code, 200)
-        self.assertEqual(
-            disabled.json()["notify"],
-            {"enabled": False, "time": None, "result_limit": 25},
-        )
+        # Enabling/disabling push preserves the top-level result limit.
         enabled = await self.client.put(
             "/api/line-web/settings",
             headers=headers,
             json={
                 **body,
-                "notify": {
-                    "enabled": True,
-                    "time": "10:30",
-                    "result_limit": 25,
-                },
+                "result_limit": 25,
+                "notify": {"enabled": True, "time": "10:30"},
             },
         )
         self.assertEqual(enabled.status_code, 200)
         self.assertEqual(
             enabled.json()["notify"],
-            {"enabled": True, "time": "10:30", "result_limit": 25},
+            {"enabled": True, "time": "10:30"},
+        )
+        self.assertEqual(enabled.json()["result_limit"], 25)
+        disabled = await self.client.put(
+            "/api/line-web/settings",
+            headers=headers,
+            json={**body, "result_limit": 25},
+        )
+        self.assertEqual(disabled.status_code, 200)
+        self.assertEqual(
+            disabled.json()["notify"], {"enabled": False, "time": None}
+        )
+        self.assertEqual(disabled.json()["result_limit"], 25)
+
+        # Legacy settings pages send notify.result_limit only.
+        legacy = await self.client.put(
+            "/api/line-web/settings",
+            headers=headers,
+            json={
+                **body,
+                "notify": {"enabled": False, "result_limit": 20},
+            },
+        )
+        self.assertEqual(legacy.status_code, 200, legacy.text)
+        self.assertEqual(legacy.json()["result_limit"], 20)
+        self.assertNotIn("result_limit", legacy.json()["notify"])
+        self.assertEqual(
+            self.store.get_notify_setting("line:U-user").result_limit, 20
+        )
+        reloaded_legacy = await self.client.get(
+            "/api/line-web/settings", headers=headers
+        )
+        self.assertEqual(reloaded_legacy.json()["result_limit"], 20)
+
+        # Top-level key takes precedence over legacy notify.result_limit,
+        # even when the legacy value is invalid.
+        mixed = await self.client.put(
+            "/api/line-web/settings",
+            headers=headers,
+            json={
+                **body,
+                "result_limit": 10,
+                "notify": {"enabled": False, "result_limit": 25},
+            },
+        )
+        self.assertEqual(mixed.status_code, 200, mixed.text)
+        self.assertEqual(mixed.json()["result_limit"], 10)
+        mixed_bad_legacy = await self.client.put(
+            "/api/line-web/settings",
+            headers=headers,
+            json={
+                **body,
+                "result_limit": 15,
+                "notify": {"enabled": False, "result_limit": "bad"},
+            },
+        )
+        self.assertEqual(mixed_bad_legacy.status_code, 200, mixed_bad_legacy.text)
+        self.assertEqual(mixed_bad_legacy.json()["result_limit"], 15)
+        self.assertEqual(
+            self.store.get_notify_setting("line:U-user").result_limit, 15
         )
 
-        # Old clients omitting the key reset to the default 5.
+        # Old clients omitting both reset to the default 5.
         omitted = await self.client.put(
             "/api/line-web/settings",
             headers=headers,
             json={**body, "notify": {"enabled": False}},
         )
         self.assertEqual(omitted.status_code, 200)
-        self.assertEqual(omitted.json()["notify"]["result_limit"], 5)
+        self.assertEqual(omitted.json()["result_limit"], 5)
         self.assertEqual(
             self.store.get_notify_setting("line:U-user").result_limit, 5
         )
 
-        # Invalid values (including explicit null and bool) reject atomically.
+        # Invalid values reject atomically for both top-level and legacy keys.
         await self.client.put(
             "/api/line-web/settings",
             headers=headers,
             json={
                 **body,
-                "notify": {
-                    "enabled": True,
-                    "time": "10:30",
-                    "result_limit": 25,
-                },
+                "result_limit": 25,
+                "notify": {"enabled": True, "time": "10:30"},
             },
         )
         for value in (0, 1, 26, -5, "5", True, False, 5.0, 5.5, [], {}, None):
             with self.subTest(value=value):
-                response = await self.client.put(
+                top_level = await self.client.put(
+                    "/api/line-web/settings",
+                    headers=headers,
+                    json={
+                        **body,
+                        "destination": "NRT",
+                        "result_limit": value,
+                    },
+                )
+                self.assertEqual(top_level.status_code, 400)
+                self.assertEqual(top_level.json()["error"], "invalid_request")
+                self.assertEqual(top_level.json()["field"], "result_limit")
+                legacy_invalid = await self.client.put(
                     "/api/line-web/settings",
                     headers=headers,
                     json={
@@ -1264,9 +1310,9 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
                         },
                     },
                 )
-                self.assertEqual(response.status_code, 400)
-                self.assertEqual(response.json()["error"], "invalid_request")
-                self.assertEqual(response.json()["field"], "result_limit")
+                self.assertEqual(legacy_invalid.status_code, 400)
+                self.assertEqual(legacy_invalid.json()["error"], "invalid_request")
+                self.assertEqual(legacy_invalid.json()["field"], "result_limit")
                 saved = self.store.get_user_search_settings("line:U-user")
                 self.assertEqual(saved.destination, "KIX")
                 notify = self.store.get_notify_setting("line:U-user")
@@ -1379,7 +1425,7 @@ class LineWebQueryTests(LineWebApiTestBase):
         self.assertEqual(existing.json(), data)
         self.assertEqual(len(self.provider.plans), 1)
 
-    async def test_AC1_AC4_line_web_query_caps_at_25_and_ignores_personal_result_limit(
+    async def test_AC2_AC9_line_web_query_applies_personal_limit_and_http_api_stays_25(
         self,
     ) -> None:
         offers = tuple(
@@ -1406,13 +1452,96 @@ class LineWebQueryTests(LineWebApiTestBase):
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertEqual(data["status"], "results")
-        self.assertEqual(len(data["offers"]), 25)
+        self.assertEqual(len(data["offers"]), 5)
         self.assertEqual(
             [offer["total_price_twd"] for offer in data["offers"]],
-            list(range(49971, 49996)),
+            list(range(49971, 49976)),
         )
         self.assertEqual(
             self.store.get_notify_setting("line:U-user").result_limit, 5
+        )
+
+        # The shared cache stays complete and the HTTP API keeps 25 offers.
+        existing = await self.client.get(
+            "/explore-flights-price",
+            headers=self.bearer(QUERY_TOKEN),
+        )
+        self.assertEqual(existing.status_code, 200)
+        self.assertEqual(len(existing.json()["offers"]), 25)
+        self.assertEqual(
+            [offer["total_price_twd"] for offer in existing.json()["offers"]],
+            list(range(49971, 49996)),
+        )
+        self.assertEqual(len(self.provider.plans), 1)
+
+        # Raising the personal limit reuses the same complete cached outcome.
+        settings = (
+            await self.client.get(
+                "/api/line-web/settings", headers=self.bearer(token)
+            )
+        ).json()
+        updated = await self.client.put(
+            "/api/line-web/settings",
+            headers=self.bearer(token),
+            json={
+                "destination": settings["destination"],
+                "date_start": settings["date_start"],
+                "date_end": settings["date_end"],
+                "airlines": settings["airlines"],
+                "max_stops": settings["max_stops"],
+                "source": settings["source"],
+                "notify": {"enabled": False},
+                "result_limit": 25,
+            },
+        )
+        self.assertEqual(updated.status_code, 200, updated.text)
+        again = await self.client.post(
+            "/api/line-web/query", headers=self.bearer(token)
+        )
+        self.assertEqual(again.status_code, 200)
+        self.assertEqual(len(again.json()["offers"]), 25)
+        self.assertEqual(len(self.provider.plans), 1)
+
+    async def test_AC2_result_limit_updated_during_web_search_uses_latest_value(
+        self,
+    ) -> None:
+        offers = tuple(
+            make_offer(
+                departure_date=DEFAULT_START,
+                return_date=DEFAULT_END,
+                total_price_twd=50000 - index,
+            )
+            for index in range(30)
+        )
+        self.provider.results = default_results(offers=offers)
+        seed_notify_setting(
+            self.store,
+            "line:U-user",
+            "09:00",
+            TODAY,
+            NOW,
+            result_limit=25,
+        )
+        original_search = self.provider.search
+
+        async def search_and_update(*args, **kwargs):
+            self.store._connection.execute(
+                "UPDATE user_push_settings SET result_limit = 10 "
+                "WHERE user_id = ?",
+                ("line:U-user",),
+            )
+            return await original_search(*args, **kwargs)
+
+        self.provider.search = search_and_update  # type: ignore[method-assign]
+        token = await self.long_token()
+        response = await self.client.post(
+            "/api/line-web/query", headers=self.bearer(token)
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.json()["offers"]), 10)
+        self.assertEqual(
+            [offer["total_price_twd"] for offer in response.json()["offers"]],
+            list(range(49971, 49981)),
         )
 
     async def test_AC7_no_results_message_is_web_copy(self) -> None:
@@ -1597,7 +1726,7 @@ class LineWebStaticPageTests(LineWebApiTestBase):
             'id="addAirlineInput"',
             'id="notifyEnabled"',
             'id="notifyTime"',
-            'id="notifyResultLimit"',
+            'id="resultLimit"',
             "回傳筆數",
             '<option value="5">5 筆</option>',
             '<option value="10">10 筆</option>',

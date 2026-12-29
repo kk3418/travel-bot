@@ -25,6 +25,7 @@ from .criteria import (
     resolve_criteria,
 )
 from .models import UserSearchSettings
+from .pricing import limit_outcome
 from .serialization import serialize_outcome
 from .service import TravelBotService, notify_start_date
 from .store import NotificationStore
@@ -165,15 +166,18 @@ def register_line_web_routes(
             enabled = raw_notify.get("enabled")
             if not isinstance(enabled, bool):
                 return _invalid_field("enabled", "推播開關格式錯誤。")
-            if "result_limit" in raw_notify:
-                try:
-                    result_limit = normalize_push_result_limit(
-                        raw_notify["result_limit"]
-                    )
-                except SearchValidationError as error:
-                    return _invalid_field("result_limit", str(error))
+            if "result_limit" in data:
+                raw_result_limit = data["result_limit"]
+            elif "result_limit" in raw_notify:
+                # Legacy settings pages send notify.result_limit; accept it
+                # only when the canonical top-level key is absent.
+                raw_result_limit = raw_notify["result_limit"]
             else:
-                result_limit = DEFAULT_PUSH_RESULT_LIMIT
+                raw_result_limit = DEFAULT_PUSH_RESULT_LIMIT
+            try:
+                result_limit = normalize_push_result_limit(raw_result_limit)
+            except SearchValidationError as error:
+                return _invalid_field("result_limit", str(error))
             current = service.now()
             today = current.date()
             time_value: str | None = None
@@ -234,7 +238,11 @@ def register_line_web_routes(
                 ),
                 enforce_rate_limit=True,
             )
-            payload = serialize_outcome(outcome)
+            limited = limit_outcome(
+                outcome,
+                store.get_notify_setting(recipient.key).result_limit,
+            )
+            payload = serialize_outcome(limited)
             # Keep provider-internal error detail out of the public web API.
             payload.pop("error_message", None)
             return _json(payload)
@@ -330,12 +338,12 @@ def _settings_payload(
         "airlines": list(criteria.airlines) if criteria.airlines else None,
         "max_stops": criteria.max_stops,
         "source": criteria.source,
+        "result_limit": notify_setting.result_limit,
         "notify": {
             "enabled": notify_setting.enabled,
             "time": notify_setting.daily_time
             if notify_setting.enabled
             else None,
-            "result_limit": notify_setting.result_limit,
         },
         "today": today.isoformat(),
         "date_bounds": {

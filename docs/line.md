@@ -2,7 +2,7 @@
 
 ## 訊息與查詢行為
 
-- 查詢結果為 **1～5 則 Flex carousel**（每則最多 5 個 offer bubble，最多 25 筆），依總價由低到高排序後依序分包（例如 25 筆→5/5/5/5/5、20 筆→5/5/5/5、12 筆→5/5/2、7 筆→5/2、≤5 筆→1 則）；每頁 bubble 含航線、航空公司、去程日期／時間、回程日期、來回總價（TWD）、來源、查詢時間與連結按鈕（依該使用者選擇的來源／offer `source` 顯示：Google Flights →「查看 Google Flights」、Skyscanner →「查看 Skyscanner」；免責文案同步為「回程航班明細以 {來源} 為準」）。查詢依個人設定 `source`（Skyscanner／Google Flights，預設 Skyscanner）與 `max_stops`（未設定／`null`＝不限、`0` 直飛、`1` 最多轉機 1 次、`2` 最多轉機 2 次）單次查詢，不再有直飛→轉機 fallback；`stops>=1` 的 bubble 標題旁顯示「轉機 N 次」小標籤（實際去程轉機次數），`stops=0` 直飛不顯示；共享班號在航空公司行銷名稱外另顯示「承攬：承攬名稱」tag（可與轉機 tag 同時出現；空間不足時該頁先降級為精簡 tag「承攬」重組，仍超限才依既有規則略過尾端）；每日推播每位使用者依「回傳筆數」設定（5／10／15／20／25，預設 5）只送最便宜前 N 筆、每則仍最多 5 筆（N=25 最多 5 則），同條件不同 N 共用一次搜尋但各自組合訊息；立即查詢與設定頁查詢不受個人回傳筆數限制、最多 25 筆；每日推播與立即查詢共用相同 compose。價格為所選來源（Google Flights／Skyscanner）的來回總價（含稅／費），回程明細以該來源為準。輪播 altText 為「`TPE ⇄ FUK 低價機票提醒：N 筆，最低 NT$…`」。
+- 查詢結果為 **1～5 則 Flex carousel**（每則最多 5 個 offer bubble，最多 25 筆），依總價由低到高排序後依序分包（例如 25 筆→5/5/5/5/5、20 筆→5/5/5/5、12 筆→5/5/2、7 筆→5/2、≤5 筆→1 則）；每頁 bubble 含航線、航空公司、去程日期／時間、回程日期、來回總價（TWD）、來源、查詢時間與連結按鈕（依該使用者選擇的來源／offer `source` 顯示：Google Flights →「查看 Google Flights」、Skyscanner →「查看 Skyscanner」；免責文案同步為「回程航班明細以 {來源} 為準」）。查詢依個人設定 `source`（Skyscanner／Google Flights，預設 Skyscanner）與 `max_stops`（未設定／`null`＝不限、`0` 直飛、`1` 最多轉機 1 次、`2` 最多轉機 2 次）單次查詢，不再有直飛→轉機 fallback；`stops>=1` 的 bubble 標題旁顯示「轉機 N 次」小標籤（實際去程轉機次數），`stops=0` 直飛不顯示；共享班號在航空公司行銷名稱外另顯示「承攬：承攬名稱」tag（可與轉機 tag 同時出現；空間不足時該頁先降級為精簡 tag「承攬」重組，仍超限才依既有規則略過尾端）；每位使用者依個人「回傳筆數」設定（5／10／15／20／25，預設 5）於每日推播、立即查詢／LINE／Telegram `/result` 與設定頁查詢都只取最便宜前 N 筆、每則仍最多 5 筆（N=25 最多 5 則；`/explore-flights-price` HTTP API 無個人設定維持最多 25 筆），同條件不同 N 共用一次搜尋但各自組合訊息；每日推播與立即查詢共用相同 compose。價格為所選來源（Google Flights／Skyscanner）的來回總價（含稅／費），回程明細以該來源為準。輪播 altText 為「`TPE ⇄ FUK 低價機票提醒：N 筆，最低 NT$…`」。
 - 每則 LINE bot 訊息（歡迎、文字狀態／錯誤、`/result` ACK／結果、每日推播、Flex／carousel、`/help`）的 quick reply 恰為 **2 顆按鈕**，依序：
   1. **立即查詢**：message action，送出 `/result`。
   2. **設定**：URI action `https://`，開啟 `{PUBLIC_BASE_URL}/line/settings#token=<短效 token>`；每則訊息各自簽發一顆綁定該收件 LINE 使用者的新短效 token（10 分鐘、一次性）。
@@ -44,6 +44,6 @@ PUBLIC_BASE_URL=https://<your-public-domain>
 
 ## 個人設定與 token 儲存
 
-- 個人設定（目的地、航空公司限制 override（預設不限）、出發／回程日期、轉機次數上限（未設定＝不限）、每日推播設定（含回傳筆數 5／10／15／20／25，預設 5））、每人每日已推播狀態、登記名單、短時搜尋事件與設定網頁 token 存在 SQLite（key 為 `channel:user_id`，例如 `line:Uxxx`、`telegram:<chat id>`），服務重啟後保留；舊版個人航空公司清單於新版首次啟動一次性清除；schema 與資料表細節見 `configuration.md`。
+- 個人設定（目的地、航空公司限制 override（預設不限）、出發／回程日期、轉機次數上限（未設定＝不限）、回傳筆數（5／10／15／20／25，預設 5，適用所有個人查詢）、每日推播開關／時間）、每人每日已推播狀態、登記名單、短時搜尋事件與設定網頁 token 存在 SQLite（key 為 `channel:user_id`，例如 `line:Uxxx`、`telegram:<chat id>`），服務重啟後保留；舊版個人航空公司清單於新版首次啟動一次性清除；schema 與資料表細節見 `configuration.md`。
 - 設定網頁 token 只存 SHA-256 雜湊：短效 token（10 分鐘、一次性、綁定 `line:<userId>` 或 `telegram:<chat id>`）與長效 token（每次簽發 1 天／24 小時、可重複、每次換發獨立新增；有效期為簽發後 24 小時）分別存於 `line_web_short_tokens`、`line_web_long_tokens`；詳細流程與安全限制見 `web-settings.md`。
 - 設定網頁提供「還原變更」：丟棄未套用草稿並重新載入 server 已存值；不提供清除所有設定回預設的 UI（航空公司限制可取消勾選「僅限特定航空」後套用清除回不限）。

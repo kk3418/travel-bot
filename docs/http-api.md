@@ -1,6 +1,6 @@
 # HTTP 查詢 API
 
-`GET /explore-flights-price` 回傳與 LINE／Telegram `/result` 同一管線的 JSON 結果，使用 `HTTP_QUERY_TOKEN` 靜態 Bearer token。LINE／Telegram 共用設定網頁使用 `/api/line-web/*` 路徑與短效換 1 天長效 token 體系（見 `web-settings.md`），認證與本端點分離；網頁長效 token 不能用於本端點。參數皆選填，省略時：`destination` → config `destination`、`airlines` → **不限航空公司**（搜尋全部，不帶 airline filter）、`date_start` → 當日動態預設出發日（明天）、`date_end` → 當日動態預設回程日（出發 +7 天）、`max_stops` → **不限轉機次數**。API 不讀寫個人設定；相同有效條件與聊天查詢共用快取、短時限流與每日額度。
+`GET /explore-flights-price` 回傳與 LINE／Telegram `/result` 同一管線的 JSON 結果，使用 `HTTP_QUERY_TOKEN` 靜態 Bearer token。LINE／Telegram 共用設定網頁使用 `/api/line-web/*` 路徑與短效換 1 天長效 token 體系（見 `web-settings.md`），認證與本端點分離；網頁長效 token 不能用於本端點。參數皆選填，省略時：`destination` → config `destination`、`airlines` → **不限航空公司**（搜尋全部，不帶 airline filter）、`date_start` → 當日動態預設出發日（明天）、`date_end` → 當日動態預設回程日（出發 +7 天）、`max_stops` → **不限轉機次數**。API 不讀寫個人設定，亦不受個人「回傳筆數」設定影響（維持最多 25 筆）；相同有效條件與聊天查詢共用快取、短時限流與每日額度。
 
 ## 參數
 
@@ -26,7 +26,7 @@
 ## 回應契約
 
 - 成功／其他狀態的 `status` 為 `results`／`quota_exhausted`／`unconfigured`／`no_results`／`error`；非 `results` 附可讀 `message`（`error` 另附 `error_message`）。
-- `results` 的 `offers` 最多 25 筆（依總價排序取最便宜），欄位含 `origin`／`destination`／`departure_date`／`return_date`／`airline`／`airline_code`／`airline_tag`／`departure_time`／`arrival_time`／`duration_minutes`／`total_price_twd`／`stops`／`booking_url`／`source`／`queried_at`。`/explore-flights-price` 沒有個人設定，使用系統預設來源 **Skyscanner**，因此 `source` 為 `Skyscanner`、`booking_url` 為 Skyscanner 搜尋頁；未在設定頁改選 Google Flights 的個人查詢／LINE／Telegram 也同樣使用 Skyscanner（同條件可共用當日快取），明確選 Google Flights 的使用者才走 Google Flights。`stops` 為 additive 整數欄位，表示實際去程轉機次數：`0`＝直飛、`1`＝轉機一次、`2`＝轉機兩次，不限航班時可為 `3` 以上；`airline_tag` 為 additive 字串欄位；既有欄位型別與狀態碼不變。`/explore-flights-price` 的 `booking_url` 為 Skyscanner 搜尋 URL（`max_stops`／航空公司限制在本地過濾，URL 不編碼）；明確選 Google Flights 的個人查詢才使用 Google Flights URL。
+- `results` 的 `offers` 最多 25 筆（依總價排序取最便宜；無個人回傳筆數設定，維持 25 筆），欄位含 `origin`／`destination`／`departure_date`／`return_date`／`airline`／`airline_code`／`airline_tag`／`departure_time`／`arrival_time`／`duration_minutes`／`total_price_twd`／`stops`／`booking_url`／`source`／`queried_at`。`/explore-flights-price` 沒有個人設定，使用系統預設來源 **Skyscanner**，因此 `source` 為 `Skyscanner`、`booking_url` 為 Skyscanner 搜尋頁；未在設定頁改選 Google Flights 的個人查詢／LINE／Telegram 也同樣使用 Skyscanner（同條件可共用當日快取），明確選 Google Flights 的使用者才走 Google Flights。`stops` 為 additive 整數欄位，表示實際去程轉機次數：`0`＝直飛、`1`＝轉機一次、`2`＝轉機兩次，不限航班時可為 `3` 以上；`airline_tag` 為 additive 字串欄位；既有欄位型別與狀態碼不變。`/explore-flights-price` 的 `booking_url` 為 Skyscanner 搜尋 URL（`max_stops`／航空公司限制在本地過濾，URL 不編碼）；明確選 Google Flights 的個人查詢才使用 Google Flights URL。
 - `airline`／`airline_code`／`airline_tag`：限制與不限模式皆以主要行銷航空為主（第一段第一個有效行銷條目），`airline_code` 為行銷代碼、`airline` 為行銷名稱（不再包含「（承攬：…）」後綴）；行程有共享段（行銷航空 A、承攬航空 B 且 B 不在該段行銷集合內）時 `airline_tag` 為 `承攬：承攬名稱`（只列共享段，依航段順序以承攬代碼去重、以「、」分隔；名稱缺時取該段→metadata→代碼），無共享段，或 raw 行銷／承攬資料不可得／malformed 而沿用最佳可得名稱時為 `""`；任何實際轉機次數的共享班號行程仍會帶完整 tag。例如 NH 行銷／長榮承攬時 `airline_code="NH"`、`airline="全日空航空"`、`airline_tag="承攬：長榮航空"`（`airlines=NH` 或 `airlines=BR` 均可查到）；LINE／Telegram 與設定頁空間不足時只影響呈現（可顯示精簡 tag「承攬」），API 一律回完整 tag。其餘欄位與狀態碼不變。
 - `failed_dates` 為查價失敗的日期（ISO 字串），不在 `offers` 也不在 `failed_dates` 代表查價完成但無符合航班。
 - 查詢只讀結果，不送聊天訊息；同日同條件（含 airlines 與 max_stops；不限航空與各限制清單、不同 max_stops 為不同快取鍵）快取直接回傳、不計額度也不受限流影響；HTTP 搜尋與聊天查詢、設定網頁查詢共用同一個全域短時限流與每日額度。

@@ -42,6 +42,21 @@ def select_outcome(
     )
 
 
+def limit_outcome(outcome: SearchOutcome, limit: int) -> SearchOutcome:
+    """Return an outcome capped to the cheapest ``limit`` offers.
+
+    Non-mutating: cached outcomes stay complete for other users/entry points.
+    """
+    if len(outcome.offers) <= limit:
+        return outcome
+    return SearchOutcome(
+        status=outcome.status,
+        offers=outcome.offers[: max(0, limit)],
+        failed_dates=outcome.failed_dates,
+        error_message=outcome.error_message,
+    )
+
+
 def offer_sort_key(offer: FlightOffer) -> tuple[object, ...]:
     """Stable ordering: price, departure date, departure time, airline."""
     return (

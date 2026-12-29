@@ -709,7 +709,11 @@ class NotificationStore:
                 txn.commit()
 
     def get_notify_setting(self, user_id: str) -> UserNotifySettings:
-        """Return a validated per-user daily push setting (default disabled)."""
+        """Return a validated per-user daily push setting (default disabled).
+
+        ``result_limit`` lives on the same model for compatibility and is the
+        personal result limit used by daily push and all personal queries.
+        """
         with self._lock:
             row = self._connection.execute(
                 """
