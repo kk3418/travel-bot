@@ -10,7 +10,7 @@
 | `airlines` | 選填，逗號分隔的 2 碼航空代碼（trim／轉大寫／去重／排序）；有帶時作為**本地**限制清單：Google Flights 查詢仍不帶 airline filter，抓回全部結果後以「任一段的行銷或承攬航空任一在所選清單內」即接受（A 行銷／B 承攬的共享班號選 A 或選 B 都會回傳，B 不需在清單或對照表；多段其他段不要求；所有段皆無符合或任一段 raw 行銷／承攬無法辨識則略過）。**省略時不限航空公司**（同樣不帶 airline filter，接受結構合法行程與聯營）。空值或含非法代碼回 400 `field=airlines`。 |
 | `date_start` | 出發日，嚴格 `YYYY-MM-DD`；今天起可查，早於今天回 400。 |
 | `date_end` | 回程日，嚴格 `YYYY-MM-DD`；不得早於 `date_start`（同日允許）；無區間上限。 |
-| `max_stops` | 選填轉機上限：`0`＝只直飛、`1`＝最多轉機 1 次（含直飛）、`2`＝最多轉機 2 次（含直飛／1 次）；未帶或 trim 後空字串＝不限。前後空白會 trim，trim 後為 `0`／`1`／`2` 才接受，其他值（如 `3`、`-1`、`01`、`+1`、`1.5`、`abc`）回 400 `field=max_stops`。實際轉機次數依去程 segments 計算並本地過濾不超過上限；回程依賴 Google 對兩腿套用同一上限。 |
+| `max_stops` | 選填轉機上限：`0`＝只直飛、`1`＝最多轉機 1 次（含直飛）、`2`＝最多轉機 2 次（含直飛／1 次）；未帶或 trim 後空字串＝不限。前後空白會 trim，trim 後為 `0`／`1`／`2` 才接受，其他值（如 `3`、`-1`、`01`、`+1`、`1.5`、`abc`）回 400 `field=max_stops`。實際轉機次數依去程 segments 計算並本地過濾不超過上限；此端點預設使用 Skyscanner，parser 對去回程兩腿都套用上限（若使用者另選 Google Flights，回程依賴 Google 對兩腿套用同一上限）。 |
 
 - 未知參數忽略；重複參數取最後一個。
 - 參數先合併生效（含預設日期與預設值）再驗證；只帶單邊 `date_start`／`date_end` 時另一邊用當日動態預設，合併結果不合法同樣回 400，因此自訂區間通常需同時帶 `date_start` 與 `date_end`。
@@ -26,7 +26,7 @@
 ## 回應契約
 
 - 成功／其他狀態的 `status` 為 `results`／`quota_exhausted`／`unconfigured`／`no_results`／`error`；非 `results` 附可讀 `message`（`error` 另附 `error_message`）。
-- `results` 的 `offers` 最多 25 筆（依總價排序取最便宜），欄位含 `origin`／`destination`／`departure_date`／`return_date`／`airline`／`airline_code`／`airline_tag`／`departure_time`／`arrival_time`／`duration_minutes`／`total_price_twd`／`stops`／`booking_url`／`source`／`queried_at`。`source` 為來源標示，目前一律為 `Google Flights`。`stops` 為 additive 整數欄位，表示實際去程轉機次數：`0`＝直飛、`1`＝轉機一次、`2`＝轉機兩次，不限航班時可為 `3` 以上；`airline_tag` 為 additive 字串欄位；既有欄位型別與狀態碼不變。`booking_url` 為該次有效查詢（含所選 `max_stops`）的 Google Flights 搜尋 URL，不同 `max_stops` 的 `tfs`／URL 不同。
+- `results` 的 `offers` 最多 25 筆（依總價排序取最便宜），欄位含 `origin`／`destination`／`departure_date`／`return_date`／`airline`／`airline_code`／`airline_tag`／`departure_time`／`arrival_time`／`duration_minutes`／`total_price_twd`／`stops`／`booking_url`／`source`／`queried_at`。`/explore-flights-price` 沒有個人設定，使用系統預設來源 **Skyscanner**，因此 `source` 為 `Skyscanner`、`booking_url` 為 Skyscanner 搜尋頁；未在設定頁改選 Google Flights 的個人查詢／LINE／Telegram 也同樣使用 Skyscanner（同條件可共用當日快取），明確選 Google Flights 的使用者才走 Google Flights。`stops` 為 additive 整數欄位，表示實際去程轉機次數：`0`＝直飛、`1`＝轉機一次、`2`＝轉機兩次，不限航班時可為 `3` 以上；`airline_tag` 為 additive 字串欄位；既有欄位型別與狀態碼不變。`/explore-flights-price` 的 `booking_url` 為 Skyscanner 搜尋 URL（`max_stops`／航空公司限制在本地過濾，URL 不編碼）；明確選 Google Flights 的個人查詢才使用 Google Flights URL。
 - `airline`／`airline_code`／`airline_tag`：限制與不限模式皆以主要行銷航空為主（第一段第一個有效行銷條目），`airline_code` 為行銷代碼、`airline` 為行銷名稱（不再包含「（承攬：…）」後綴）；行程有共享段（行銷航空 A、承攬航空 B 且 B 不在該段行銷集合內）時 `airline_tag` 為 `承攬：承攬名稱`（只列共享段，依航段順序以承攬代碼去重、以「、」分隔；名稱缺時取該段→metadata→代碼），無共享段，或 raw 行銷／承攬資料不可得／malformed 而沿用最佳可得名稱時為 `""`；任何實際轉機次數的共享班號行程仍會帶完整 tag。例如 NH 行銷／長榮承攬時 `airline_code="NH"`、`airline="全日空航空"`、`airline_tag="承攬：長榮航空"`（`airlines=NH` 或 `airlines=BR` 均可查到）；LINE／Telegram 與設定頁空間不足時只影響呈現（可顯示精簡 tag「承攬」），API 一律回完整 tag。其餘欄位與狀態碼不變。
 - `failed_dates` 為查價失敗的日期（ISO 字串），不在 `offers` 也不在 `failed_dates` 代表查價完成但無符合航班。
 - 查詢只讀結果，不送聊天訊息；同日同條件（含 airlines 與 max_stops；不限航空與各限制清單、不同 max_stops 為不同快取鍵）快取直接回傳、不計額度也不受限流影響；HTTP 搜尋與聊天查詢、設定網頁查詢共用同一個全域短時限流與每日額度。
@@ -44,4 +44,4 @@ curl -H "Authorization: Bearer <HTTP_QUERY_TOKEN>" \
 
 ## iPhone 捷徑（Shortcuts／Siri）
 
-新增捷徑 →「取得 URL 內容」：URL 填 `https://<你的-ngrok-domain>/explore-flights-price`（可加 query 參數，如 `destination`、`date_start`、`date_end`、`airlines`、`max_stops`；省略 `airlines` 搜尋全部航空公司，省略 `max_stops` 不限轉機），方法 `GET`，Headers 加 `Authorization: Bearer <HTTP_QUERY_TOKEN>` 與 `ngrok-skip-browser-warning: 1`；執行後用「取得字典值」取 `status`／`offers`（若回 HTTP 429 表示短時查詢次數過多，稍後再試）。一次查詢只查單一來回日期組合與一個 `max_stops` 上限（最多 1 次 Google Flights 請求，計 1 次每日額度與限流，最多回 25 筆），可能數十秒，捷徑過長可能逾時；同日相同條件的每日推播或個人查詢會暖快取。
+新增捷徑 →「取得 URL 內容」：URL 填 `https://<你的-ngrok-domain>/explore-flights-price`（可加 query 參數，如 `destination`、`date_start`、`date_end`、`airlines`、`max_stops`；省略 `airlines` 搜尋全部航空公司，省略 `max_stops` 不限轉機），方法 `GET`，Headers 加 `Authorization: Bearer <HTTP_QUERY_TOKEN>` 與 `ngrok-skip-browser-warning: 1`；執行後用「取得字典值」取 `status`／`offers`（若回 HTTP 429 表示短時查詢次數過多，稍後再試）。一次查詢只查單一來回日期組合與一個 `max_stops` 上限（最多 1 次 provider 請求，計 1 次每日額度與限流，最多回 25 筆），可能數十秒，捷徑過長可能逾時；同日相同條件的每日推播或個人查詢會暖快取。

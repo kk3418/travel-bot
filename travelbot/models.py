@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, time
 from typing import Literal
 
+from .sources import DEFAULT_SOURCE, Source
+
 
 @dataclass(frozen=True)
 class SearchCriteria:
@@ -19,6 +21,8 @@ class SearchCriteria:
     # Maximum transfers per direction: None = unrestricted, 0 = direct,
     # 1 = at most one stop, 2 = at most two stops.
     max_stops: int | None = None
+    # Canonical source id ("skyscanner" by default); resolved, never None.
+    source: Source = DEFAULT_SOURCE
 
     def as_key(self) -> tuple[object, ...]:
         return (
@@ -28,6 +32,7 @@ class SearchCriteria:
             self.date_end,
             self.airlines,
             self.max_stops,
+            self.source,
         )
 
 
@@ -52,15 +57,16 @@ class UserSearchSettings:
     date_end: date | None = None
     airlines: tuple[str, ...] | None = None
     max_stops: int | None = None
+    # None means no per-user override (resolves to the default Skyscanner source).
+    source: Source | None = None
 
 
 @dataclass(frozen=True)
 class FlightOffer:
-    """One bookable round-trip fare visible in Google Flights.
+    """One bookable round-trip fare from a configured flight source.
 
-    Google Flights result payloads expose the outbound segments and the total
-    round-trip price; `return_date` is derived from the query, not from the
-    payload.
+    Source payloads expose the outbound segments and the total round-trip
+    price; `return_date` is derived from the query, not from the payload.
     """
 
     origin: str

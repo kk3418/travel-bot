@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..models import FlightOffer, SearchOutcome
+from ..sources import offer_source_label
 from .base import ReplyTarget, TransportError
 from .compose import (
     MAX_COMPOSE_MESSAGES as CAROUSEL_MAX_MESSAGES,
@@ -155,6 +156,7 @@ def flex_payload_fits(contents: dict[str, object]) -> bool:
 
 
 def _offer_detail_lines(offer: FlightOffer) -> tuple[str, ...]:
+    source_label = offer_source_label(offer.source)
     return (
         f"{offer.origin} ⇄ {offer.destination}｜{offer.airline}",
         (
@@ -164,8 +166,8 @@ def _offer_detail_lines(offer: FlightOffer) -> tuple[str, ...]:
         ),
         f"回程 {offer.return_date.isoformat()}",
         f"來回總價 NT${offer.total_price_twd:,}",
-        "來回總價含稅／費，回程航班明細以 Google Flights 為準",
-        f"來源：{offer.source}｜查詢：{offer.queried_at.isoformat()}",
+        f"來回總價含稅／費，回程航班明細以 {source_label} 為準",
+        f"來源：{source_label}｜查詢：{offer.queried_at.isoformat()}",
     )
 
 
@@ -261,7 +263,7 @@ def build_offer_bubble(offer: FlightOffer) -> dict[str, object]:
                     "style": "primary",
                     "action": {
                         "type": "uri",
-                        "label": "查看 Google Flights",
+                        "label": f"查看 {offer_source_label(offer.source)}",
                         "uri": offer.booking_url,
                     },
                 }

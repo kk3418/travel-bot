@@ -389,6 +389,38 @@ assert.strictEqual(
   ),
   true
 );
+assert.deepStrictEqual(Array.from(L.SOURCES), ["skyscanner", "google"]);
+assert.strictEqual(L.DEFAULT_SOURCE, "skyscanner");
+assert.strictEqual(L.normalizeSource(" Skyscanner "), "skyscanner");
+assert.strictEqual(L.normalizeSource("GOOGLE"), "google");
+assert.strictEqual(L.normalizeSource("kiwi"), "");
+assert.strictEqual(L.normalizeSource(null), "");
+assert.strictEqual(L.isValidSource("skyscanner"), true);
+assert.strictEqual(L.isValidSource(""), false);
+assert.strictEqual(L.offerSourceLabel("Skyscanner"), "Skyscanner");
+assert.strictEqual(L.offerSourceLabel("  "), "Google Flights");
+assert.strictEqual(L.offerSourceLabel(null), "Google Flights");
+assert.strictEqual(L.normalizeDraft({ destination: "FUK" }, airports).source, "skyscanner");
+assert.strictEqual(
+  L.normalizeDraft({ destination: "FUK", source: " SKYSCANNER " }, airports).source,
+  "skyscanner"
+);
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: "FUK", source: "google" },
+    { destination: "FUK", source: "skyscanner" },
+    airports
+  ),
+  false
+);
+assert.strictEqual(
+  L.draftsEqual(
+    { destination: "FUK", source: " Skyscanner " },
+    { destination: "FUK", source: "skyscanner" },
+    airports
+  ),
+  true
+);
 console.log("OK");
 """
         result = subprocess.run(
@@ -417,6 +449,27 @@ console.log("OK");
         self.assertIn('id="limitAirlinesCheckbox"', html)
         self.assertIn('id="airlineFilterSection" hidden', html)
         self.assertIn("僅限特定航空", html)
+        self.assertIn("機票來源", html)
+        self.assertIn('<option value="google">Google Flights</option>', html)
+        self.assertIn('<option value="skyscanner" selected>Skyscanner</option>', html)
+        self.assertLess(
+            html.index('<option value="skyscanner"'), html.index('<option value="google"')
+        )
+        search_start = html.index(
+            '<section class="card" aria-labelledby="search-heading">'
+        )
+        search_end = html.index("</section>", search_start)
+        search_html = html[search_start:search_end]
+        source_pos = search_html.index('id="source"')
+        self.assertGreater(source_pos, search_html.index("</fieldset>"))
+        source_field_start = search_html.rfind('<div class="field">', 0, source_pos)
+        source_field_end = search_html.index("</div>", source_pos) + len("</div>")
+        source_field = search_html[source_field_start:source_field_end]
+        self.assertIn('id="source"', source_field)
+        self.assertIn('<label for="source">機票來源</label>', source_field)
+        self.assertNotIn("<p", source_field)
+        self.assertNotIn("hint", source_field)
+        self.assertNotIn("用於立即查詢", html)
         self.assertIn('id="maxStops"', html)
         self.assertIn("轉機次數上限", html)
         self.assertIn('<option value="">不限航班</option>', html)

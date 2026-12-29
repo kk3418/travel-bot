@@ -423,9 +423,9 @@ class TravelBotService:
             )
             return
 
-        # This request needs to scrape Google Flights. Acknowledge with the
-        # reply target before starting; the result is delivered by push once
-        # the search finishes.
+        # This request needs a provider search. Acknowledge with the reply
+        # target before starting; the result is delivered by push once the
+        # search finishes.
         try:
             await self.transport.reply(
                 target, (StatusMessage(QUERY_IN_PROGRESS_MESSAGE),)

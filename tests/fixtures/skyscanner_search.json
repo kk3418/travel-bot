@@ -1,0 +1,778 @@
+{
+  "context": {
+    "status": "complete",
+    "sessionId": "fixture-session"
+  },
+  "itineraries": {
+    "filterStats": {
+      "total": 716,
+      "duration": {
+        "min": 155,
+        "max": 1735,
+        "multiCityMin": 285,
+        "multiCityMax": 2295
+      }
+    },
+    "agents": [
+      {
+        "id": "a",
+        "name": "Agoda"
+      }
+    ],
+    "alliances": [],
+    "results": [
+      {
+        "id": "17075-2612301200--32611-0-11666-2612301520|11666-2701061055--31444-0-17075-2701061240",
+        "price": {
+          "raw": 7213.0,
+          "formatted": "NT$7,213",
+          "pricingOptionId": "ZXGm-OE4Pref"
+        },
+        "isSelfTransfer": false,
+        "legs": [
+          {
+            "id": "17075-2612301200--32611-0-11666-2612301520",
+            "origin": {
+              "id": "TPE",
+              "displayCode": "TPE",
+              "name": "台北桃園",
+              "entityId": "128667054"
+            },
+            "destination": {
+              "id": "FUK",
+              "displayCode": "FUK",
+              "name": "福岡",
+              "entityId": "128667957"
+            },
+            "durationInMinutes": 140,
+            "stopCount": 0,
+            "departure": "2026-12-30T12:00:00",
+            "arrival": "2026-12-30T15:20:00",
+            "carriers": {
+              "marketing": [
+                {
+                  "alternateId": "AK",
+                  "name": "亞洲航空"
+                }
+              ]
+            },
+            "segments": [
+              {
+                "origin": {
+                  "displayCode": "TPE",
+                  "name": "台北桃園",
+                  "entityId": "128667054"
+                },
+                "destination": {
+                  "displayCode": "FUK",
+                  "name": "福岡",
+                  "entityId": "128667957"
+                },
+                "departure": "2026-12-30T12:00:00",
+                "arrival": "2026-12-30T15:20:00",
+                "durationInMinutes": 140,
+                "flightNumber": "1510",
+                "marketingCarrier": {
+                  "name": "亞洲航空",
+                  "alternateId": "AK",
+                  "displayCode": "AK"
+                },
+                "operatingCarrier": {
+                  "name": "亞洲航空",
+                  "alternateId": "AK",
+                  "displayCode": "AK"
+                }
+              }
+            ]
+          },
+          {
+            "id": "11666-2701061055--31444-0-17075-2701061240",
+            "origin": {
+              "id": "FUK",
+              "displayCode": "FUK",
+              "name": "福岡",
+              "entityId": "128667957"
+            },
+            "destination": {
+              "id": "TPE",
+              "displayCode": "TPE",
+              "name": "台北桃園",
+              "entityId": "128667054"
+            },
+            "durationInMinutes": 165,
+            "stopCount": 0,
+            "departure": "2027-01-06T10:55:00",
+            "arrival": "2027-01-06T12:40:00",
+            "carriers": {
+              "marketing": [
+                {
+                  "alternateId": "IT",
+                  "name": "台灣虎航"
+                }
+              ]
+            },
+            "segments": [
+              {
+                "origin": {
+                  "displayCode": "FUK",
+                  "name": "福岡",
+                  "entityId": "128667957"
+                },
+                "destination": {
+                  "displayCode": "TPE",
+                  "name": "台北桃園",
+                  "entityId": "128667054"
+                },
+                "departure": "2027-01-06T10:55:00",
+                "arrival": "2027-01-06T12:40:00",
+                "durationInMinutes": 165,
+                "flightNumber": "241",
+                "marketingCarrier": {
+                  "name": "台灣虎航",
+                  "alternateId": "IT",
+                  "displayCode": "IT"
+                },
+                "operatingCarrier": {
+                  "name": "台灣虎航",
+                  "alternateId": "IT",
+                  "displayCode": "IT"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "17075-2612301200--32611-0-11666-2612301520|11666-2701061620--32611-0-17075-2701061810",
+        "price": {
+          "raw": 7750.0,
+          "formatted": "NT$7,750",
+          "pricingOptionId": "GT5TlhvDOZor"
+        },
+        "isSelfTransfer": false,
+        "legs": [
+          {
+            "id": "17075-2612301200--32611-0-11666-2612301520",
+            "origin": {
+              "id": "TPE",
+              "displayCode": "TPE",
+              "name": "台北桃園",
+              "entityId": "128667054"
+            },
+            "destination": {
+              "id": "FUK",
+              "displayCode": "FUK",
+              "name": "福岡",
+              "entityId": "128667957"
+            },
+            "durationInMinutes": 140,
+            "stopCount": 0,
+            "departure": "2026-12-30T12:00:00",
+            "arrival": "2026-12-30T15:20:00",
+            "carriers": {
+              "marketing": [
+                {
+                  "alternateId": "AK",
+                  "name": "亞洲航空"
+                }
+              ]
+            },
+            "segments": [
+              {
+                "origin": {
+                  "displayCode": "TPE",
+                  "name": "台北桃園",
+                  "entityId": "128667054"
+                },
+                "destination": {
+                  "displayCode": "FUK",
+                  "name": "福岡",
+                  "entityId": "128667957"
+                },
+                "departure": "2026-12-30T12:00:00",
+                "arrival": "2026-12-30T15:20:00",
+                "durationInMinutes": 140,
+                "flightNumber": "1510",
+                "marketingCarrier": {
+                  "name": "亞洲航空",
+                  "alternateId": "AK",
+                  "displayCode": "AK"
+                },
+                "operatingCarrier": {
+                  "name": "亞洲航空",
+                  "alternateId": "AK",
+                  "displayCode": "AK"
+                }
+              }
+            ]
+          },
+          {
+            "id": "11666-2701061620--32611-0-17075-2701061810",
+            "origin": {
+              "id": "FUK",
+              "displayCode": "FUK",
+              "name": "福岡",
+              "entityId": "128667957"
+            },
+            "destination": {
+              "id": "TPE",
+              "displayCode": "TPE",
+              "name": "台北桃園",
+              "entityId": "128667054"
+            },
+            "durationInMinutes": 170,
+            "stopCount": 0,
+            "departure": "2027-01-06T16:20:00",
+            "arrival": "2027-01-06T18:10:00",
+            "carriers": {
+              "marketing": [
+                {
+                  "alternateId": "AK",
+                  "name": "亞洲航空"
+                }
+              ]
+            },
+            "segments": [
+              {
+                "origin": {
+                  "displayCode": "FUK",
+                  "name": "福岡",
+                  "entityId": "128667957"
+                },
+                "destination": {
+                  "displayCode": "TPE",
+                  "name": "台北桃園",
+                  "entityId": "128667054"
+                },
+                "departure": "2027-01-06T16:20:00",
+                "arrival": "2027-01-06T18:10:00",
+                "durationInMinutes": 170,
+                "flightNumber": "1511",
+                "marketingCarrier": {
+                  "name": "亞洲航空",
+                  "alternateId": "AK",
+                  "displayCode": "AK"
+                },
+                "operatingCarrier": {
+                  "name": "亞洲航空",
+                  "alternateId": "AK",
+                  "displayCode": "AK"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "17075-2612300800--31767-0-11666-2612301115|11666-2701061055--31444-0-17075-2701061240",
+        "price": {
+          "raw": 12796.0,
+          "formatted": "NT$12,796",
+          "pricingOptionId": "qxUtLD62QsAE"
+        },
+        "isSelfTransfer": false,
+        "legs": [
+          {
+            "id": "17075-2612300800--31767-0-11666-2612301115",
+            "origin": {
+              "id": "TPE",
+              "displayCode": "TPE",
+              "name": "台北桃園",
+              "entityId": "128667054"
+            },
+            "destination": {
+              "id": "FUK",
+              "displayCode": "FUK",
+              "name": "福岡",
+              "entityId": "128667957"
+            },
+            "durationInMinutes": 135,
+            "stopCount": 0,
+            "departure": "2026-12-30T08:00:00",
+            "arrival": "2026-12-30T11:15:00",
+            "carriers": {
+              "marketing": [
+                {
+                  "alternateId": "TG",
+                  "name": "泰國國際航空"
+                }
+              ]
+            },
+            "segments": [
+              {
+                "origin": {
+                  "displayCode": "TPE",
+                  "name": "台北桃園",
+                  "entityId": "128667054"
+                },
+                "destination": {
+                  "displayCode": "FUK",
+                  "name": "福岡",
+                  "entityId": "128667957"
+                },
+                "departure": "2026-12-30T08:00:00",
+                "arrival": "2026-12-30T11:15:00",
+                "durationInMinutes": 135,
+                "flightNumber": "6362",
+                "marketingCarrier": {
+                  "name": "泰國國際航空",
+                  "alternateId": "TG",
+                  "displayCode": "TG"
+                },
+                "operatingCarrier": {
+                  "name": "長榮航空",
+                  "alternateId": "BR",
+                  "displayCode": "BR"
+                }
+              }
+            ]
+          },
+          {
+            "id": "11666-2701061055--31444-0-17075-2701061240",
+            "origin": {
+              "id": "FUK",
+              "displayCode": "FUK",
+              "name": "福岡",
+              "entityId": "128667957"
+            },
+            "destination": {
+              "id": "TPE",
+              "displayCode": "TPE",
+              "name": "台北桃園",
+              "entityId": "128667054"
+            },
+            "durationInMinutes": 165,
+            "stopCount": 0,
+            "departure": "2027-01-06T10:55:00",
+            "arrival": "2027-01-06T12:40:00",
+            "carriers": {
+              "marketing": [
+                {
+                  "alternateId": "IT",
+                  "name": "台灣虎航"
+                }
+              ]
+            },
+            "segments": [
+              {
+                "origin": {
+                  "displayCode": "FUK",
+                  "name": "福岡",
+                  "entityId": "128667957"
+                },
+                "destination": {
+                  "displayCode": "TPE",
+                  "name": "台北桃園",
+                  "entityId": "128667054"
+                },
+                "departure": "2027-01-06T10:55:00",
+                "arrival": "2027-01-06T12:40:00",
+                "durationInMinutes": 165,
+                "flightNumber": "241",
+                "marketingCarrier": {
+                  "name": "台灣虎航",
+                  "alternateId": "IT",
+                  "displayCode": "IT"
+                },
+                "operatingCarrier": {
+                  "name": "台灣虎航",
+                  "alternateId": "IT",
+                  "displayCode": "IT"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "17075-2612301940--32182-1-11666-2612310850|11666-2701061055--31444-0-17075-2701061240",
+        "price": {
+          "raw": 11924.5,
+          "formatted": "NT$11,925",
+          "pricingOptionId": "H8rhVaE0jbC2"
+        },
+        "isSelfTransfer": false,
+        "legs": [
+          {
+            "id": "17075-2612301940--32182-1-11666-2612310850",
+            "origin": {
+              "id": "TPE",
+              "displayCode": "TPE",
+              "name": "台北桃園",
+              "entityId": "128667054"
+            },
+            "destination": {
+              "id": "FUK",
+              "displayCode": "FUK",
+              "name": "福岡",
+              "entityId": "128667957"
+            },
+            "durationInMinutes": 730,
+            "stopCount": 1,
+            "departure": "2026-12-30T19:40:00",
+            "arrival": "2026-12-31T08:50:00",
+            "carriers": {
+              "marketing": [
+                {
+                  "alternateId": "NU",
+                  "name": "日本越洋航空"
+                }
+              ]
+            },
+            "segments": [
+              {
+                "origin": {
+                  "displayCode": "TPE",
+                  "name": "台北桃園",
+                  "entityId": "128667054"
+                },
+                "destination": {
+                  "displayCode": "OKA",
+                  "name": "沖繩那霸",
+                  "entityId": "128668904"
+                },
+                "departure": "2026-12-30T19:40:00",
+                "arrival": "2026-12-30T22:10:00",
+                "durationInMinutes": 90,
+                "flightNumber": "308",
+                "marketingCarrier": {
+                  "name": "日本越洋航空",
+                  "alternateId": "NU",
+                  "displayCode": "NU"
+                },
+                "operatingCarrier": {
+                  "name": "日本越洋航空",
+                  "alternateId": "NU",
+                  "displayCode": "NU"
+                }
+              },
+              {
+                "origin": {
+                  "displayCode": "OKA",
+                  "name": "沖繩那霸",
+                  "entityId": "128668904"
+                },
+                "destination": {
+                  "displayCode": "FUK",
+                  "name": "福岡",
+                  "entityId": "128667957"
+                },
+                "departure": "2026-12-31T07:10:00",
+                "arrival": "2026-12-31T08:50:00",
+                "durationInMinutes": 100,
+                "flightNumber": "50",
+                "marketingCarrier": {
+                  "name": "日本越洋航空",
+                  "alternateId": "NU",
+                  "displayCode": "NU"
+                },
+                "operatingCarrier": {
+                  "name": "日本越洋航空",
+                  "alternateId": "NU",
+                  "displayCode": "NU"
+                }
+              }
+            ]
+          },
+          {
+            "id": "11666-2701061055--31444-0-17075-2701061240",
+            "origin": {
+              "id": "FUK",
+              "displayCode": "FUK",
+              "name": "福岡",
+              "entityId": "128667957"
+            },
+            "destination": {
+              "id": "TPE",
+              "displayCode": "TPE",
+              "name": "台北桃園",
+              "entityId": "128667054"
+            },
+            "durationInMinutes": 165,
+            "stopCount": 0,
+            "departure": "2027-01-06T10:55:00",
+            "arrival": "2027-01-06T12:40:00",
+            "carriers": {
+              "marketing": [
+                {
+                  "alternateId": "IT",
+                  "name": "台灣虎航"
+                }
+              ]
+            },
+            "segments": [
+              {
+                "origin": {
+                  "displayCode": "FUK",
+                  "name": "福岡",
+                  "entityId": "128667957"
+                },
+                "destination": {
+                  "displayCode": "TPE",
+                  "name": "台北桃園",
+                  "entityId": "128667054"
+                },
+                "departure": "2027-01-06T10:55:00",
+                "arrival": "2027-01-06T12:40:00",
+                "durationInMinutes": 165,
+                "flightNumber": "241",
+                "marketingCarrier": {
+                  "name": "台灣虎航",
+                  "alternateId": "IT",
+                  "displayCode": "IT"
+                },
+                "operatingCarrier": {
+                  "name": "台灣虎航",
+                  "alternateId": "IT",
+                  "displayCode": "IT"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "17075-2612300800--32331-0-11666-2612301115|11666-2701062055--32331-0-17075-2701062240",
+        "price": {
+          "raw": 14358.0,
+          "formatted": "NT$14,358",
+          "pricingOptionId": "MqZodql6TfWL"
+        },
+        "isSelfTransfer": false,
+        "legs": [
+          {
+            "id": "17075-2612300800--32331-0-11666-2612301115",
+            "origin": {
+              "id": "TPE",
+              "displayCode": "TPE",
+              "name": "台北桃園",
+              "entityId": "128667054"
+            },
+            "destination": {
+              "id": "FUK",
+              "displayCode": "FUK",
+              "name": "福岡",
+              "entityId": "128667957"
+            },
+            "durationInMinutes": 135,
+            "stopCount": 0,
+            "departure": "2026-12-30T08:00:00",
+            "arrival": "2026-12-30T11:15:00",
+            "carriers": {
+              "marketing": [
+                {
+                  "alternateId": "BR",
+                  "name": "長榮航空"
+                }
+              ]
+            },
+            "segments": [
+              {
+                "origin": {
+                  "displayCode": "TPE",
+                  "name": "台北桃園",
+                  "entityId": "128667054"
+                },
+                "destination": {
+                  "displayCode": "FUK",
+                  "name": "福岡",
+                  "entityId": "128667957"
+                },
+                "departure": "2026-12-30T08:00:00",
+                "arrival": "2026-12-30T11:15:00",
+                "durationInMinutes": 135,
+                "flightNumber": "106",
+                "marketingCarrier": {
+                  "name": "長榮航空",
+                  "alternateId": "BR",
+                  "displayCode": "BR"
+                },
+                "operatingCarrier": {
+                  "name": "長榮航空",
+                  "alternateId": "BR",
+                  "displayCode": "BR"
+                }
+              }
+            ]
+          },
+          {
+            "id": "11666-2701062055--32331-0-17075-2701062240",
+            "origin": {
+              "id": "FUK",
+              "displayCode": "FUK",
+              "name": "福岡",
+              "entityId": "128667957"
+            },
+            "destination": {
+              "id": "TPE",
+              "displayCode": "TPE",
+              "name": "台北桃園",
+              "entityId": "128667054"
+            },
+            "durationInMinutes": 165,
+            "stopCount": 0,
+            "departure": "2027-01-06T20:55:00",
+            "arrival": "2027-01-06T22:40:00",
+            "carriers": {
+              "marketing": [
+                {
+                  "alternateId": "BR",
+                  "name": "長榮航空"
+                }
+              ]
+            },
+            "segments": [
+              {
+                "origin": {
+                  "displayCode": "FUK",
+                  "name": "福岡",
+                  "entityId": "128667957"
+                },
+                "destination": {
+                  "displayCode": "TPE",
+                  "name": "台北桃園",
+                  "entityId": "128667054"
+                },
+                "departure": "2027-01-06T20:55:00",
+                "arrival": "2027-01-06T22:40:00",
+                "durationInMinutes": 165,
+                "flightNumber": "101",
+                "marketingCarrier": {
+                  "name": "長榮航空",
+                  "alternateId": "BR",
+                  "displayCode": "BR"
+                },
+                "operatingCarrier": {
+                  "name": "長榮航空",
+                  "alternateId": "BR",
+                  "displayCode": "BR"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "17075-2612300800--32331-0-11666-2612301115|11666-2701061215--32331-0-17075-2701061350",
+        "price": {
+          "raw": 14358.0,
+          "formatted": "NT$14,358",
+          "pricingOptionId": "OQfiMlcVZpA6"
+        },
+        "isSelfTransfer": false,
+        "legs": [
+          {
+            "id": "17075-2612300800--32331-0-11666-2612301115",
+            "origin": {
+              "id": "TPE",
+              "displayCode": "TPE",
+              "name": "台北桃園",
+              "entityId": "128667054"
+            },
+            "destination": {
+              "id": "FUK",
+              "displayCode": "FUK",
+              "name": "福岡",
+              "entityId": "128667957"
+            },
+            "durationInMinutes": 135,
+            "stopCount": 0,
+            "departure": "2026-12-30T08:00:00",
+            "arrival": "2026-12-30T11:15:00",
+            "carriers": {
+              "marketing": [
+                {
+                  "alternateId": "BR",
+                  "name": "長榮航空"
+                }
+              ]
+            },
+            "segments": [
+              {
+                "origin": {
+                  "displayCode": "TPE",
+                  "name": "台北桃園",
+                  "entityId": "128667054"
+                },
+                "destination": {
+                  "displayCode": "FUK",
+                  "name": "福岡",
+                  "entityId": "128667957"
+                },
+                "departure": "2026-12-30T08:00:00",
+                "arrival": "2026-12-30T11:15:00",
+                "durationInMinutes": 135,
+                "flightNumber": "106",
+                "marketingCarrier": {
+                  "name": "長榮航空",
+                  "alternateId": "BR",
+                  "displayCode": "BR"
+                },
+                "operatingCarrier": {
+                  "name": "長榮航空",
+                  "alternateId": "BR",
+                  "displayCode": "BR"
+                }
+              }
+            ]
+          },
+          {
+            "id": "11666-2701061215--32331-0-17075-2701061350",
+            "origin": {
+              "id": "FUK",
+              "displayCode": "FUK",
+              "name": "福岡",
+              "entityId": "128667957"
+            },
+            "destination": {
+              "id": "TPE",
+              "displayCode": "TPE",
+              "name": "台北桃園",
+              "entityId": "128667054"
+            },
+            "durationInMinutes": 155,
+            "stopCount": 0,
+            "departure": "2027-01-06T12:15:00",
+            "arrival": "2027-01-06T13:50:00",
+            "carriers": {
+              "marketing": [
+                {
+                  "alternateId": "BR",
+                  "name": "長榮航空"
+                }
+              ]
+            },
+            "segments": [
+              {
+                "origin": {
+                  "displayCode": "FUK",
+                  "name": "福岡",
+                  "entityId": "128667957"
+                },
+                "destination": {
+                  "displayCode": "TPE",
+                  "name": "台北桃園",
+                  "entityId": "128667054"
+                },
+                "departure": "2027-01-06T12:15:00",
+                "arrival": "2027-01-06T13:50:00",
+                "durationInMinutes": 155,
+                "flightNumber": "105",
+                "marketingCarrier": {
+                  "name": "長榮航空",
+                  "alternateId": "BR",
+                  "displayCode": "BR"
+                },
+                "operatingCarrier": {
+                  "name": "長榮航空",
+                  "alternateId": "BR",
+                  "displayCode": "BR"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

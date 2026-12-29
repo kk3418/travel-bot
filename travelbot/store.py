@@ -22,6 +22,7 @@ from .criteria import (
     PUSH_RESULT_LIMIT_VALUES,
     normalize_airlines,
     normalize_push_result_limit,
+    normalize_source,
 )
 from .models import UserNotifySettings, UserSearchSettings
 
@@ -75,6 +76,7 @@ CREATE TABLE IF NOT EXISTS user_search_settings (
     date_start TEXT,
     date_end TEXT,
     max_stops INTEGER,
+    source TEXT,
     updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS telegram_poll_state (
@@ -226,6 +228,10 @@ class NotificationStore:
         if "max_stops" not in columns:
             self._connection.execute(
                 "ALTER TABLE user_search_settings ADD COLUMN max_stops INTEGER"
+            )
+        if "source" not in columns:
+            self._connection.execute(
+                "ALTER TABLE user_search_settings ADD COLUMN source TEXT"
             )
 
     def _clear_legacy_airline_settings_once(self) -> None:
@@ -460,7 +466,7 @@ class NotificationStore:
         with self._lock:
             row = self._connection.execute(
                 """
-                SELECT destination, date_start, date_end, max_stops
+                SELECT destination, date_start, date_end, max_stops, source
                 FROM user_search_settings WHERE user_id = ?
                 """,
                 (user_id,),
@@ -487,11 +493,13 @@ class NotificationStore:
         if row is None:
             date_start, date_end = None, None
             max_stops = None
+            source = None
         else:
             date_start, date_end = _parse_stored_date_range(
                 user_id, row["date_start"], row["date_end"]
             )
             max_stops = _parse_stored_max_stops(user_id, row["max_stops"])
+            source = _parse_stored_source(user_id, row["source"])
         airlines = (
             None
             if airlines_row is None
@@ -503,6 +511,7 @@ class NotificationStore:
             date_end=date_end,
             airlines=airlines,
             max_stops=max_stops,
+            source=source,
         )
 
     def save_user_search_settings(
@@ -522,19 +531,21 @@ class NotificationStore:
                 raise ValueError("date_start must not be after date_end.")
         airlines = _normalize_stored_airlines(settings.airlines)
         max_stops = _normalize_stored_max_stops(settings.max_stops)
+        source = _normalize_stored_source(settings.source)
         with self._lock:
             with _immediate_transaction(self._connection) as txn:
                 self._connection.execute(
                     """
                     INSERT INTO user_search_settings(
                         user_id, destination, date_start, date_end, max_stops,
-                        updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                        source, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(user_id) DO UPDATE SET
                         destination = excluded.destination,
                         date_start = excluded.date_start,
                         date_end = excluded.date_end,
                         max_stops = excluded.max_stops,
+                        source = excluded.source,
                         updated_at = excluded.updated_at
                     """,
                     (
@@ -543,6 +554,7 @@ class NotificationStore:
                         date_start.isoformat() if date_start is not None else None,
                         date_end.isoformat() if date_end is not None else None,
                         max_stops,
+                        source,
                         now.isoformat(),
                     ),
                 )
@@ -579,6 +591,7 @@ class NotificationStore:
         now: datetime,
         max_stops: int | None = None,
         result_limit: int = DEFAULT_PUSH_RESULT_LIMIT,
+        source: str | None = None,
     ) -> None:
         """Persist every settings-page field in one SQLite transaction.
 
@@ -599,6 +612,7 @@ class NotificationStore:
         normalized_airlines = _normalize_stored_airlines(airlines)
         normalized_max_stops = _normalize_stored_max_stops(max_stops)
         normalized_result_limit = normalize_push_result_limit(result_limit)
+        normalized_source = _normalize_stored_source(source)
         if not isinstance(notify_enabled, bool):
             raise ValueError("notify_enabled must be a boolean.")
         if notify_enabled:
@@ -615,13 +629,14 @@ class NotificationStore:
                     """
                     INSERT INTO user_search_settings(
                         user_id, destination, date_start, date_end, max_stops,
-                        updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                        source, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(user_id) DO UPDATE SET
                         destination = excluded.destination,
                         date_start = excluded.date_start,
                         date_end = excluded.date_end,
                         max_stops = excluded.max_stops,
+                        source = excluded.source,
                         updated_at = excluded.updated_at
                     """,
                     (
@@ -630,6 +645,7 @@ class NotificationStore:
                         date_start.isoformat(),
                         date_end.isoformat(),
                         normalized_max_stops,
+                        normalized_source,
                         now.isoformat(),
                     ),
                 )
@@ -1148,6 +1164,26 @@ def _parse_stored_max_stops(user_id: str, raw: object) -> int | None:
         )
         return None
     return raw
+
+
+def _normalize_stored_source(value: object) -> str | None:
+    if value is None:
+        return None
+    return normalize_source(value)
+
+
+def _parse_stored_source(user_id: str, raw: object) -> str | None:
+    if raw is None:
+        return None
+    try:
+        return normalize_source(raw)
+    except ValueError:
+        logger.warning(
+            "Ignoring invalid stored source for %s: %r",
+            mask_user_id(user_id),
+            raw,
+        )
+        return None
 
 
 def _parse_stored_push_result_limit(user_id: str, raw: object) -> int:

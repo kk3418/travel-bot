@@ -34,13 +34,18 @@ TRAVEL_BOT_CONFIG=config.json nohup .venv/bin/python -m travelbot >> travelbot.l
 .venv/bin/python -m pip check
 ```
 
-- 測試一律使用 fake HTTP／fake signer／fake Playwright transport／mock HTTP，不送真 LINE／Telegram 訊息、不呼叫真 Google Flights、不啟動 Playwright 瀏覽器。
-- `tests/test_web_logic.py` 與 `tests/test_web_settings_js.py` 會用 `node` 執行 `travelbot/web/logic.js` 的純函式檢查與 `settings.js` 的 DOM-stub 行為測試（草稿／整表套用／還原／toast／查詢防護／「僅限特定航空」checkbox 與航空公司多選／轉機次數上限下拉選單（不限／直飛／最多 1 次／最多 2 次）／每日推播回傳筆數下拉選單（5／10／15／20／25 筆）／datepicker／推播鍵盤，Node 僅測試用，未安裝時該些項 skip）；其餘 Python 測試不需 Node。`tests/test_store.py` 另驗證舊 v3 DB 首次開啟時一次性清除 `user_airline_settings`、v3 additive 新增 `user_search_settings.max_stops` 欄位與 `user_push_settings` 表保留舊資料、schema version 維持 3、重啟不重清。
-- Google Flights 真實網路呼叫不在 unit test；需要時另跑 live smoke tests（腳本內暫存設定的 `PUBLIC_BASE_URL` 已自帶，不需正式 `.env`；需 Playwright Chromium 與可連網，可能受 Google 限流／驗證頁影響，遇阻擋會明確報錯）：
+- 測試一律使用 fake HTTP／fake signer／fake Playwright transport／mock HTTP，不送真 LINE／Telegram 訊息、不呼叫真 Google Flights／Skyscanner、不啟動 Playwright 瀏覽器。
+- `tests/test_web_logic.py` 與 `tests/test_web_settings_js.py` 會用 `node` 執行 `travelbot/web/logic.js` 的純函式檢查與 `settings.js` 的 DOM-stub 行為測試（草稿／整表套用／還原／toast／查詢防護／機票來源下拉（Skyscanner／Google Flights，Skyscanner 第一項與預設）／「僅限特定航空」checkbox 與航空公司多選／轉機次數上限下拉選單（不限／直飛／最多 1 次／最多 2 次）／每日推播回傳筆數下拉選單（5／10／15／20／25 筆）／datepicker／推播鍵盤，Node 僅測試用，未安裝時該些項 skip）；其餘 Python 測試不需 Node。`tests/test_store.py` 與 `tests/test_source_settings.py` 另驗證舊 v3 DB 首次開啟時一次性清除 `user_airline_settings`、v3 additive 新增 `user_search_settings.max_stops`／`source` 欄位與 `user_push_settings` 表保留舊資料、schema version 維持 3、重啟不重清、來源設定／路由／快取分離與文案；`tests/test_skyscanner_provider.py`／`test_skyscanner_transport.py`／`test_skyscanner_browser.py` 覆蓋 Skyscanner 查詢／parser／純 HTTP／session 快取／fallback／log 機密。
+- Google Flights 與 Skyscanner 真實網路呼叫不在 unit test；需要時另跑 live smoke tests（腳本內暫存設定不需正式 `.env`；需 Playwright Chromium 與可連網，可能受 Google 限流／驗證頁或 Skyscanner HUMAN Security 403／captcha 影響，遇阻擋會明確報錯）：
 
 ```sh
 .venv/bin/python scripts/live_behavior_check.py
+.venv/bin/python scripts/live_skyscanner_check.py
 ```
+
+`scripts/live_skyscanner_check.py` 以暫存 SQLite／config 驗證 Skyscanner 純 HTTP 完整結果、跨查詢 session 重用、強制純 HTTP blocked 後 raw Chromium fallback（不送真 LINE／Telegram；遇 Skyscanner 403／captcha／限流如實標記無法驗證）。
+
+Skyscanner fallback 與 Google 共用 raw headless Chromium 啟動（`--use-mock-keychain`、`connect_over_cdp`、桌面 UA CDP override）；若被反爬擋下，本服務不繞 captcha，只刷新純 HTTP 一次、最多一次 fallback，仍失敗回可重試 error。來源選擇（`google`／`skyscanner`）存於 `user_search_settings.source`，v3 additive nullable 欄位，部署不需 bump schema 或改 config／`.env`。
 
 此腳本建立暫存 config 與 SQLite、以動態預設日期跑一次每日搜尋、檢查記錄的 LINE payload（每日推播預設回傳筆數 5＝1 則最多 5 筆；quick reply 2 顆；其他入口上限 25 筆）與同日快取（不送真 LINE 訊息），並以真 HTTP socket 驗證 `GET /explore-flights-price`。
 

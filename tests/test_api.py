@@ -30,7 +30,8 @@ from travelbot.google_flights_provider import GoogleFlightsProvider
 from travelbot.bot.commands import RESULT_USAGE_MESSAGE
 from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.models import UserSearchSettings
-from travelbot.provider import UnconfiguredFlightProvider
+from travelbot.provider import RoutingFlightProvider, UnconfiguredFlightProvider
+from travelbot.skyscanner_provider import SkyscannerProvider
 from travelbot.service import SOURCE_UNCONFIGURED_MESSAGE
 from travelbot.store import NotificationStore
 
@@ -101,14 +102,20 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         finally:
             store.close()
 
-    async def test_default_app_assembles_google_flights_provider_without_network(self) -> None:
+    async def test_default_app_assembles_routing_providers_without_network(self) -> None:
         app = create_app(
             self.settings,
             transport=self.line,
             store=self.store,
             start_scheduler=False,
         )
-        self.assertIsInstance(app.state.provider, GoogleFlightsProvider)
+        self.assertIsInstance(app.state.provider, RoutingFlightProvider)
+        self.assertIsInstance(
+            app.state.provider.provider_for("google"), GoogleFlightsProvider
+        )
+        self.assertIsInstance(
+            app.state.provider.provider_for("skyscanner"), SkyscannerProvider
+        )
         self.assertTrue(app.state.provider.configured)
         await app.state.provider.close()
 

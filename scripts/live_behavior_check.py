@@ -13,7 +13,10 @@ return), checks the recorded LINE payloads (daily push uses the default
 result limit 5: 1 message of up to 5 offers) for two registered users (seeded through the
 one-time legacy env import), and verifies the same-day cache without sending a
 real LINE message. The query-endpoint check serves GET /explore-flights-price
-over a real HTTP socket with the real provider.
+over a real HTTP socket with the real Google provider injected directly
+(bypassing RoutingFlightProvider) to validate the Google transport/parser
+payload; default source routing (Skyscanner) is covered by
+scripts/live_skyscanner_check.py and tests/test_skyscanner_behavior.py.
 
 Requires Playwright Chromium (`python -m playwright install chromium`; an
 optional `TRAVEL_BOT_CHROME_PATH` override is supported) and network access to
@@ -215,6 +218,7 @@ async def run_daily_live() -> bool:
                     notify_time="09:00",
                     notify_start_date=NOW.date(),
                     now=NOW,
+                    source="google",
                 )
             result = await service.run_daily_search(NOW)
         finally:
@@ -298,6 +302,11 @@ async def run_immediate_live() -> bool:
             clock=lambda: NOW,
         )
         try:
+            store.save_user_search_settings(
+                "line:U-test",
+                UserSearchSettings(source="google"),
+                NOW,
+            )
             await service.handle_immediate_query(
                 ReplyTarget("reply-1"), Recipient(LINE_CHANNEL, "U-test")
             )
