@@ -9,6 +9,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from tests.helpers import (
+    search_event_count,
     NOW,
     BlockingProvider,
     FakeFlightProvider,
@@ -48,7 +49,6 @@ from travelbot.models import (
 from travelbot.service import (
     GLOBAL_ERROR_MESSAGE,
     QUERY_IN_PROGRESS_MESSAGE,
-    QUOTA_EXHAUSTED_MESSAGE,
     RATE_LIMITED_MESSAGE,
     TravelBotService,
 )
@@ -381,7 +381,7 @@ class SearchTests(ServiceTestsBase):
         self.assertEqual(outcome.offers, ())
         self.assertEqual(outcome.failed_dates, (date(2027, 2, 8),))
 
-    async def test_shared_search_limit_counts_uncached_searches(self) -> None:
+    async def test_AC4_per_user_limit_counts_uncached_searches(self) -> None:
         provider = FakeFlightProvider(
             (
                 make_date_result(
@@ -394,19 +394,38 @@ class SearchTests(ServiceTestsBase):
             provider,
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 13),
-            daily_search_limit=3,
+            rate_limit_max_queries=3,
+            rate_limit_window_minutes=60,
         )
         for _ in range(3):
             service._cache.clear()
-            outcome = await service.search(manual=True, criteria=self.search_criteria)
+            outcome = await service.search(
+                manual=True,
+                criteria=self.search_criteria,
+                rate_limit_user_key="line:U-a",
+            )
             self.assertEqual(outcome.status, "results")
         service._cache.clear()
-        exhausted = await service.search(manual=True, criteria=self.search_criteria)
-        self.assertEqual(exhausted.status, "quota_exhausted")
+        limited = await service.search(
+            manual=True,
+            criteria=self.search_criteria,
+            rate_limit_user_key="line:U-a",
+        )
+        self.assertEqual(limited.status, "rate_limited")
         self.assertEqual(len(provider.plans), 3)
-        self.assertEqual(self.store.search_count(NOW.date()), 3)
+        self.assertEqual(
+            self.store.recent_search_count(NOW, 60, user_key="line:U-a"), 3
+        )
+        # AC-4: another user is unaffected.
+        service._cache.clear()
+        other = await service.search(
+            manual=True,
+            criteria=self.search_criteria,
+            rate_limit_user_key="line:U-b",
+        )
+        self.assertEqual(other.status, "results")
 
-    async def test_scheduled_and_manual_share_cache_and_quota(self) -> None:
+    async def test_scheduled_and_manual_share_cache(self) -> None:
         provider = FakeFlightProvider(
             (
                 make_date_result(
@@ -419,20 +438,16 @@ class SearchTests(ServiceTestsBase):
             provider,
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 13),
-            daily_search_limit=1,
         )
         self.seed_notify("line:U-allowed")
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified")
-        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(search_event_count(self.store), 1)
         self.assertEqual(len(provider.plans), 1)
         manual = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(manual.status, "results")
         self.assertEqual(len(provider.plans), 1)
-        service._cache.clear()
-        exhausted = await service.search(manual=True, criteria=self.search_criteria)
-        self.assertEqual(exhausted.status, "quota_exhausted")
-        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(search_event_count(self.store), 1)
 
     async def test_manual_search_populates_cache_used_by_scheduled_run(self) -> None:
         provider = FakeFlightProvider(
@@ -489,7 +504,7 @@ class SearchTests(ServiceTestsBase):
             second_messages,
         )
         self.assertEqual(len(provider.plans), 1)
-        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(search_event_count(self.store), 1)
 
     async def test_no_results_are_not_cached(self) -> None:
         provider = FakeFlightProvider(
@@ -514,7 +529,7 @@ class SearchTests(ServiceTestsBase):
         self.assertEqual(third.status, "results")
         self.assertEqual(len(provider.plans), 2)
         self.assertEqual(provider.max_stops_calls, [None, None])
-        self.assertEqual(self.store.search_count(NOW.date()), 2)
+        self.assertEqual(search_event_count(self.store), 2)
 
     async def test_provider_error_is_not_cached(self) -> None:
         provider = FakeFlightProvider(error=RuntimeError("blocked"))
@@ -560,7 +575,8 @@ class SearchTests(ServiceTestsBase):
         second = await service.search(manual=True, criteria=self.search_criteria)
         self.assertEqual(second.status, "results")
         self.assertEqual(len(provider.plans), 2)
-        self.assertEqual(self.store.search_count(date(2026, 12, 15)), 1)
+        # The next-day claim pruned the previous day's expired event.
+        self.assertEqual(search_event_count(self.store), 1)
 
     async def test_search_rechecks_date_after_waiting_for_lock(self) -> None:
         provider = BlockingProvider(
@@ -599,12 +615,7 @@ class SearchTests(ServiceTestsBase):
         self.assertEqual(first_outcome.status, "results")
         self.assertEqual(second_outcome.status, "results")
         self.assertEqual(provider.calls, 2)
-        self.assertEqual(
-            self.store.search_count(date(2026, 12, 14)), 1
-        )
-        self.assertEqual(
-            self.store.search_count(date(2026, 12, 15)), 1
-        )
+        self.assertEqual(search_event_count(self.store), 2)
 
     async def test_cache_is_not_shared_across_service_instances(self) -> None:
         provider = FakeFlightProvider(
@@ -631,7 +642,7 @@ class SearchTests(ServiceTestsBase):
         self.assertEqual(second.status, "results")
         self.assertEqual(len(provider.plans), 2)
 
-    async def test_cache_hit_is_served_after_quota_exhausted(self) -> None:
+    async def test_AC5_cache_hit_is_served_after_rate_limited(self) -> None:
         provider = FakeFlightProvider(
             (
                 make_date_result(
@@ -644,74 +655,25 @@ class SearchTests(ServiceTestsBase):
             provider,
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 13),
-            daily_search_limit=1,
+            rate_limit_max_queries=1,
+            rate_limit_window_minutes=60,
         )
-        first = await service.search(manual=True, criteria=self.search_criteria)
+        first = await service.search(
+            manual=True,
+            criteria=self.search_criteria,
+            rate_limit_user_key="line:U-a",
+        )
         self.assertEqual(first.status, "results")
-        second = await service.search(manual=True, criteria=self.search_criteria)
+        # AC-5: at the limit, the same criteria is a cache hit — served,
+        # not blocked, not counted.
+        second = await service.search(
+            manual=True,
+            criteria=self.search_criteria,
+            rate_limit_user_key="line:U-a",
+        )
         self.assertEqual(second.status, "results")
         self.assertEqual(len(provider.plans), 1)
-        self.assertEqual(self.store.search_count(NOW.date()), 1)
-
-    async def test_scheduled_run_without_cache_and_no_quota_skips_provider(
-        self,
-    ) -> None:
-        provider = FakeFlightProvider(
-            (
-                make_date_result(
-                    date(2027, 2, 8),
-                    offers=(make_offer(),),
-                ),
-            )
-        )
-        service, provider, line = self.make_service(
-            provider,
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 13),
-            daily_search_limit=1,
-        )
-        self.seed_notify("line:U-allowed")
-        self.assertEqual(
-            self.store.claim_search(NOW.date(), NOW, daily_limit=1), "claimed"
-        )
-        result = await service.run_daily_search(NOW)
-        self.assertEqual(result.status, "quota_exhausted")
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-allowed", NOW.date()),
-            "quota_exhausted",
-        )
-        self.assertEqual(provider.plans, [])
-        self.assertEqual(line.push_requests, [])
-
-    async def test_scheduled_run_with_cache_serves_it_after_quota_exhausted(
-        self,
-    ) -> None:
-        provider = FakeFlightProvider(
-            (
-                make_date_result(
-                    date(2027, 2, 8),
-                    offers=(make_offer(),),
-                ),
-            )
-        )
-        service, provider, line = self.make_service(
-            provider,
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 13),
-            daily_search_limit=1,
-        )
-        self.seed_notify("line:U-allowed")
-        first = await service.search(manual=True, criteria=self.search_criteria)
-        self.assertEqual(first.status, "results")
-        result = await service.run_daily_search(NOW)
-        self.assertEqual(result.status, "notified")
-        self.assertEqual(len(provider.plans), 1)
-        self.assertEqual(len(line.push_requests), 1)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-allowed", NOW.date()),
-            "notified",
-        )
-        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(search_event_count(self.store), 1)
 
     async def test_concurrent_searches_are_serialized(self) -> None:
         provider = CountingProvider(
@@ -739,7 +701,7 @@ class SearchTests(ServiceTestsBase):
         self.assertIs(second_outcome, first_outcome)
         self.assertEqual(provider.max_active, 1)
         self.assertEqual(provider.calls, 1)
-        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(search_event_count(self.store), 1)
 
     async def test_concurrent_failed_first_search_retries_serially(self) -> None:
         provider = FailOnceProvider(
@@ -766,7 +728,7 @@ class SearchTests(ServiceTestsBase):
         self.assertEqual(second_outcome.status, "results")
         self.assertEqual(provider.max_active, 1)
         self.assertEqual(provider.calls, 2)
-        self.assertEqual(self.store.search_count(NOW.date()), 2)
+        self.assertEqual(search_event_count(self.store), 2)
 
     async def test_past_criteria_is_rejected_without_calling_provider(self) -> None:
         provider = FakeFlightProvider()
@@ -782,7 +744,7 @@ class SearchTests(ServiceTestsBase):
             await service.search(criteria=self.search_criteria)
         self.assertEqual(raised.exception.field, "date_start")
         self.assertEqual(provider.plans, [])
-        self.assertEqual(self.store.search_count(date(2027, 3, 1)), 0)
+        self.assertEqual(search_event_count(self.store), 0)
 
 
 class RegistrationAndRateLimitTests(ServiceTestsBase):
@@ -974,7 +936,7 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
             self.store.list_recipients(), (("line", "U-new"),)
         )
 
-    async def test_AC8_global_chat_rate_limit_direct_reply_cache_and_commands(
+    async def test_AC4_per_user_chat_rate_limit_direct_reply_cache_and_commands(
         self,
     ) -> None:
         provider = FakeFlightProvider(
@@ -989,7 +951,7 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 13),
             line_user_ids=(),
-            rate_limit_max_queries=2,
+            rate_limit_max_queries=1,
             rate_limit_window_minutes=60,
         )
         self.store.save_user_search_settings(
@@ -1001,6 +963,40 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
             ),
             NOW,
         )
+        await service.handle_immediate_query(
+            ReplyTarget("q1"), line_recipient("U-a")
+        )
+        self.assertEqual(len(provider.plans), 1)
+        self.assertEqual(
+            self.store.recent_search_count(NOW, 60, user_key="line:U-a"), 1
+        )
+        pushes_before = len(line.push_requests)
+        replies_before = len(line.reply_requests)
+
+        # The exhausted user's next cache miss gets a direct status reply.
+        self.store.save_user_search_settings(
+            "line:U-a",
+            UserSearchSettings(
+                destination="NRT",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 13),
+            ),
+            NOW,
+        )
+        await service.handle_immediate_query(
+            ReplyTarget("q2"), line_recipient("U-a")
+        )
+        self.assertEqual(len(line.reply_requests), replies_before + 1)
+        self.assertEqual(
+            line.reply_requests[-1][1][0].text, RATE_LIMITED_MESSAGE
+        )
+        self.assertEqual(len(line.push_requests), pushes_before)
+        self.assertEqual(len(provider.plans), 1)
+        self.assertEqual(
+            self.store.recent_search_count(NOW, 60, user_key="line:U-a"), 1
+        )
+
+        # AC-4: another user's own window is untouched and still searches.
         self.store.save_user_search_settings(
             "line:U-b",
             UserSearchSettings(
@@ -1011,31 +1007,25 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
             NOW,
         )
         await service.handle_immediate_query(
-            ReplyTarget("q1"), line_recipient("U-a")
-        )
-        await service.handle_immediate_query(
-            ReplyTarget("q2"), line_recipient("U-b")
+            ReplyTarget("q3"), line_recipient("U-b")
         )
         self.assertEqual(len(provider.plans), 2)
-        self.assertEqual(self.store.search_count(NOW.date()), 2)
-        self.assertEqual(self.store.recent_search_count(NOW, 60), 2)
-        pushes_before = len(line.push_requests)
-        replies_before = len(line.reply_requests)
-
-        await service.handle_immediate_query(
-            ReplyTarget("q3"), line_recipient("U-c")
-        )
-        self.assertEqual(len(line.reply_requests), replies_before + 1)
         self.assertEqual(
-            line.reply_requests[-1][1][0].text, RATE_LIMITED_MESSAGE
+            self.store.recent_search_count(NOW, 60, user_key="line:U-b"), 1
         )
-        self.assertEqual(len(line.push_requests), pushes_before)
-        self.assertEqual(len(provider.plans), 2)
-        self.assertEqual(self.store.search_count(NOW.date()), 2)
-        self.assertEqual(self.store.recent_search_count(NOW, 60), 2)
 
-        # A matching cache hit is still answered directly while rate-limited.
+        # AC-5: a matching cache hit is still answered while rate-limited.
+        self.store.save_user_search_settings(
+            "line:U-a",
+            UserSearchSettings(
+                destination="KIX",
+                date_start=date(2027, 2, 8),
+                date_end=date(2027, 2, 13),
+            ),
+            NOW,
+        )
         replies_before = len(line.reply_requests)
+        pushes_before = len(line.push_requests)
         await service.handle_immediate_query(
             ReplyTarget("q4"), line_recipient("U-a")
         )
@@ -1047,7 +1037,7 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
         # Non-search commands such as /help are not rate-limited.
         replies_before = len(line.reply_requests)
         await service.handle_inbound(
-            make_inbound_event(LINE_CHANNEL, "U-c", "/help")
+            make_inbound_event(LINE_CHANNEL, "U-a", "/help")
         )
         self.assertEqual(len(line.reply_requests), replies_before + 1)
         self.assertIn(
@@ -1055,11 +1045,8 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
             line.reply_requests[-1][1][0].line_help_uri,
         )
         self.assertEqual(len(provider.plans), 2)
-        self.assertEqual(self.store.search_count(NOW.date()), 2)
 
-    async def test_AC8_quota_exhausted_takes_precedence_over_rate_limit(
-        self,
-    ) -> None:
+    async def test_AC8_rate_limit_disabled_by_dev_env_flag(self) -> None:
         provider = FakeFlightProvider(
             (
                 make_date_result(
@@ -1072,38 +1059,37 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 13),
             line_user_ids=(),
-            daily_search_limit=2,
-            rate_limit_max_queries=2,
+            rate_limit_max_queries=1,
             rate_limit_window_minutes=60,
+            rate_limit_disabled=True,
         )
-        first = await service.search(
-            manual=True,
-            criteria=make_criteria(
-                destination="KIX",
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 13),
-            ),
-        )
-        second = await service.search(
-            manual=True,
-            criteria=make_criteria(
-                destination="NRT",
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 13),
-            ),
-        )
-        self.assertEqual(first.status, "results")
-        self.assertEqual(second.status, "results")
-        self.assertEqual(self.store.search_count(NOW.date()), 2)
-        self.assertEqual(self.store.recent_search_count(NOW, 60), 2)
-        await service.handle_immediate_query(
-            ReplyTarget("q-quota"), line_recipient("U-c")
-        )
+        destinations = ("KIX", "NRT", "FUK")
+        for index, destination in enumerate(destinations):
+            self.store.save_user_search_settings(
+                "line:U-a",
+                UserSearchSettings(
+                    destination=destination,
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 13),
+                ),
+                NOW,
+            )
+            await service.handle_immediate_query(
+                ReplyTarget(f"q{index}"), line_recipient("U-a")
+            )
+        # Three cache misses from one user sail past max_queries=1, and
+        # the searches are still recorded as that user's events.
+        self.assertEqual(len(provider.plans), 3)
         self.assertEqual(
-            line.reply_requests[-1][1][0].text, QUOTA_EXHAUSTED_MESSAGE
+            self.store.recent_search_count(NOW, 60, user_key="line:U-a"), 3
         )
-        self.assertEqual(line.push_requests, [])
-        self.assertEqual(len(provider.plans), 2)
+        self.assertTrue(
+            all(
+                text != RATE_LIMITED_MESSAGE
+                for _, messages in line.reply_requests
+                for text in [getattr(messages[0], "text", "")]
+            )
+        )
 
     async def test_AC8_race_stolen_after_prechecks_pushes_rate_limited(
         self,
@@ -1150,7 +1136,7 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
         provider.release_first.set()
         await asyncio.wait_for(asyncio.gather(first, second), timeout=1)
         self.assertEqual(provider.calls, 1)
-        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(search_event_count(self.store), 1)
         self.assertEqual(len(line.push_requests), 2)
         self.assertEqual(
             {messages[0].text for _, messages in line.push_requests},
@@ -1170,7 +1156,6 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
         service, provider, _ = self.make_service(
             provider,
             line_user_ids=(),
-            daily_search_limit=10,
             rate_limit_max_queries=2,
             rate_limit_window_minutes=60,
         )
@@ -1184,6 +1169,7 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
                         date_start=date(2027, 2, 8),
                         date_end=date(2027, 2, 13),
                     ),
+                    rate_limit_user_key="line:U-a",
                 )
                 for destination in destinations
             )
@@ -1192,8 +1178,9 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
         self.assertEqual(statuses.count("results"), 2)
         self.assertEqual(statuses.count("rate_limited"), 3)
         self.assertEqual(len(provider.plans), 2)
-        self.assertEqual(self.store.search_count(NOW.date()), 2)
-        self.assertEqual(self.store.recent_search_count(NOW, 60), 2)
+        self.assertEqual(
+            self.store.recent_search_count(NOW, 60, user_key="line:U-a"), 2
+        )
 
     async def test_AC10_daily_push_counts_but_ignores_short_rate_limit(
         self,
@@ -1210,7 +1197,6 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
             date_start=date(2027, 2, 8),
             date_end=date(2027, 2, 13),
             line_user_ids=("U-a", "U-b", "U-c"),
-            daily_search_limit=10,
             rate_limit_max_queries=1,
             rate_limit_window_minutes=60,
         )
@@ -1224,45 +1210,56 @@ class RegistrationAndRateLimitTests(ServiceTestsBase):
             ),
             NOW,
         )
-        # Consume the short-window rate limit with a manual search whose
-        # criteria differ from both due users' criteria.
-        first = await service.search(
-            manual=True,
-            criteria=make_criteria(
-                destination="BKK",
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 13),
-            ),
-        )
-        self.assertEqual(first.status, "results")
-        self.assertEqual(self.store.recent_search_count(NOW, 60), 1)
+        # Exhaust both due users' own windows with manual searches whose
+        # criteria differ from the due groups' criteria.
+        for user_key, destination in (
+            ("line:U-a", "BKK"),
+            ("line:U-b", "SIN"),
+        ):
+            first = await service.search(
+                manual=True,
+                criteria=make_criteria(
+                    destination=destination,
+                    date_start=date(2027, 2, 8),
+                    date_end=date(2027, 2, 13),
+                ),
+                rate_limit_user_key=user_key,
+            )
+            self.assertEqual(first.status, "results")
+        self.assertEqual(search_event_count(self.store), 2)
 
         scheduled = await service.run_daily_search(NOW)
         self.assertEqual(scheduled.status, "notified")
-        self.assertEqual(len(provider.plans), 3)
-        self.assertEqual(self.store.search_count(NOW.date()), 3)
-        self.assertEqual(self.store.recent_search_count(NOW, 60), 3)
+        self.assertEqual(len(provider.plans), 4)
+        self.assertEqual(search_event_count(self.store), 4)
+        # The pushes' searches are unattributed: no user's window grew.
+        self.assertEqual(
+            self.store.recent_search_count(NOW, 60, user_key="line:U-a"), 1
+        )
+        self.assertEqual(
+            self.store.recent_search_count(NOW, 60, user_key="line:U-b"), 1
+        )
         self.assertEqual(
             [recipient for recipient, _ in line.push_requests],
             ["U-a", "U-b"],
         )
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", NOW.date()),
+            self.store.get_daily_push_state("line:U-a", NOW.date(), "09:00"),
             "notified",
         )
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-b", NOW.date()),
+            self.store.get_daily_push_state("line:U-b", NOW.date(), "09:00"),
             "notified",
         )
         self.assertIsNone(
-            self.store.get_daily_push_state("line:U-c", NOW.date())
+            self.store.get_daily_push_state("line:U-c", NOW.date(), "09:00")
         )
 
-        # A second same-day run (scheduled=False) is still at-most-once.
+        # A second same-slot run (scheduled=False) is still at-most-once.
         second = await service.run_daily_search(NOW, scheduled=False)
         self.assertEqual(second.status, "no_due_users")
-        self.assertEqual(len(provider.plans), 3)
-        self.assertEqual(self.store.search_count(NOW.date()), 3)
+        self.assertEqual(len(provider.plans), 4)
+        self.assertEqual(search_event_count(self.store), 4)
         self.assertEqual(
             [recipient for recipient, _ in line.push_requests],
             ["U-a", "U-b"],
@@ -1286,6 +1283,56 @@ class SlowFakeFlightProvider:
 
 
 class DailyRunTests(ServiceTestsBase):
+    async def test_AC1_AC2_AC3_changed_time_pushes_again_same_day(self) -> None:
+        """AC-1/AC-2: a new notify time pushes again today; AC-3: once per slot."""
+        provider = FakeFlightProvider(
+            (
+                make_date_result(
+                    date(2027, 2, 8),
+                    offers=(make_offer(),),
+                ),
+            )
+        )
+        service, provider, line = self.make_service(
+            provider,
+            date_start=date(2027, 2, 8),
+            date_end=date(2027, 2, 13),
+        )
+        self.seed_notify("line:U-allowed")
+        first = await service.run_daily_search(NOW)
+        self.assertEqual(first.status, "notified")
+        self.assertEqual(len(line.push_requests), 1)
+
+        # AC-3: the same slot never pushes twice.
+        repeat = await service.run_daily_search(NOW)
+        self.assertEqual(repeat.status, "no_due_users")
+        self.assertEqual(len(line.push_requests), 1)
+
+        # AC-1: the user moves the push time to later today — pushed again.
+        later = NOW.replace(hour=10, minute=30)
+        self.seed_notify("line:U-allowed", daily_time="10:30")
+        second = await service.run_daily_search(later)
+        self.assertEqual(second.status, "notified")
+        self.assertEqual(len(line.push_requests), 2)
+        self.assertEqual(
+            self.store.get_daily_push_state(
+                "line:U-allowed", NOW.date(), "10:30"
+            ),
+            "notified",
+        )
+
+        # AC-2: repeated changes keep pushing, with no daily cap.
+        for index, hhmm in enumerate(("11:45", "13:00", "14:15")):
+            self.seed_notify("line:U-allowed", daily_time=hhmm)
+            run_at = NOW.replace(
+                hour=int(hhmm[:2]), minute=int(hhmm[3:])
+            )
+            result = await service.run_daily_search(run_at)
+            self.assertEqual(result.status, "notified")
+            self.assertEqual(len(line.push_requests), 3 + index)
+        # All deliveries were cache hits after the first provider call.
+        self.assertEqual(len(provider.plans), 1)
+
     async def test_scheduled_run_claims_once_and_pushes(self) -> None:
         provider = FakeFlightProvider(
             (
@@ -1306,7 +1353,7 @@ class DailyRunTests(ServiceTestsBase):
         self.assertEqual(result.matches, 1)
         self.assertEqual(len(line.push_requests), 1)
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-allowed", NOW.date()),
+            self.store.get_daily_push_state("line:U-allowed", NOW.date(), "09:00"),
             "notified",
         )
         again = await service.run_daily_search(NOW)
@@ -1325,7 +1372,7 @@ class DailyRunTests(ServiceTestsBase):
         self.assertEqual(result.status, "provider_error")
         self.assertEqual(line.push_requests, [])
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-allowed", NOW.date()),
+            self.store.get_daily_push_state("line:U-allowed", NOW.date(), "09:00"),
             "provider_error",
         )
         again = await service.run_daily_search(NOW)
@@ -1352,7 +1399,7 @@ class DailyRunTests(ServiceTestsBase):
         self.assertEqual(result.status, "no_due_users")
         self.assertEqual(provider.plans, [])
         self.assertEqual(line.push_requests, [])
-        self.assertIsNone(self.store.get_daily_push_state("line:U-a", NOW.date()))
+        self.assertIsNone(self.store.get_daily_push_state("line:U-a", NOW.date(), "09:00"))
 
     async def test_unconfigured_provider_skips_before_search_without_claim(
         self,
@@ -1369,7 +1416,7 @@ class DailyRunTests(ServiceTestsBase):
         self.assertEqual(provider.plans, [])
         self.assertEqual(line.push_requests, [])
         self.assertIsNone(
-            self.store.get_daily_push_state("line:U-allowed", NOW.date())
+            self.store.get_daily_push_state("line:U-allowed", NOW.date(), "09:00")
         )
 
     async def test_AC7_immediate_query_acks_by_reply_then_pushes_result(self) -> None:
@@ -1423,39 +1470,10 @@ class DailyRunTests(ServiceTestsBase):
         self.assertIsInstance(line.reply_requests[1][1][0], CarouselMessage)
         self.assertEqual(len(line.push_requests), 1)
         self.assertEqual(len(provider.plans), 1)
-        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(search_event_count(self.store), 1)
         first = line.push_requests[0][1][0]
         second = line.reply_requests[1][1][0]
         self.assertEqual(first, second)
-
-    async def test_immediate_query_quota_exhausted_replies_without_calling_provider(
-        self,
-    ) -> None:
-        provider = FakeFlightProvider(
-            (
-                make_date_result(
-                    date(2027, 2, 8),
-                    offers=(make_offer(),),
-                ),
-            )
-        )
-        service, _, line = self.make_service(
-            provider,
-            date_start=date(2027, 2, 8),
-            date_end=date(2027, 2, 13),
-            daily_search_limit=3,
-        )
-        for _ in range(3):
-            service._cache.clear()
-            await service.search(manual=True, criteria=self.search_criteria)
-        service._cache.clear()
-        await service.handle_immediate_query(ReplyTarget("reply-token"), line_recipient("user-id"))
-        self.assertEqual(len(line.reply_requests), 1)
-        self.assertEqual(
-            line.reply_requests[0][1][0].text, QUOTA_EXHAUSTED_MESSAGE
-        )
-        self.assertEqual(len(provider.plans), 3)
-        self.assertEqual(self.store.search_count(NOW.date()), 3)
 
     async def test_daily_push_sends_same_carousel_to_each_registered_user(
         self,
@@ -1481,7 +1499,7 @@ class DailyRunTests(ServiceTestsBase):
             [recipient for recipient, _ in line.push_requests], ["U-a", "U-b"]
         )
         self.assertIsNone(
-            self.store.get_daily_push_state("line:U-c", NOW.date())
+            self.store.get_daily_push_state("line:U-c", NOW.date(), "09:00")
         )
         first_messages = line.push_requests[0][1]
         second_messages = line.push_requests[1][1]
@@ -1512,11 +1530,11 @@ class DailyRunTests(ServiceTestsBase):
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified_partial")
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", NOW.date()),
+            self.store.get_daily_push_state("line:U-a", NOW.date(), "09:00"),
             "delivery_error",
         )
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-b", NOW.date()),
+            self.store.get_daily_push_state("line:U-b", NOW.date(), "09:00"),
             "notified",
         )
         self.assertEqual(
@@ -1549,7 +1567,7 @@ class DailyRunTests(ServiceTestsBase):
             result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "delivery_error")
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-allowed", NOW.date()),
+            self.store.get_daily_push_state("line:U-allowed", NOW.date(), "09:00"),
             "delivery_error",
         )
         self.assertTrue(
@@ -1582,7 +1600,7 @@ class DailyRunTests(ServiceTestsBase):
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "provider_error")
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-allowed", NOW.date()),
+            self.store.get_daily_push_state("line:U-allowed", NOW.date(), "09:00"),
             "provider_error",
         )
         self.assertEqual(line.push_requests, [])
@@ -1607,11 +1625,11 @@ class DailyRunTests(ServiceTestsBase):
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "delivery_error")
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", NOW.date()),
+            self.store.get_daily_push_state("line:U-a", NOW.date(), "09:00"),
             "delivery_error",
         )
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-b", NOW.date()),
+            self.store.get_daily_push_state("line:U-b", NOW.date(), "09:00"),
             "delivery_error",
         )
         self.assertEqual(len(line.push_requests), 2)
@@ -1723,14 +1741,14 @@ class DailyRunTests(ServiceTestsBase):
         # Cancelled before any push attempt: the claim is cleared so a later
         # run or changed time the same day can still deliver.
         self.assertIsNone(
-            self.store.get_daily_push_state("line:U-allowed", NOW.date())
+            self.store.get_daily_push_state("line:U-allowed", NOW.date(), "09:00")
         )
         provider.release.set()
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified")
         self.assertEqual(len(line.push_requests), 1)
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-allowed", NOW.date()),
+            self.store.get_daily_push_state("line:U-allowed", NOW.date(), "09:00"),
             "notified",
         )
         again = await service.run_daily_search(NOW)
@@ -1931,7 +1949,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
                 ),
             ],
         )
-        self.assertEqual(self.store.search_count(NOW.date()), 2)
+        self.assertEqual(search_event_count(self.store), 2)
         self.assertEqual(
             [recipient for recipient, _ in line.push_requests],
             ["U-a", "U-c", "U-b"],
@@ -1983,7 +2001,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
                 (date(2027, 2, 8), date(2027, 2, 15), ("JL",)),
             ],
         )
-        self.assertEqual(self.store.search_count(NOW.date()), 2)
+        self.assertEqual(search_event_count(self.store), 2)
         self.assertEqual(
             [recipient for recipient, _ in line.push_requests],
             ["U-a", "U-b", "U-c"],
@@ -2003,7 +2021,6 @@ class GroupedDailyRunTests(ServiceTestsBase):
         service, provider, line = self.make_service(
             provider,  # type: ignore[arg-type]
             line_user_ids=("U-a", "U-b"),
-            daily_search_limit=10,
             rate_limit_max_queries=1,
             rate_limit_window_minutes=60,
         )
@@ -2028,21 +2045,21 @@ class GroupedDailyRunTests(ServiceTestsBase):
             ),
             NOW,
         )
-        self.assertEqual(
-            self.store.claim_search(
-                NOW.date(),
-                NOW,
-                daily_limit=10,
-                max_queries=1,
-                window_minutes=60,
-            ),
-            "claimed",
-        )
+        # Both due users' windows are already full.
+        for user_key in ("line:U-a", "line:U-b"):
+            self.assertEqual(
+                self.store.claim_search(
+                    NOW,
+                    user_key=user_key,
+                    max_queries=1,
+                    window_minutes=60,
+                ),
+                "claimed",
+            )
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified")
         self.assertEqual(provider.calls, 2)
-        self.assertEqual(self.store.search_count(NOW.date()), 3)
-        self.assertEqual(self.store.recent_search_count(NOW, 60), 3)
+        self.assertEqual(search_event_count(self.store), 4)
         self.assertEqual(
             [recipient for recipient, _ in line.push_requests],
             ["U-a", "U-b"],
@@ -2082,11 +2099,11 @@ class GroupedDailyRunTests(ServiceTestsBase):
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified_partial")
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", NOW.date()),
+            self.store.get_daily_push_state("line:U-a", NOW.date(), "09:00"),
             "notified",
         )
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-b", NOW.date()),
+            self.store.get_daily_push_state("line:U-b", NOW.date(), "09:00"),
             "provider_error",
         )
         self.assertEqual(
@@ -2127,15 +2144,15 @@ class GroupedDailyRunTests(ServiceTestsBase):
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified_partial")
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", NOW.date()),
+            self.store.get_daily_push_state("line:U-a", NOW.date(), "09:00"),
             "delivery_error",
         )
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-c", NOW.date()),
+            self.store.get_daily_push_state("line:U-c", NOW.date(), "09:00"),
             "notified",
         )
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-b", NOW.date()),
+            self.store.get_daily_push_state("line:U-b", NOW.date(), "09:00"),
             "notified",
         )
         self.assertEqual(
@@ -2145,103 +2162,6 @@ class GroupedDailyRunTests(ServiceTestsBase):
         self.assertEqual(
             [recipient for recipient, _ in line.pushes], ["U-c", "U-b"]
         )
-
-    async def test_AC6_one_group_success_and_another_quota_exhausted(
-        self,
-    ) -> None:
-        provider = PlanAwareProvider(results_for_plan)
-        service, provider, line = self.make_service(
-            provider,  # type: ignore[arg-type]
-            daily_search_limit=1,
-            line_user_ids=("U-a", "U-b"),
-        )
-        self.seed_notify("line:U-a", "line:U-b")
-        self.store.save_user_search_settings(
-            "line:U-a",
-            UserSearchSettings(
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 15),
-                airlines=("BR", "CI"),
-            ),
-            NOW,
-        )
-        self.store.save_user_search_settings(
-            "line:U-b",
-            UserSearchSettings(
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 13),
-                airlines=("JL",),
-            ),
-            NOW,
-        )
-        result = await service.run_daily_search(NOW)
-        self.assertEqual(result.status, "notified_partial")
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", NOW.date()),
-            "notified",
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-b", NOW.date()),
-            "quota_exhausted",
-        )
-        self.assertEqual(
-            [(plan.date_end, plan.airlines) for plan in provider.plans],
-            [(date(2027, 2, 15), ("BR", "CI"))],
-        )
-        self.assertEqual(
-            [recipient for recipient, _ in line.push_requests], ["U-a"]
-        )
-
-    async def test_AC6_all_groups_quota_exhausted_does_not_push(self) -> None:
-        provider = PlanAwareProvider(results_for_plan)
-        service, provider, line = self.make_service(
-            provider,  # type: ignore[arg-type]
-            daily_search_limit=1,
-            rate_limit_max_queries=1,
-            rate_limit_window_minutes=60,
-            line_user_ids=("U-a", "U-b"),
-        )
-        self.seed_notify("line:U-a", "line:U-b")
-        self.store.save_user_search_settings(
-            "line:U-a",
-            UserSearchSettings(
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 15),
-                airlines=("BR", "CI"),
-            ),
-            NOW,
-        )
-        self.store.save_user_search_settings(
-            "line:U-b",
-            UserSearchSettings(
-                date_start=date(2027, 2, 8),
-                date_end=date(2027, 2, 13),
-                airlines=("JL",),
-            ),
-            NOW,
-        )
-        self.assertEqual(
-            self.store.claim_search(
-                NOW.date(),
-                NOW,
-                daily_limit=1,
-                max_queries=1,
-                window_minutes=60,
-            ),
-            "claimed",
-        )
-        result = await service.run_daily_search(NOW)
-        self.assertEqual(result.status, "quota_exhausted")
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", NOW.date()),
-            "quota_exhausted",
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-b", NOW.date()),
-            "quota_exhausted",
-        )
-        self.assertEqual(provider.plans, [])
-        self.assertEqual(line.push_requests, [])
 
     async def test_AC6b_multi_group_status_matrix(self) -> None:
         async def run_case(
@@ -2276,11 +2196,11 @@ class GroupedDailyRunTests(ServiceTestsBase):
             result = await service.run_daily_search(NOW)
             self.assertEqual(result.status, expected)
             self.assertEqual(
-                self.store.get_daily_push_state("line:U-a", NOW.date()),
+                self.store.get_daily_push_state("line:U-a", NOW.date(), "09:00"),
                 expected_states[0],
             )
             self.assertEqual(
-                self.store.get_daily_push_state("line:U-b", NOW.date()),
+                self.store.get_daily_push_state("line:U-b", NOW.date(), "09:00"),
                 expected_states[1],
             )
             self.assertEqual(bool(line.push_requests), push_expected)
@@ -2363,11 +2283,11 @@ class GroupedDailyRunTests(ServiceTestsBase):
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified_partial")
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", NOW.date()),
+            self.store.get_daily_push_state("line:U-a", NOW.date(), "09:00"),
             "provider_error",
         )
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-b", NOW.date()),
+            self.store.get_daily_push_state("line:U-b", NOW.date(), "09:00"),
             "notified",
         )
         self.assertEqual(len(line.push_requests), 1)
@@ -2488,24 +2408,20 @@ class GroupedDailyRunTests(ServiceTestsBase):
             provider.plans[1].date_start, date(2026, 12, 16)
         )
         self.assertEqual(provider.plans[1].date_end, date(2026, 12, 23))
-        self.assertEqual(
-            self.store.search_count(date(2026, 12, 14)), 1
-        )
-        self.assertEqual(
-            self.store.search_count(date(2026, 12, 15)), 1
-        )
+        self.assertEqual(search_event_count(self.store), 2)
         self.assertEqual(len(line.push_requests), 1)
         self.assertEqual(
             self.store.get_daily_push_state(
-                "line:U-allowed", date(2026, 12, 14)
+                "line:U-allowed", date(2026, 12, 14), "23:59"
             ),
             "notified",
         )
-        self.assertEqual(
+        # ADD-2: the cross-midnight completion no longer claims the new
+        # day's slot.
+        self.assertIsNone(
             self.store.get_daily_push_state(
-                "line:U-allowed", date(2026, 12, 15)
-            ),
-            "notified",
+                "line:U-allowed", date(2026, 12, 15), "23:59"
+            )
         )
         again = await service.run_daily_search(
             datetime(
@@ -2515,16 +2431,22 @@ class GroupedDailyRunTests(ServiceTestsBase):
         self.assertEqual(again.status, "no_due_users")
         self.assertEqual(len(provider.plans), 2)
         self.assertEqual(len(line.push_requests), 1)
-        # The push delivered after midnight counts as that local day's one
-        # push, so 23:59 on the new day must not push a second time.
+        # ADD-2: 23:59 on the new day pushes normally again (served from
+        # the day's cache, so no extra provider call).
         next_day_slot = await service.run_daily_search(
             datetime(
                 2026, 12, 15, 23, 59, tzinfo=ZoneInfo("Asia/Taipei")
             )
         )
-        self.assertEqual(next_day_slot.status, "no_due_users")
+        self.assertEqual(next_day_slot.status, "notified")
         self.assertEqual(len(provider.plans), 2)
-        self.assertEqual(len(line.push_requests), 1)
+        self.assertEqual(len(line.push_requests), 2)
+        self.assertEqual(
+            self.store.get_daily_push_state(
+                "line:U-allowed", date(2026, 12, 15), "23:59"
+            ),
+            "notified",
+        )
 
     async def test_AC6b_single_group_existing_statuses_unchanged(self) -> None:
         provider = PlanAwareProvider(results_for_plan)
@@ -2538,7 +2460,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "message_too_long")
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-allowed", NOW.date()),
+            self.store.get_daily_push_state("line:U-allowed", NOW.date(), "09:00"),
             "message_too_long",
         )
         self.assertEqual(line.push_requests, [])
@@ -2555,7 +2477,7 @@ class GroupedDailyRunTests(ServiceTestsBase):
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "source_unconfigured")
         self.assertIsNone(
-            self.store.get_daily_push_state("line:U-allowed", NOW.date())
+            self.store.get_daily_push_state("line:U-allowed", NOW.date(), "09:00")
         )
         self.assertEqual(line.push_requests, [])
 
@@ -2616,7 +2538,7 @@ class CompatibilityAndCacheTests(ServiceTestsBase):
         self.assertEqual(len(line.push_requests), 1)
         cached = line.reply_requests[-1][1]
         self.assertEqual(cached, pushed_a)
-        self.assertEqual(self.store.search_count(self.CLOCK.date()), 1)
+        self.assertEqual(search_event_count(self.store), 1)
 
         await service.handle_immediate_query(
             ReplyTarget("q-c"), line_recipient("U-c")
@@ -2624,7 +2546,7 @@ class CompatibilityAndCacheTests(ServiceTestsBase):
         self.assertEqual(provider.calls, 2)
         self.assertEqual(provider.plans[1].airlines, ("BR", "JL"))
         self.assertEqual(len(line.push_requests), 2)
-        self.assertEqual(self.store.search_count(self.CLOCK.date()), 2)
+        self.assertEqual(search_event_count(self.store), 2)
 
     async def test_AC_A18_v3_sqlite_database_preserved_and_airline_override_saved(
         self,
@@ -2845,11 +2767,11 @@ class PrePushRecheckStatusTests(ServiceTestsBase):
         result = await service.run_daily_search(NOW)
         self.assertEqual(result.status, "notified_partial")
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", NOW.date()),
+            self.store.get_daily_push_state("line:U-a", NOW.date(), "09:00"),
             "notified",
         )
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-b", NOW.date()),
+            self.store.get_daily_push_state("line:U-b", NOW.date(), "09:00"),
             None,
         )
         self.assertEqual(

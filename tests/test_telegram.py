@@ -12,6 +12,7 @@ from unittest import mock
 import httpx
 
 from tests.helpers import (
+    search_event_count,
     NOW,
     FakeFlightProvider,
     FakeLineClient,
@@ -1435,12 +1436,11 @@ class TransportRouterTests(unittest.IsolatedAsyncioTestCase):
 
 
 class MultiChannelDailyPushTests(unittest.IsolatedAsyncioTestCase):
-    async def _make_service(self, *, line_ids, chat_ids, daily_search_limit=10):
+    async def _make_service(self, *, line_ids, chat_ids):
         temp_dir = tempfile.TemporaryDirectory()
         settings = make_settings(
             Path(temp_dir.name),
             telegram_bot_token="test-token",
-            daily_search_limit=daily_search_limit,
         )
         store = NotificationStore(":memory:")
         register_recipients(
@@ -1526,7 +1526,7 @@ class MultiChannelDailyPushTests(unittest.IsolatedAsyncioTestCase):
             result = await service.run_daily_search(NOW)
             self.assertEqual(result.status, "notified")
             self.assertEqual(len(provider.plans), 1)
-            self.assertEqual(store.search_count(NOW.date()), 1)
+            self.assertEqual(search_event_count(store), 1)
             self.assertEqual(len(line.push_requests), 1)
             self.assertEqual(len(telegram.push_requests), 1)
         finally:

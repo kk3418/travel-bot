@@ -41,6 +41,7 @@ class SettingsTests(unittest.TestCase):
         self.assertNotIn("schedule", raw)
         self.assertNotIn("daily_at", raw)
         self.assertNotIn("airlines", raw)
+        self.assertNotIn("daily_search_limit", raw)
         settings = load_settings(ROOT / "config.example.json", environ=ENV)
         self.assertEqual(settings.origin, "TPE")
         self.assertEqual(settings.destination, "FUK")
@@ -48,9 +49,9 @@ class SettingsTests(unittest.TestCase):
         self.assertFalse(hasattr(settings, "airlines"))
         self.assertEqual(settings.timezone, ZoneInfo("Asia/Taipei"))
         self.assertFalse(hasattr(settings, "daily_at"))
-        self.assertEqual(settings.daily_search_limit, 10)
-        self.assertEqual(settings.rate_limit, RateLimitSettings(10, 60))
-        self.assertEqual(raw["rate_limit"]["max_queries"], 10)
+        self.assertFalse(hasattr(settings, "daily_search_limit"))
+        self.assertEqual(settings.rate_limit, RateLimitSettings(15, 60))
+        self.assertEqual(raw["rate_limit"]["max_queries"], 15)
         self.assertEqual(raw["rate_limit"]["window_minutes"], 60)
         self.assertEqual(settings.legacy_line_user_ids, ())
         self.assertEqual(
@@ -90,10 +91,16 @@ class SettingsTests(unittest.TestCase):
                 "trip_days",
                 "schedule",
                 "daily_at",
+                "daily_search_limit",
             ):
                 with self.subTest(legacy=legacy):
                     config = dict(BASE_CONFIG)
-                    config[legacy] = [] if legacy == "monitors" else "2027-02-08"
+                    if legacy == "monitors":
+                        config[legacy] = []
+                    elif legacy == "daily_search_limit":
+                        config[legacy] = 40
+                    else:
+                        config[legacy] = "2027-02-08"
                     with self.assertRaises(ConfigurationError) as raised:
                         load_settings(write_config(root, config), environ=ENV)
                     self.assertIn(legacy, str(raised.exception))
@@ -124,21 +131,6 @@ class SettingsTests(unittest.TestCase):
             config["destination"] = "TPE"
             with self.assertRaises(ConfigurationError):
                 load_settings(write_config(Path(temp_dir), config), environ=ENV)
-
-    def test_accepts_override_daily_search_limit_and_defaults_to_ten(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            config = dict(BASE_CONFIG)
-            self.assertNotIn("daily_search_limit", config)
-            self.assertEqual(
-                load_settings(write_config(root, config), environ=ENV).daily_search_limit,
-                10,
-            )
-            config["daily_search_limit"] = 20
-            self.assertEqual(
-                load_settings(write_config(root, config), environ=ENV).daily_search_limit,
-                20,
-            )
 
     def test_ignores_legacy_airlines_key_with_any_value(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -183,30 +175,24 @@ class SettingsTests(unittest.TestCase):
                 self.assertIn("no longer supported", message)
                 self.assertIn("settings web page", message)
 
-    def test_daily_search_limit_defaults_to_ten_and_accepts_bounds(self) -> None:
+    def test_rate_limit_disabled_env_flag(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            settings = load_settings(write_config(root, BASE_CONFIG), environ=ENV)
-            self.assertEqual(settings.daily_search_limit, 10)
-            for value in (1, 1000):
+            path = write_config(root, dict(BASE_CONFIG))
+            # Unset or anything but 1/true keeps the limit enabled (AC-8).
+            for value in (None, "", "0", "false", "no", "yes", " "):
                 with self.subTest(value=value):
-                    config = dict(BASE_CONFIG)
-                    config["daily_search_limit"] = value
-                    settings = load_settings(
-                        write_config(root, config), environ=ENV
-                    )
-                    self.assertEqual(settings.daily_search_limit, value)
-
-    def test_daily_search_limit_rejects_invalid_values(self) -> None:
-        for value in (0, -1, 1001, True, 1.5, "10", None):
-            with self.subTest(value=value):
-                with tempfile.TemporaryDirectory() as temp_dir:
-                    config = dict(BASE_CONFIG)
-                    config["daily_search_limit"] = value
-                    with self.assertRaises(ConfigurationError):
-                        load_settings(
-                            write_config(Path(temp_dir), config), environ=ENV
-                        )
+                    env = dict(ENV)
+                    if value is not None:
+                        env["TRAVEL_BOT_DISABLE_RATE_LIMIT"] = value
+                    settings = load_settings(path, environ=env)
+                    self.assertFalse(settings.rate_limit_disabled)
+            for value in ("1", "true", "True", "TRUE", " 1 "):
+                with self.subTest(value=value):
+                    env = dict(ENV)
+                    env["TRAVEL_BOT_DISABLE_RATE_LIMIT"] = value
+                    settings = load_settings(path, environ=env)
+                    self.assertTrue(settings.rate_limit_disabled)
 
     def test_legacy_line_env_prefers_explicit_multi_user_env(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

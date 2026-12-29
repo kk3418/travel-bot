@@ -442,7 +442,7 @@ def run_invalid_config() -> bool:
             {"trip_days": 6},
             {"schedule": {"daily_at": "09:00"}},
             {"daily_at": "09:00"},
-            {"daily_search_limit": 0},
+            {"daily_search_limit": 40},
             {"date_start": "2027-02-08", "date_end": "2027-02-22"},
         ):
             path = write_config(root, **overrides)
@@ -545,7 +545,7 @@ def validate_query_live_attempts(
     assert status in {
         "results",
         "no_results",
-        "quota_exhausted",
+        "rate_limited",
         "unconfigured",
         "error",
     }, status

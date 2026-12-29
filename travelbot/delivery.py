@@ -2,20 +2,20 @@
 
 ``service.py`` used to inline this whole flow in
 ``_deliver_claimed_users``: claim validation, grouping the claimed
-users by identical criteria, one quota-shared provider search per
-group, per-channel message composition, the per-recipient pre-push
+users by identical criteria, one shared provider search per group,
+per-channel message composition, the per-recipient pre-push
 re-check, and the ``claimed → pushing → notified/delivery_error``
 state writes. This module owns that machine; everything it needs
 from the service layer — building criteria from stored overrides,
 the daily search (cache reuse, no rate limit), message composition,
-the actual push, and bulk finishing of claimed-day states — is
+the actual push, and bulk finishing of claimed-slot states — is
 injected via ``DeliveryActions`` so the service keeps its public
 surface and callers unchanged.
 
 Failure isolation is the contract: one group's search failure never
 aborts the other groups, one recipient's push failure never aborts
-its group, and a day that reached a terminal state is never retried
-later the same day.
+its group, and a (date, time) slot that reached a terminal state is
+never retried for that same slot.
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ class DeliveryActions:
 
     ``build_criteria``/``push_batches``/``finish_states`` take keyword
     arguments (``today``/``user_id``, ``context``, ``status``). The
-    store itself is passed through: its daily-push-state reads and
+    store itself is passed through: its push-slot-state reads and
     writes are the machine's own bookkeeping, not a service action.
     """
 
@@ -61,7 +61,7 @@ class DeliveryActions:
         [str, SearchOutcome], tuple[Message, ...]
     ]
     push_batches: Callable[..., Awaitable[bool]]
-    finish_states: Callable[[Sequence[str], date, str], None]
+    finish_states: Callable[[Sequence[str], date, str, str], None]
     now: Callable[[], datetime]
     store: NotificationStore
 
@@ -77,7 +77,9 @@ async def deliver_claimed_users(
     if not claimed:
         return RunResult(status="no_due_users")
     if not actions.provider_configured():
-        actions.finish_states(claimed, local_date, "source_unconfigured")
+        actions.finish_states(
+            claimed, local_date, hhmm, "source_unconfigured"
+        )
         return RunResult(status="source_unconfigured")
 
     registered = set(actions.store.list_recipients())
@@ -98,7 +100,7 @@ async def deliver_claimed_users(
             or (recipient.channel, recipient.user_id) not in registered
         ):
             actions.store.delete_daily_push_state_if_claimed(
-                key, local_date
+                key, local_date, hhmm
             )
             continue
         overrides = actions.store.get_user_search_settings(key)
@@ -147,6 +149,7 @@ async def deliver_claimed_users(
             actions.finish_states(
                 [recipient.key for recipient in members],
                 local_date,
+                hhmm,
                 "failed",
             )
             failure_kinds.append("failed")
@@ -155,13 +158,11 @@ async def deliver_claimed_users(
         if outcome.status in {
             "error",
             "unconfigured",
-            "quota_exhausted",
             "no_results",
         }:
             status_map = {
                 "error": "provider_error",
                 "unconfigured": "source_unconfigured",
-                "quota_exhausted": "quota_exhausted",
                 "no_results": "no_matches",
             }
             kind = status_map[outcome.status]
@@ -169,6 +170,7 @@ async def deliver_claimed_users(
             actions.finish_states(
                 [recipient.key for recipient in members],
                 local_date,
+                hhmm,
                 kind,
             )
             continue
@@ -223,13 +225,15 @@ async def deliver_claimed_users(
                 if isinstance(composed, str):
                     if composed not in failure_kinds:
                         failure_kinds.append(composed)
-                    actions.finish_states([recipient.key], local_date, composed)
+                    actions.finish_states(
+                        [recipient.key], local_date, hhmm, composed
+                    )
                     continue
                 messages = composed
                 # Pre-push re-check: unfollow/reset/disable/time/limit
                 # changes may happen while the provider search is in flight.
                 state = actions.store.get_daily_push_state(
-                    recipient.key, local_date
+                    recipient.key, local_date, hhmm
                 )
                 current_registered = actions.store.is_recipient_registered(
                     recipient.channel, recipient.user_id
@@ -244,12 +248,12 @@ async def deliver_claimed_users(
                     and state == "claimed"
                 ):
                     actions.store.delete_daily_push_state_if_claimed(
-                        recipient.key, local_date
+                        recipient.key, local_date, hhmm
                     )
                     continue
                 push_now = actions.now()
                 if not actions.store.update_daily_push_state(
-                    recipient.key, local_date, "pushing", push_now
+                    recipient.key, local_date, hhmm, "pushing", push_now
                 ):
                     continue
                 try:
@@ -263,7 +267,7 @@ async def deliver_claimed_users(
                     )
                 except asyncio.CancelledError:
                     # State stays "pushing" so an uncertain in-flight
-                    # delivery is not repeated later the same day.
+                    # delivery is not repeated for this slot.
                     raise
                 except Exception:
                     logger.exception(
@@ -278,28 +282,19 @@ async def deliver_claimed_users(
                         group_delivered_offers.get(channel, 0),
                         sum(len(message.offers) for message in messages),
                     )
-                    updated = actions.store.update_daily_push_state(
+                    actions.store.update_daily_push_state(
                         recipient.key,
                         local_date,
+                        hhmm,
                         "notified",
                         finish_now,
                     )
-                    if updated:
-                        finish_date = finish_now.date()
-                        if finish_date != local_date:
-                            # A 23:59 push completing after midnight
-                            # counts as the new local day's one push too.
-                            actions.store.record_daily_push_state(
-                                recipient.key,
-                                finish_date,
-                                "notified",
-                                finish_now,
-                            )
                 else:
                     failed_users += 1
                     actions.store.update_daily_push_state(
                         recipient.key,
                         local_date,
+                        hhmm,
                         "delivery_error",
                         finish_now,
                     )
@@ -316,10 +311,6 @@ async def deliver_claimed_users(
             if failed_users or failure_kinds or failed_dates_seen
             else "notified"
         )
-    elif failure_kinds and all(
-        kind == "quota_exhausted" for kind in failure_kinds
-    ):
-        status = "quota_exhausted"
     elif failure_kinds and all(
         kind == "no_matches" for kind in failure_kinds
     ):

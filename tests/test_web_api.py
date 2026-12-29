@@ -11,6 +11,7 @@ from pathlib import Path
 import httpx
 
 from tests.helpers import (
+    search_event_count,
     NOW_LATER as NOW,
     FakeFlightProvider,
     FakeLineClient,
@@ -26,7 +27,6 @@ from travelbot.bot.texts import (
     GLOBAL_ERROR_MESSAGE,
     LINE_WELCOME_MESSAGE_TEMPLATE,
     QUERY_IN_PROGRESS_MESSAGE,
-    QUOTA_EXHAUSTED_MESSAGE,
     RATE_LIMITED_MESSAGE,
     SOURCE_UNCONFIGURED_MESSAGE,
 )
@@ -68,7 +68,6 @@ class LineWebApiTestBase(unittest.IsolatedAsyncioTestCase):
         self.settings = make_settings(
             Path(self.temp_dir.name),
             query_token=QUERY_TOKEN,
-            daily_search_limit=10,
         )
         self.store = NotificationStore(
             Path(self.temp_dir.name) / "state.sqlite3"
@@ -681,7 +680,7 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
         self.assertEqual(notify.daily_time, "10:30")
         self.assertEqual(notify.start_date, TODAY)
         self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(TODAY), 0)
+        self.assertEqual(search_event_count(self.store), 0)
 
         reloaded = await self.client.get(
             "/api/line-web/settings", headers=headers
@@ -843,7 +842,7 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
             baseline_data,
         )
         self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(TODAY), 0)
+        self.assertEqual(search_event_count(self.store), 0)
 
     async def test_AC8_ADD2_put_disabled_notify_ignores_invalid_time_and_keeps_state(
         self,
@@ -862,9 +861,15 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
             },
         )
         self.assertEqual(initial.status_code, 200)
-        self.store.record_daily_push_state(
-            "line:U-user", TODAY, "claimed", NOW
-        )
+        with self.store._lock:
+            self.store._connection.execute(
+                """
+                INSERT INTO user_push_slot_state(
+                    user_id, local_date, hhmm, status, updated_at
+                ) VALUES (?, ?, '10:30', 'claimed', ?)
+                """,
+                ("line:U-user", TODAY.isoformat(), NOW.isoformat()),
+            )
         response = await self.client.put(
             "/api/line-web/settings",
             headers=headers,
@@ -885,7 +890,8 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
             self.store.get_notify_setting("line:U-user").enabled, False
         )
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-user", TODAY), "claimed"
+            self.store.get_daily_push_state("line:U-user", TODAY, "10:30"),
+            "claimed",
         )
 
     async def test_AC11_telegram_token_reads_writes_and_queries_own_settings(
@@ -1125,7 +1131,7 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
                 self.assertEqual(saved.destination, "KIX")
                 self.assertEqual(saved.max_stops, 2)
         self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(TODAY), 0)
+        self.assertEqual(search_event_count(self.store), 0)
 
         # Saved max_stops is applied to settings-page queries and persists
         # in the SQLite store for a fresh handle/restart.
@@ -1335,7 +1341,7 @@ class LineWebSettingsApiTests(LineWebApiTestBase):
                 self.assertTrue(notify.enabled)
                 self.assertEqual(notify.result_limit, 25)
         self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(TODAY), 0)
+        self.assertEqual(search_event_count(self.store), 0)
 
         reopened = NotificationStore(
             Path(self.temp_dir.name) / "state.sqlite3"
@@ -1430,7 +1436,7 @@ class LineWebQueryTests(LineWebApiTestBase):
         self.assertNotIn("error_message", data)
         self.assertNotIn("message", data)
         self.assertEqual(len(self.provider.plans), 1)
-        self.assertEqual(self.store.search_count(TODAY), 1)
+        self.assertEqual(search_event_count(self.store), 1)
         self.assertEqual(self.line.replies, [])
         self.assertEqual(self.line.pushes, [])
 
@@ -1440,7 +1446,7 @@ class LineWebQueryTests(LineWebApiTestBase):
         self.assertEqual(second.status_code, 200)
         self.assertEqual(second.json(), data)
         self.assertEqual(len(self.provider.plans), 1)
-        self.assertEqual(self.store.search_count(TODAY), 1)
+        self.assertEqual(search_event_count(self.store), 1)
 
         existing = await self.client.get(
             "/explore-flights-price",
@@ -1626,98 +1632,93 @@ class LineWebQueryTests(LineWebApiTestBase):
         self.assertEqual(response.json()["error"], "invalid_request")
         self.assertEqual(response.json()["field"], "date_start")
         self.assertEqual(self.provider.plans, [])
-        self.assertEqual(self.store.search_count(TODAY), 0)
+        self.assertEqual(search_event_count(self.store), 0)
 
-    async def test_AC7_rate_limited_and_quota_exhausted_share_existing_limits(self) -> None:
-        for setting_name, mutate, expected_status, expected_message in (
-            (
-                "rate_limit",
-                lambda settings: settings,
-                "rate_limited",
-                RATE_LIMITED_MESSAGE,
-            ),
-            (
-                "daily_limit",
-                lambda settings: settings,
-                "quota_exhausted",
-                QUOTA_EXHAUSTED_MESSAGE,
-            ),
-        ):
-            with self.subTest(setting=setting_name):
-                with tempfile.TemporaryDirectory() as td:
-                    if setting_name == "rate_limit":
-                        settings = make_settings(
-                            Path(td),
-                            rate_limit_max_queries=1,
-                            rate_limit_window_minutes=60,
-                            daily_search_limit=10,
-                            query_token=QUERY_TOKEN,
-                        )
-                    else:
-                        settings = make_settings(
-                            Path(td),
-                            rate_limit_max_queries=10,
-                            rate_limit_window_minutes=60,
-                            daily_search_limit=1,
-                            query_token=QUERY_TOKEN,
-                        )
-                    store = NotificationStore(Path(td) / "state.sqlite3")
-                    provider = FakeFlightProvider(default_results())
-                    line = FakeLineClient()
-                    app = create_app(
-                        settings,
-                        provider=provider,
-                        transport=line,
-                        store=store,
-                        start_scheduler=False,
-                        clock=lambda: self.current,
+    async def test_AC4_rate_limited_web_query_replies_status(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            settings = make_settings(
+                Path(td),
+                rate_limit_max_queries=1,
+                rate_limit_window_minutes=60,
+                query_token=QUERY_TOKEN,
+            )
+            store = NotificationStore(Path(td) / "state.sqlite3")
+            provider = FakeFlightProvider(default_results())
+            line = FakeLineClient()
+            app = create_app(
+                settings,
+                provider=provider,
+                transport=line,
+                store=store,
+                start_scheduler=False,
+                clock=lambda: self.current,
+            )
+            try:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://test",
+                ) as client:
+                    short = app.state.service.web_auth.issue_short_token(
+                        "line:U-user", now=self.current
                     )
-                    try:
-                        async with httpx.AsyncClient(
-                            transport=httpx.ASGITransport(app=app),
-                            base_url="http://test",
-                        ) as client:
-                            short = app.state.service.web_auth.issue_short_token(
-                                "line:U-user", now=self.current
-                            )
-                            exchanged = await client.post(
-                                "/api/line-web/token/exchange",
-                                json={"token": short},
-                            )
-                            token = exchanged.json()["token"]
-                            headers = {"Authorization": f"Bearer {token}"}
-                            first = await client.post(
-                                "/api/line-web/query", headers=headers
-                            )
-                            self.assertEqual(first.status_code, 200)
-                            self.assertEqual(first.json()["status"], "results")
-                            updated = await client.put(
-                                "/api/line-web/settings",
-                                headers=headers,
-                                json={
-                                    "destination": "KIX",
-                                    "date_start": "2027-02-08",
-                                    "date_end": "2027-02-13",
-                                    "airlines": None,
-                                    "notify": {"enabled": False},
-                                },
-                            )
-                            self.assertEqual(updated.status_code, 200)
-                            second = await client.post(
-                                "/api/line-web/query", headers=headers
-                            )
-                            self.assertEqual(second.status_code, 200)
-                            self.assertEqual(
-                                second.json()["status"], expected_status
-                            )
-                            self.assertEqual(
-                                second.json()["message"], expected_message
-                            )
-                            self.assertEqual(second.json()["offers"], [])
-                            self.assertEqual(len(provider.plans), 1)
-                            self.assertEqual(store.search_count(TODAY), 1)
-                    finally:
-                        store.close()
+                    exchanged = await client.post(
+                        "/api/line-web/token/exchange",
+                        json={"token": short},
+                    )
+                    token = exchanged.json()["token"]
+                    headers = {"Authorization": f"Bearer {token}"}
+                    first = await client.post(
+                        "/api/line-web/query", headers=headers
+                    )
+                    self.assertEqual(first.status_code, 200)
+                    self.assertEqual(first.json()["status"], "results")
+                    updated = await client.put(
+                        "/api/line-web/settings",
+                        headers=headers,
+                        json={
+                            "destination": "KIX",
+                            "date_start": "2027-02-08",
+                            "date_end": "2027-02-13",
+                            "airlines": None,
+                            "notify": {"enabled": False},
+                        },
+                    )
+                    self.assertEqual(updated.status_code, 200)
+                    second = await client.post(
+                        "/api/line-web/query", headers=headers
+                    )
+                    self.assertEqual(second.status_code, 200)
+                    self.assertEqual(
+                        second.json()["status"], "rate_limited"
+                    )
+                    self.assertEqual(
+                        second.json()["message"], RATE_LIMITED_MESSAGE
+                    )
+                    self.assertEqual(second.json()["offers"], [])
+                    self.assertEqual(len(provider.plans), 1)
+                    self.assertEqual(search_event_count(store), 1)
+                    # AC-4: the exhausted web user does not block another
+                    # user's query.
+                    other_short = (
+                        app.state.service.web_auth.issue_short_token(
+                            "line:U-other", now=self.current
+                        )
+                    )
+                    other_exchanged = await client.post(
+                        "/api/line-web/token/exchange",
+                        json={"token": other_short},
+                    )
+                    other_headers = {
+                        "Authorization":
+                            f"Bearer {other_exchanged.json()['token']}"
+                    }
+                    other = await client.post(
+                        "/api/line-web/query", headers=other_headers
+                    )
+                    self.assertEqual(other.status_code, 200)
+                    self.assertEqual(other.json()["status"], "results")
+            finally:
+                store.close()
 
 
 class LineWebStaticPageTests(LineWebApiTestBase):

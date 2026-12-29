@@ -10,6 +10,7 @@ from pathlib import Path
 import httpx
 
 from tests.helpers import (
+    search_event_count,
     NOW,
     BlockingProvider,
     FakeFlightProvider,
@@ -97,7 +98,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.json()["status"], "ok")
             self.assertEqual(settings.origin, "TPE")
             self.assertEqual(settings.destination, "FUK")
-            self.assertEqual(settings.daily_search_limit, 10)
+            self.assertFalse(hasattr(settings, "daily_search_limit"))
             self.assertFalse(hasattr(settings, "daily_at"))
         finally:
             store.close()
@@ -641,7 +642,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.store.list_recipients(), ())
         self.assertEqual(provider.plans, [])
-        self.assertEqual(self.store.search_count(NOW.date()), 0)
+        self.assertEqual(search_event_count(self.store), 0)
 
     async def test_AC9_removed_line_setting_commands_through_webhook_are_noops(
         self,
@@ -670,7 +671,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.store.list_recipients(), ())
         self.assertEqual(provider.plans, [])
-        self.assertEqual(self.store.search_count(NOW.date()), 0)
+        self.assertEqual(search_event_count(self.store), 0)
 
     async def test_AC9_invalid_query_usage_errors_while_old_commands_are_noops(
         self,
@@ -721,7 +722,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
                     notify_baseline,
                 )
         self.assertEqual(provider.plans, [])
-        self.assertEqual(self.store.search_count(NOW.date()), 0)
+        self.assertEqual(search_event_count(self.store), 0)
 
     async def test_AC9_any_user_help_is_accepted(self) -> None:
         provider = FakeFlightProvider()
@@ -739,7 +740,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             self.store.list_recipients(), (("line", "U-other"),)
         )
         self.assertEqual(provider.plans, [])
-        self.assertEqual(self.store.search_count(NOW.date()), 0)
+        self.assertEqual(search_event_count(self.store), 0)
 
     async def test_AC2_old_chinese_commands_are_silent(self) -> None:
         provider = FakeFlightProvider()
@@ -776,7 +777,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             saved_settings,
         )
         self.assertEqual(provider.plans, [])
-        self.assertEqual(self.store.search_count(NOW.date()), 0)
+        self.assertEqual(search_event_count(self.store), 0)
 
     async def test_AC_ADD6_help_command_through_webhook_returns_settings_link(
         self,
@@ -828,7 +829,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             saved_settings,
         )
         self.assertEqual(provider.plans, [])
-        self.assertEqual(self.store.search_count(NOW.date()), 0)
+        self.assertEqual(search_event_count(self.store), 0)
 
     async def test_malformed_slash_query_gets_usage_without_search(self) -> None:
         provider = FakeFlightProvider()
@@ -889,7 +890,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             self.line.push_requests[0][1][0], CarouselMessage
         )
         self.assertEqual(len(provider.plans), 1)
-        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(search_event_count(self.store), 1)
 
         remove_notify_setting(self.store, "line:U-allowed")
         await self._send_command("query-notify-off", "U-allowed", "/result")
@@ -899,7 +900,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(self.line.push_requests), 1)
         self.assertEqual(len(provider.plans), 1)
-        self.assertEqual(self.store.search_count(NOW.date()), 1)
+        self.assertEqual(search_event_count(self.store), 1)
         self.assertFalse(
             self.store.get_notify_setting("line:U-allowed").enabled
         )

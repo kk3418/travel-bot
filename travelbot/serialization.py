@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from .bot.texts import (
     GLOBAL_ERROR_MESSAGE,
-    QUOTA_EXHAUSTED_MESSAGE,
     RATE_LIMITED_MESSAGE,
     SOURCE_UNCONFIGURED_MESSAGE,
 )
@@ -10,7 +9,6 @@ from .models import FlightOffer, SearchOutcome
 
 QUERY_NO_RESULTS_MESSAGE = "查無符合條件的機票。"
 QUERY_STATUS_MESSAGES = {
-    "quota_exhausted": QUOTA_EXHAUSTED_MESSAGE,
     "rate_limited": RATE_LIMITED_MESSAGE,
     "unconfigured": SOURCE_UNCONFIGURED_MESSAGE,
     "no_results": QUERY_NO_RESULTS_MESSAGE,

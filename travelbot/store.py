@@ -28,19 +28,19 @@ from .models import UserNotifySettings, UserSearchSettings
 
 logger = logging.getLogger(__name__)
 
-SearchClaimResult = Literal["claimed", "quota_exhausted", "rate_limited"]
+SearchClaimResult = Literal["claimed", "rate_limited"]
 
 # Bumping the schema version drops the known tables and recreates them. v3
 # changed per-user keys from bare LINE userIds to channel-qualified
 # "channel:user_id" strings; the stored settings are reconstructable, so the
 # tables are dropped rather than migrated. v3 stays in place for additive
 # tables (recipient registry, rate-limit events, metadata) so existing v3
-# databases keep their user settings and budgets.
+# databases keep their user settings.
 _SCHEMA_VERSION = 3
 # Some names below (schedule_runs, notified_offers, schedule_route_runs,
-# user_trip_days) are #26/#27 leftovers that fresh databases no longer
-# create; they stay listed so a future version bump still drops them from
-# legacy databases.
+# user_trip_days, source_budget_daily, user_daily_push_state) are leftovers
+# that fresh databases no longer create; they stay listed so a future
+# version bump still drops them from legacy databases.
 _KNOWN_TABLES = (
     "schedule_runs",
     "notified_offers",
@@ -56,6 +56,7 @@ _KNOWN_TABLES = (
     "user_airline_settings",
     "user_notify_settings",
     "user_daily_push_state",
+    "user_push_slot_state",
     "user_push_settings",
     "line_web_short_tokens",
     "line_web_long_tokens",
@@ -64,11 +65,6 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS webhook_events (
     event_id TEXT PRIMARY KEY,
     seen_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS source_budget_daily (
-    local_date TEXT PRIMARY KEY,
-    manual_queries INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS user_search_settings (
     user_id TEXT PRIMARY KEY,
@@ -93,7 +89,8 @@ CREATE TABLE IF NOT EXISTS registered_recipients (
 );
 CREATE TABLE IF NOT EXISTS search_events (
     id INTEGER PRIMARY KEY,
-    occurred_at_us INTEGER NOT NULL
+    occurred_at_us INTEGER NOT NULL,
+    user_key TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_search_events_occurred_at
     ON search_events(occurred_at_us);
@@ -118,12 +115,13 @@ CREATE TABLE IF NOT EXISTS user_push_settings (
     result_limit INTEGER NOT NULL DEFAULT 5,
     updated_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS user_daily_push_state (
+CREATE TABLE IF NOT EXISTS user_push_slot_state (
     user_id TEXT NOT NULL,
     local_date TEXT NOT NULL,
+    hhmm TEXT NOT NULL,
     status TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    PRIMARY KEY (user_id, local_date)
+    PRIMARY KEY (user_id, local_date, hhmm)
 );
 CREATE TABLE IF NOT EXISTS line_web_short_tokens (
     token_hash TEXT PRIMARY KEY,
@@ -147,10 +145,6 @@ _TELEGRAM_OFFSET_KEY = "offset"
 _LEGACY_IMPORT_KEY = "legacy_allowlist_imported"
 _LEGACY_AIRLINE_RESET_KEY = "legacy_airline_allowlist_cleared_v1"
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
-
-# `manual_queries` is a historical column name. It now stores the shared
-# number of searches that actually reached the provider today (scheduled and
-# manual), because the daily limit is shared by every registered user.
 
 
 class _Transaction:
@@ -197,7 +191,7 @@ def _immediate_transaction(
 
 
 class NotificationStore:
-    """SQLite store for webhook dedup, search quota, and per-user settings."""
+    """SQLite store for webhook dedup, rate-limit events, and per-user settings."""
 
     def __init__(self, path: Path | str) -> None:
         self.path = str(path)
@@ -233,6 +227,22 @@ class NotificationStore:
             self._connection.execute(
                 "ALTER TABLE user_search_settings ADD COLUMN source TEXT"
             )
+        event_columns = {
+            str(row[1])
+            for row in self._connection.execute(
+                "PRAGMA table_info(search_events)"
+            )
+        }
+        if "user_key" not in event_columns:
+            self._connection.execute(
+                "ALTER TABLE search_events ADD COLUMN user_key TEXT"
+            )
+        self._connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_search_events_user_occurred
+                ON search_events(user_key, occurred_at_us)
+            """
+        )
 
     def _clear_legacy_airline_settings_once(self) -> None:
         """Clear pre-upgrade personal airline lists once (idempotent).
@@ -289,74 +299,63 @@ class NotificationStore:
 
     def claim_search(
         self,
-        local_date: date,
         now: datetime,
         *,
-        daily_limit: int = 10,
-        max_queries: int | None = None,
-        window_minutes: int = 60,
+        user_key: str | None,
+        max_queries: int | None,
+        window_minutes: int,
     ) -> SearchClaimResult:
-        """Atomically count one shared provider search for the local day.
+        """Atomically record one provider search, rate-limited per user.
 
-        Cache hits and unconfigured sources never call this method. The
-        daily counter is shared by scheduled and manual searches and survives
-        restarts. When ``max_queries`` is provided, the claim is also checked
-        against the global sliding window; daily quota exhaustion takes
-        precedence over the short-window limit.
+        Cache hits and unconfigured sources never call this method. Every
+        provider search records an event; the sliding-window check applies
+        only to the claiming user's own events, and only when both
+        ``user_key`` and ``max_queries`` are set. System-triggered searches
+        pass ``user_key=None`` (recorded unattributed, never limited); a
+        disabled rate limit passes ``max_queries=None`` (recorded but
+        unchecked).
         """
         now_us = _to_epoch_us(now)
         cutoff_us = now_us - window_minutes * 60 * 1_000_000
         with self._lock:
             with _immediate_transaction(self._connection) as txn:
-                self._ensure_budget_row(local_date, now)
-                row = self._connection.execute(
-                    "SELECT manual_queries FROM source_budget_daily WHERE local_date = ?",
-                    (local_date.isoformat(),),
-                ).fetchone()
-                if int(row["manual_queries"]) >= daily_limit:
-                    txn.rollback()
-                    return "quota_exhausted"
-                if max_queries is not None:
+                if user_key is not None and max_queries is not None:
                     recent = self._connection.execute(
                         """
                         SELECT COUNT(*) FROM search_events
-                        WHERE occurred_at_us > ?
+                        WHERE user_key = ? AND occurred_at_us > ?
                         """,
-                        (cutoff_us,),
+                        (user_key, cutoff_us),
                     ).fetchone()[0]
                     if int(recent) >= max_queries:
                         txn.rollback()
                         return "rate_limited"
                 self._connection.execute(
-                    """
-                    UPDATE source_budget_daily
-                    SET manual_queries = manual_queries + 1, updated_at = ?
-                    WHERE local_date = ?
-                    """,
-                    (now.isoformat(), local_date.isoformat()),
-                )
-                self._connection.execute(
                     "DELETE FROM search_events WHERE occurred_at_us <= ?",
                     (cutoff_us,),
                 )
                 self._connection.execute(
-                    "INSERT INTO search_events(occurred_at_us) VALUES (?)",
-                    (now_us,),
+                    "INSERT INTO search_events(occurred_at_us, user_key)"
+                    " VALUES (?, ?)",
+                    (now_us, user_key),
                 )
                 txn.commit()
                 return "claimed"
 
     def recent_search_count(
-        self, now: datetime, window_minutes: int
+        self, now: datetime, window_minutes: int, *, user_key: str
     ) -> int:
-        """Provider searches still inside the sliding window at ``now``."""
+        """One user's provider searches still inside the sliding window."""
         cutoff_us = (
             _to_epoch_us(now) - window_minutes * 60 * 1_000_000
         )
         with self._lock:
             row = self._connection.execute(
-                "SELECT COUNT(*) FROM search_events WHERE occurred_at_us > ?",
-                (cutoff_us,),
+                """
+                SELECT COUNT(*) FROM search_events
+                WHERE user_key = ? AND occurred_at_us > ?
+                """,
+                (user_key, cutoff_us),
             ).fetchone()
             return int(row[0])
 
@@ -441,25 +440,6 @@ class NotificationStore:
                 )
                 txn.commit()
                 return True
-
-    def search_count(self, local_date: date) -> int:
-        """Number of shared provider searches already counted for the day."""
-        with self._lock:
-            row = self._connection.execute(
-                "SELECT manual_queries FROM source_budget_daily WHERE local_date = ?",
-                (local_date.isoformat(),),
-            ).fetchone()
-            return 0 if row is None else int(row["manual_queries"])
-
-    def _ensure_budget_row(self, local_date: date, now: datetime) -> None:
-        self._connection.execute(
-            """
-            INSERT OR IGNORE INTO source_budget_daily(
-                local_date, manual_queries, updated_at
-            ) VALUES (?, 0, ?)
-            """,
-            (local_date.isoformat(), now.isoformat()),
-        )
 
     def get_user_search_settings(self, user_id: str) -> UserSearchSettings:
         """Return validated per-user overrides; invalid stored fields are unset."""
@@ -787,7 +767,12 @@ class NotificationStore:
         *,
         allowed_channels: Iterable[str] | None = None,
     ) -> tuple[str, ...]:
-        """Atomically claim enabled, registered, due users for local_date/time."""
+        """Atomically claim enabled, registered, due users for local_date/time.
+
+        Dedup is per (user, local_date, hhmm) slot: a user already pushed
+        earlier today is claimed again when their configured time changed to
+        a later slot, while the same slot is never claimed twice.
+        """
         if not isinstance(hhmm, str) or not NOTIFY_TIME_PATTERN.fullmatch(hhmm):
             raise ValueError("hhmm must use strict HH:MM (24-hour).")
         channels = (
@@ -802,6 +787,7 @@ class NotificationStore:
             hhmm,
             local_date.isoformat(),
             local_date.isoformat(),
+            hhmm,
         ]
         if channels is not None:
             placeholders = ", ".join("?" for _ in channels)
@@ -820,9 +806,10 @@ class NotificationStore:
                       AND n.start_date IS NOT NULL
                       AND n.start_date <= ?
                       AND NOT EXISTS (
-                          SELECT 1 FROM user_daily_push_state s
+                          SELECT 1 FROM user_push_slot_state s
                           WHERE s.user_id = n.user_id
                             AND s.local_date = ?
+                            AND s.hhmm = ?
                       ){channel_filter}
                     ORDER BY r.id
                     """,
@@ -833,11 +820,11 @@ class NotificationStore:
                     key = str(row["user_id"])
                     cursor = self._connection.execute(
                         """
-                        INSERT OR IGNORE INTO user_daily_push_state(
-                            user_id, local_date, status, updated_at
-                        ) VALUES (?, ?, 'claimed', ?)
+                        INSERT OR IGNORE INTO user_push_slot_state(
+                            user_id, local_date, hhmm, status, updated_at
+                        ) VALUES (?, ?, ?, 'claimed', ?)
                         """,
-                        (key, local_date.isoformat(), now.isoformat()),
+                        (key, local_date.isoformat(), hhmm, now.isoformat()),
                     )
                     if cursor.rowcount == 1:
                         claimed.append(key)
@@ -845,15 +832,15 @@ class NotificationStore:
                 return tuple(claimed)
 
     def get_daily_push_state(
-        self, user_id: str, local_date: date
+        self, user_id: str, local_date: date, hhmm: str
     ) -> str | None:
         with self._lock:
             row = self._connection.execute(
                 """
-                SELECT status FROM user_daily_push_state
-                WHERE user_id = ? AND local_date = ?
+                SELECT status FROM user_push_slot_state
+                WHERE user_id = ? AND local_date = ? AND hhmm = ?
                 """,
-                (user_id, local_date.isoformat()),
+                (user_id, local_date.isoformat(), hhmm),
             ).fetchone()
             return None if row is None else str(row["status"])
 
@@ -861,45 +848,26 @@ class NotificationStore:
         self,
         user_id: str,
         local_date: date,
+        hhmm: str,
         status: str,
         now: datetime,
     ) -> bool:
         with self._lock:
             cursor = self._connection.execute(
                 """
-                UPDATE user_daily_push_state
+                UPDATE user_push_slot_state
                 SET status = ?, updated_at = ?
-                WHERE user_id = ? AND local_date = ?
-                """,
-                (status, now.isoformat(), user_id, local_date.isoformat()),
-            )
-            return cursor.rowcount == 1
-
-    def record_daily_push_state(
-        self,
-        user_id: str,
-        local_date: date,
-        status: str,
-        now: datetime,
-    ) -> None:
-        """Insert/update a state row (used for cross-midnight delivery dates)."""
-        with self._lock:
-            self._connection.execute(
-                """
-                INSERT INTO user_daily_push_state(
-                    user_id, local_date, status, updated_at
-                ) VALUES (?, ?, ?, ?)
-                ON CONFLICT(user_id, local_date) DO UPDATE SET
-                    status = excluded.status,
-                    updated_at = excluded.updated_at
+                WHERE user_id = ? AND local_date = ? AND hhmm = ?
                 """,
                 (
-                    user_id,
-                    local_date.isoformat(),
                     status,
                     now.isoformat(),
+                    user_id,
+                    local_date.isoformat(),
+                    hhmm,
                 ),
             )
+            return cursor.rowcount == 1
 
     def is_recipient_registered(self, channel: str, user_id: str) -> bool:
         with self._lock:
@@ -914,15 +882,16 @@ class NotificationStore:
             return row is not None
 
     def delete_daily_push_state_if_claimed(
-        self, user_id: str, local_date: date
+        self, user_id: str, local_date: date, hhmm: str
     ) -> bool:
         with self._lock:
             cursor = self._connection.execute(
                 """
-                DELETE FROM user_daily_push_state
-                WHERE user_id = ? AND local_date = ? AND status = 'claimed'
+                DELETE FROM user_push_slot_state
+                WHERE user_id = ? AND local_date = ? AND hhmm = ?
+                  AND status = 'claimed'
                 """,
-                (user_id, local_date.isoformat()),
+                (user_id, local_date.isoformat(), hhmm),
             )
             return cursor.rowcount == 1
 

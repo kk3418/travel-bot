@@ -27,6 +27,7 @@ REMOVED_CONFIG_KEYS = (
     "trip_days",
     "schedule",
     "daily_at",
+    "daily_search_limit",
 )
 
 
@@ -54,7 +55,6 @@ class Settings:
     timezone: ZoneInfo
     origin: str
     destination: str
-    daily_search_limit: int
     state_path: Path
     line_channel_secret: str
     line_channel_access_token: str
@@ -67,6 +67,9 @@ class Settings:
     legacy_line_user_ids: tuple[str, ...] = ()
     legacy_telegram_chat_ids: tuple[str, ...] = ()
     rate_limit: RateLimitSettings = RateLimitSettings()
+    # Dev override (TRAVEL_BOT_DISABLE_RATE_LIMIT=1/true): user-attributed
+    # searches skip the sliding-window check but are still recorded.
+    rate_limit_disabled: bool = False
 
 
 def load_dotenv(path: Path | None = None) -> None:
@@ -136,13 +139,10 @@ def load_settings(
 
     # The legacy ``airlines`` key is intentionally ignored: searches are
     # unrestricted by default and per-user restrictions live in the store.
-    daily_search_limit = _int_in_range(
-        raw.get("daily_search_limit", 10),
-        "daily_search_limit",
-        minimum=1,
-        maximum=1000,
-    )
     rate_limit = _parse_rate_limit(raw.get("rate_limit", {}))
+    rate_limit_disabled = _env_flag(
+        env.get("TRAVEL_BOT_DISABLE_RATE_LIMIT", "")
+    )
     # Legacy allowlists are only read once at startup to seed the SQLite
     # recipient registry; they never gate access to the bot anymore.
     legacy_line_user_ids = _legacy_line_user_ids(env)
@@ -163,7 +163,6 @@ def load_settings(
         timezone=timezone,
         origin=origin,
         destination=destination,
-        daily_search_limit=daily_search_limit,
         state_path=state_path,
         line_channel_secret=env.get("LINE_CHANNEL_SECRET", ""),
         line_channel_access_token=env.get("LINE_CHANNEL_ACCESS_TOKEN", ""),
@@ -173,7 +172,13 @@ def load_settings(
         legacy_line_user_ids=legacy_line_user_ids,
         legacy_telegram_chat_ids=legacy_telegram_chat_ids,
         rate_limit=rate_limit,
+        rate_limit_disabled=rate_limit_disabled,
     )
+
+
+def _env_flag(value: Any) -> bool:
+    """True only for the explicit opt-in values "1"/"true" (case-insensitive)."""
+    return isinstance(value, str) and value.strip().lower() in {"1", "true"}
 
 
 def _public_base_url(value: Any) -> str:

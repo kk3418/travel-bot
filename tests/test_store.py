@@ -67,30 +67,61 @@ class NotificationStoreTests(unittest.TestCase):
         finally:
             store.close()
 
-    def test_shared_search_quota_is_atomic_and_persistent(self) -> None:
+    def test_per_user_rate_limit_is_atomic_and_persistent(self) -> None:
         store = self.store()
-        local_date = self.now.date()
         try:
-            for expected in (1, 2, 3):
+            for _ in range(3):
                 self.assertEqual(
-                    store.claim_search(local_date, self.now, daily_limit=3),
+                    store.claim_search(
+                        self.now,
+                        user_key="line:U-a",
+                        max_queries=3,
+                        window_minutes=60,
+                    ),
                     "claimed",
                 )
-                self.assertEqual(store.search_count(local_date), expected)
             self.assertEqual(
-                store.claim_search(local_date, self.now, daily_limit=3),
-                "quota_exhausted",
+                store.claim_search(
+                    self.now,
+                    user_key="line:U-a",
+                    max_queries=3,
+                    window_minutes=60,
+                ),
+                "rate_limited",
             )
-            self.assertEqual(store.search_count(local_date), 3)
+            # Another user's window is independent of the exhausted one.
+            self.assertEqual(
+                store.claim_search(
+                    self.now,
+                    user_key="line:U-b",
+                    max_queries=3,
+                    window_minutes=60,
+                ),
+                "claimed",
+            )
+            # Unattributed (system) searches are recorded but never limited.
+            self.assertEqual(
+                store.claim_search(
+                    self.now,
+                    user_key=None,
+                    max_queries=1,
+                    window_minutes=60,
+                ),
+                "claimed",
+            )
         finally:
             store.close()
         reopened = self.store()
         try:
             self.assertEqual(
-                reopened.claim_search(local_date, self.now, daily_limit=3),
-                "quota_exhausted",
+                reopened.claim_search(
+                    self.now,
+                    user_key="line:U-a",
+                    max_queries=3,
+                    window_minutes=60,
+                ),
+                "rate_limited",
             )
-            self.assertEqual(reopened.search_count(local_date), 3)
         finally:
             reopened.close()
 
@@ -126,7 +157,6 @@ class NotificationStoreTests(unittest.TestCase):
                 tables,
                 {
                     "webhook_events",
-                    "source_budget_daily",
                     "user_search_settings",
                     "telegram_poll_state",
                     "registered_recipients",
@@ -135,27 +165,26 @@ class NotificationStoreTests(unittest.TestCase):
                     "user_airline_settings",
                     "user_notify_settings",
                     "user_push_settings",
-                    "user_daily_push_state",
+                    "user_push_slot_state",
                     "line_web_short_tokens",
                     "line_web_long_tokens",
                 },
             )
-            columns = {
-                row[1]
-                for row in store._connection.execute(
-                    "PRAGMA table_info(source_budget_daily)"
-                )
-            }
-            self.assertEqual(columns, {"local_date", "manual_queries", "updated_at"})
             self.assertEqual(
                 int(
                     store._connection.execute("PRAGMA user_version").fetchone()[0]
                 ),
                 3,
             )
-            # The day's discarded quota resets with the data.
+            # The discarded rate events reset with the data.
             self.assertEqual(
-                store.claim_search(self.now.date(), self.now), "claimed"
+                store.claim_search(
+                    self.now,
+                    user_key="line:U-a",
+                    max_queries=10,
+                    window_minutes=60,
+                ),
+                "claimed",
             )
         finally:
             store.close()
@@ -173,7 +202,6 @@ class NotificationStoreTests(unittest.TestCase):
                 tables,
                 {
                     "webhook_events",
-                    "source_budget_daily",
                     "user_search_settings",
                     "telegram_poll_state",
                     "registered_recipients",
@@ -182,7 +210,7 @@ class NotificationStoreTests(unittest.TestCase):
                     "user_airline_settings",
                     "user_notify_settings",
                     "user_push_settings",
-                    "user_daily_push_state",
+                    "user_push_slot_state",
                     "line_web_short_tokens",
                     "line_web_long_tokens",
                 },
@@ -467,7 +495,13 @@ class RateLimitAndRegistryStoreTests(unittest.TestCase):
                     date_end=date(2027, 2, 21),
                 ),
             )
-            self.assertEqual(store.search_count(date(2026, 12, 14)), 1)
+            event_columns = {
+                row[1]
+                for row in store._connection.execute(
+                    "PRAGMA table_info(search_events)"
+                )
+            }
+            self.assertIn("user_key", event_columns)
             self.assertFalse(store.claim_webhook_event("old-event", self.now))
             tables = {
                 row[0]
@@ -488,84 +522,58 @@ class RateLimitAndRegistryStoreTests(unittest.TestCase):
         finally:
             store.close()
 
-    def test_AC7_sliding_window_boundary_and_quota_precedence(self) -> None:
+    def test_AC4_sliding_window_boundary_per_user(self) -> None:
         store = self.store()
-        day = self.now.date()
+        key = "line:U-a"
         try:
             self.assertEqual(
                 store.claim_search(
-                    day,
-                    self.now,
-                    daily_limit=10,
-                    max_queries=2,
-                    window_minutes=60,
+                    self.now, user_key=key, max_queries=2, window_minutes=60
                 ),
                 "claimed",
             )
             later = self.now + timedelta(minutes=30)
             self.assertEqual(
                 store.claim_search(
-                    day,
-                    later,
-                    daily_limit=10,
-                    max_queries=2,
-                    window_minutes=60,
+                    later, user_key=key, max_queries=2, window_minutes=60
                 ),
                 "claimed",
             )
             self.assertEqual(
                 store.claim_search(
-                    day,
-                    later,
-                    daily_limit=10,
-                    max_queries=2,
-                    window_minutes=60,
+                    later, user_key=key, max_queries=2, window_minutes=60
                 ),
                 "rate_limited",
             )
-            self.assertEqual(store.search_count(day), 2)
-            self.assertEqual(store.recent_search_count(later, 60), 2)
+            self.assertEqual(
+                store.recent_search_count(later, 60, user_key=key), 2
+            )
             # At t0+60m the first event is exactly at the cutoff and expired.
             boundary = self.now + timedelta(minutes=60)
-            self.assertEqual(store.recent_search_count(boundary, 60), 1)
+            self.assertEqual(
+                store.recent_search_count(boundary, 60, user_key=key), 1
+            )
             self.assertEqual(
                 store.claim_search(
-                    day,
-                    boundary,
-                    daily_limit=10,
-                    max_queries=2,
-                    window_minutes=60,
+                    boundary, user_key=key, max_queries=2, window_minutes=60
                 ),
                 "claimed",
             )
-            self.assertEqual(store.search_count(day), 3)
-            self.assertEqual(store.recent_search_count(boundary, 60), 2)
-            # Daily quota wins over the short-window limit.
-            quota_time = boundary + timedelta(seconds=1)
             self.assertEqual(
-                store.claim_search(
-                    day,
-                    quota_time,
-                    daily_limit=3,
-                    max_queries=2,
-                    window_minutes=60,
-                ),
-                "quota_exhausted",
+                store.recent_search_count(boundary, 60, user_key=key), 2
             )
-            self.assertEqual(store.search_count(day), 3)
         finally:
             store.close()
 
-    def test_AC7_rate_limit_events_persist_across_reopen(self) -> None:
-        day = self.now.date()
+    def test_AC4_rate_limit_events_persist_across_reopen(self) -> None:
+        key = "line:U-a"
         store = self.store()
         try:
             for _ in range(2):
                 self.assertEqual(
                     store.claim_search(
-                        day,
                         self.now,
-                        daily_limit=10,
+                        user_key=key,
                         max_queries=2,
                         window_minutes=60,
                     ),
@@ -577,20 +585,21 @@ class RateLimitAndRegistryStoreTests(unittest.TestCase):
         try:
             self.assertEqual(
                 reopened.claim_search(
-                    day,
                     self.now + timedelta(minutes=5),
-                    daily_limit=10,
+                    user_key=key,
                     max_queries=2,
                     window_minutes=60,
                 ),
                 "rate_limited",
             )
-            self.assertEqual(reopened.recent_search_count(self.now, 60), 2)
+            self.assertEqual(
+                reopened.recent_search_count(self.now, 60, user_key=key), 2
+            )
         finally:
             reopened.close()
 
-    def test_AC7_concurrent_claims_never_exceed_max_queries(self) -> None:
-        day = self.now.date()
+    def test_AC4_concurrent_claims_never_exceed_max_queries(self) -> None:
+        key = "line:U-a"
         store = self.store()
         store.close()
         results: list[str] = []
@@ -602,9 +611,8 @@ class RateLimitAndRegistryStoreTests(unittest.TestCase):
             try:
                 barrier.wait(timeout=5)
                 result = connection_store.claim_search(
-                    day,
                     self.now,
-                    daily_limit=100,
+                    user_key=key,
                     max_queries=3,
                     window_minutes=60,
                 )
@@ -623,8 +631,9 @@ class RateLimitAndRegistryStoreTests(unittest.TestCase):
         self.assertEqual(results.count("rate_limited"), 7)
         reopened = self.store()
         try:
-            self.assertEqual(reopened.search_count(day), 3)
-            self.assertEqual(reopened.recent_search_count(self.now, 60), 3)
+            self.assertEqual(
+                reopened.recent_search_count(self.now, 60, user_key=key), 3
+            )
         finally:
             reopened.close()
 
@@ -816,7 +825,7 @@ class NotifySettingsStoreTests(unittest.TestCase):
         )
         for key in ("line:U-a", "telegram:123"):
             self.assertEqual(
-                self.store.get_daily_push_state(key, day), "claimed"
+                self.store.get_daily_push_state(key, day, "09:00"), "claimed"
             )
         self.assertEqual(
             self.store.claim_due_notify_users(day, "09:00", self.now), ()
@@ -827,6 +836,51 @@ class NotifySettingsStoreTests(unittest.TestCase):
                 date(2026, 12, 22), "09:00", self.now
             ),
             ("line:U-a", "telegram:123", "line:U-future"),
+        )
+
+    def test_AC1_changed_time_is_claimed_again_same_day(self) -> None:
+        """AC-1/AC-2: a user already pushed today is due again at a new time."""
+        day = date(2026, 12, 21)
+        self.store.register_recipient("line", "U-a", self.now)
+        seed_notify_setting(self.store, "line:U-a", "09:00", day, self.now)
+        self.assertEqual(
+            self.store.claim_due_notify_users(day, "09:00", self.now),
+            ("line:U-a",),
+        )
+        self.assertTrue(
+            self.store.update_daily_push_state(
+                "line:U-a", day, "09:00", "notified", self.now
+            )
+        )
+        # The user moves the push time to later today: due again (AC-1).
+        seed_notify_setting(self.store, "line:U-a", "10:30", day, self.now)
+        self.assertEqual(
+            self.store.claim_due_notify_users(day, "10:30", self.now),
+            ("line:U-a",),
+        )
+        # AC-3: the same (user, date, time) slot is never claimed twice.
+        self.assertEqual(
+            self.store.claim_due_notify_users(day, "10:30", self.now), ()
+        )
+        # Repeated changes keep producing fresh slots (AC-2).
+        self.assertTrue(
+            self.store.update_daily_push_state(
+                "line:U-a", day, "10:30", "notified", self.now
+            )
+        )
+        seed_notify_setting(self.store, "line:U-a", "11:45", day, self.now)
+        self.assertEqual(
+            self.store.claim_due_notify_users(day, "11:45", self.now),
+            ("line:U-a",),
+        )
+        # The earlier slots' terminal states are untouched.
+        self.assertEqual(
+            self.store.get_daily_push_state("line:U-a", day, "09:00"),
+            "notified",
+        )
+        self.assertEqual(
+            self.store.get_daily_push_state("line:U-a", day, "10:30"),
+            "notified",
         )
 
     def test_claim_due_notify_users_filters_allowed_channels(self) -> None:
@@ -858,25 +912,15 @@ class NotifySettingsStoreTests(unittest.TestCase):
             ("telegram:123",),
         )
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", day), "claimed"
+            self.store.get_daily_push_state("line:U-a", day, "09:00"),
+            "claimed",
         )
 
-    def test_record_state_registration_and_daily_state_update(self) -> None:
-        day = date(2026, 12, 21)
+    def test_recipient_registration_checks(self) -> None:
         self.assertFalse(self.store.is_recipient_registered("line", "U-a"))
         self.store.register_recipient("line", "U-a", self.now)
         self.assertTrue(self.store.is_recipient_registered("line", "U-a"))
         self.assertFalse(self.store.is_recipient_registered("telegram", "U-a"))
-        self.store.record_daily_push_state("line:U-a", day, "notified", self.now)
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", day), "notified"
-        )
-        self.store.record_daily_push_state(
-            "line:U-a", day, "notified", self.now
-        )
-        self.assertEqual(
-            self.store.get_daily_push_state("line:U-a", day), "notified"
-        )
 
     def test_daily_state_update_and_delete_if_claimed(self) -> None:
         key = "line:U-a"
@@ -887,17 +931,19 @@ class NotifySettingsStoreTests(unittest.TestCase):
             self.store.claim_due_notify_users(day, "09:00", self.now), (key,)
         )
         self.assertTrue(
-            self.store.update_daily_push_state(key, day, "notified", self.now)
+            self.store.update_daily_push_state(
+                key, day, "09:00", "notified", self.now
+            )
         )
         self.assertEqual(
-            self.store.get_daily_push_state(key, day), "notified"
+            self.store.get_daily_push_state(key, day, "09:00"), "notified"
         )
         self.assertFalse(
-            self.store.delete_daily_push_state_if_claimed(key, day)
+            self.store.delete_daily_push_state_if_claimed(key, day, "09:00")
         )
         self.assertFalse(
             self.store.update_daily_push_state(
-                "line:missing", day, "notified", self.now
+                "line:missing", day, "09:00", "notified", self.now
             )
         )
 
@@ -916,8 +962,15 @@ class WebSettingsBundleStoreTests(unittest.TestCase):
     def test_AC1_bundle_saves_all_fields_and_disable_clears_notify_only(
         self,
     ) -> None:
-        self.store.record_daily_push_state(
-            "line:U-1", self.now.date(), "claimed", self.now
+        self.store.register_recipient("line", "U-1", self.now)
+        seed_notify_setting(
+            self.store, "line:U-1", "09:00", self.now.date(), self.now
+        )
+        self.assertEqual(
+            self.store.claim_due_notify_users(
+                self.now.date(), "09:00", self.now
+            ),
+            ("line:U-1",),
         )
         self.store.save_web_settings_bundle(
             "line:U-1",
@@ -965,7 +1018,9 @@ class WebSettingsBundleStoreTests(unittest.TestCase):
         self.assertEqual(saved.airlines, ("JL",))
         self.assertFalse(self.store.get_notify_setting("line:U-1").enabled)
         self.assertEqual(
-            self.store.get_daily_push_state("line:U-1", self.now.date()),
+            self.store.get_daily_push_state(
+                "line:U-1", self.now.date(), "09:00"
+            ),
             "claimed",
         )
 
@@ -1160,10 +1215,13 @@ class AirlineResetMigrationTests(unittest.TestCase):
                 now,
             )
             seed_notify_setting(store, "line:U-a", "10:30", now.date(), now)
-            store.record_daily_push_state(
-                "line:U-a", now.date(), "notified", now
+            store.claim_due_notify_users(now.date(), "10:30", now)
+            store.update_daily_push_state(
+                "line:U-a", now.date(), "10:30", "notified", now
             )
-            store.claim_search(now.date(), now, daily_limit=10)
+            store.claim_search(
+                now, user_key="line:U-a", max_queries=10, window_minutes=60
+            )
             store.claim_webhook_event("evt-1", now)
             store.save_telegram_offset(42, now)
             store.create_web_long_token(
@@ -1217,10 +1275,17 @@ class AirlineResetMigrationTests(unittest.TestCase):
             self.assertTrue(notify.enabled)
             self.assertEqual(notify.daily_time, "10:30")
             self.assertEqual(
-                reopened.get_daily_push_state("line:U-a", now.date()),
+                reopened.get_daily_push_state(
+                    "line:U-a", now.date(), "10:30"
+                ),
                 "notified",
             )
-            self.assertEqual(reopened.search_count(now.date()), 1)
+            self.assertEqual(
+                reopened.recent_search_count(
+                    now, 60, user_key="line:U-a"
+                ),
+                1,
+            )
             self.assertFalse(reopened.claim_webhook_event("evt-1", now))
             self.assertEqual(reopened.get_telegram_offset(), 42)
             self.assertEqual(

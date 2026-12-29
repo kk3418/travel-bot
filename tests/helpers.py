@@ -45,7 +45,6 @@ def make_settings(
     *,
     origin: str = "TPE",
     destination: str = "FUK",
-    daily_search_limit: int = 10,
     telegram_bot_token: str = "",
     query_token: str = "",
     public_base_url: str = "https://line-settings.example.test",
@@ -53,13 +52,13 @@ def make_settings(
     legacy_telegram_chat_ids: tuple[str, ...] = (),
     rate_limit_max_queries: int = 10,
     rate_limit_window_minutes: int = 60,
+    rate_limit_disabled: bool = False,
 ) -> Settings:
     return Settings(
         root=root,
         timezone=ZoneInfo("Asia/Taipei"),
         origin=origin,
         destination=destination,
-        daily_search_limit=daily_search_limit,
         state_path=root / "state.sqlite3",
         line_channel_secret="test-channel-secret",
         line_channel_access_token="test-token",
@@ -72,7 +71,18 @@ def make_settings(
             max_queries=rate_limit_max_queries,
             window_minutes=rate_limit_window_minutes,
         ),
+        rate_limit_disabled=rate_limit_disabled,
     )
+
+
+def search_event_count(store: NotificationStore) -> int:
+    """Provider-call events currently recorded (expired ones are pruned)."""
+    with store._lock:
+        return int(
+            store._connection.execute(
+                "SELECT COUNT(*) FROM search_events"
+            ).fetchone()[0]
+        )
 
 
 def line_recipient(user_id: str) -> Recipient:

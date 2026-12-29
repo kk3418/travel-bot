@@ -35,7 +35,6 @@ from .bot.texts import (
     LINE_WELCOME_MESSAGE_TEMPLATE,
     NO_PUSH_CONTENT_MESSAGE,
     QUERY_IN_PROGRESS_MESSAGE,
-    QUOTA_EXHAUSTED_MESSAGE,
     RATE_LIMITED_MESSAGE,
     SOURCE_UNCONFIGURED_MESSAGE,
     WELCOME_MESSAGE_TEMPLATE,
@@ -95,7 +94,7 @@ class TravelBotService:
         self._cache: dict[tuple[object, ...], SearchOutcome] = {}
         self._background_tasks: set[asyncio.Task[object]] = set()
         self._active_claims: dict[
-            asyncio.Task[object], tuple[tuple[str, ...], date]
+            asyncio.Task[object], tuple[tuple[str, ...], date, str]
         ] = {}
         self._closing = False
         # One-time migration of legacy allowlist env values into SQLite. The
@@ -218,19 +217,21 @@ class TravelBotService:
         manual: bool = False,
         criteria: SearchCriteria | None = None,
         criteria_factory: Callable[[date], SearchCriteria] | None = None,
-        enforce_rate_limit: bool = True,
+        rate_limit_user_key: str | None = None,
     ) -> SearchOutcome:
         """Search once, reusing the day's cached result for the criteria.
 
         Each cache miss makes exactly one provider call using the criteria's
         ``max_stops`` (None = unrestricted); there is no direct-to-transfer
-        fallback. That single call claims one daily quota event and one rate
-        event. ``manual`` is kept for callers to express intent; the daily
-        quota is shared by scheduled, manual, and HTTP searches and is
-        claimed only on a cache miss. Cache entries are keyed by (local date,
-        full criteria including max_stops). ``enforce_rate_limit=False`` is
-        used by daily pushes: they still count as provider searches and write
-        rate events, but are never blocked by the short-window limit.
+        fallback. That single call writes one rate event, attributed to
+        ``rate_limit_user_key``. The per-user sliding-window limit only
+        checks the claiming user's own events, and only on a cache miss.
+        ``manual`` is kept for callers to express intent.
+        ``rate_limit_user_key=None`` is used by system-triggered searches
+        (daily pushes): they still count as provider searches and write
+        unattributed rate events, but are never blocked by the limit. Cache
+        entries are keyed by (local date, full criteria including
+        max_stops).
 
         Cross-midnight date re-resolution happens before the provider call
         (before and after acquiring the search lock). If a provider call
@@ -266,10 +267,9 @@ class TravelBotService:
             if prechecked is not None:
                 return prechecked
             outcome = await self._search_attempt(
-                local_date,
                 current,
                 effective,
-                enforce_rate_limit=enforce_rate_limit,
+                rate_limit_user_key=rate_limit_user_key,
                 max_stops=effective.max_stops,
             )
             if outcome.status == "results":
@@ -278,27 +278,23 @@ class TravelBotService:
 
     async def _search_attempt(
         self,
-        local_date: date,
         current: datetime,
         criteria: SearchCriteria,
         *,
-        enforce_rate_limit: bool,
+        rate_limit_user_key: str | None,
         max_stops: int | None,
     ) -> SearchOutcome:
         """Claim one search event and run one provider call."""
         claim = self.store.claim_search(
-            local_date,
             current,
-            daily_limit=self.settings.daily_search_limit,
+            user_key=rate_limit_user_key,
             max_queries=(
-                self.settings.rate_limit.max_queries
-                if enforce_rate_limit
-                else None
+                None
+                if self.settings.rate_limit_disabled
+                else self.settings.rate_limit.max_queries
             ),
             window_minutes=self.settings.rate_limit.window_minutes,
         )
-        if claim == "quota_exhausted":
-            return SearchOutcome(status="quota_exhausted")
         if claim == "rate_limited":
             return SearchOutcome(status="rate_limited")
         try:
@@ -373,8 +369,6 @@ class TravelBotService:
             return self.transport.compose(channel, outcome)
         if outcome.status == "unconfigured":
             return (StatusMessage(SOURCE_UNCONFIGURED_MESSAGE),)
-        if outcome.status == "quota_exhausted":
-            return (StatusMessage(QUOTA_EXHAUSTED_MESSAGE),)
         if outcome.status == "rate_limited":
             return (StatusMessage(RATE_LIMITED_MESSAGE),)
         if outcome.status == "error":
@@ -405,19 +399,11 @@ class TravelBotService:
             return
 
         if (
-            self.store.search_count(local_date)
-            >= self.settings.daily_search_limit
-        ):
-            await self._reply_outcome(
-                target,
-                recipient,
-                SearchOutcome(status="quota_exhausted"),
-            )
-            return
-
-        if (
-            self.store.recent_search_count(
-                current, self.settings.rate_limit.window_minutes
+            not self.settings.rate_limit_disabled
+            and self.store.recent_search_count(
+                current,
+                self.settings.rate_limit.window_minutes,
+                user_key=recipient.key,
             )
             >= self.settings.rate_limit.max_queries
         ):
@@ -443,7 +429,7 @@ class TravelBotService:
         outcome = await self.search(
             manual=True,
             criteria_factory=criteria_factory,
-            enforce_rate_limit=True,
+            rate_limit_user_key=recipient.key,
         )
         limited = limit_outcome(
             outcome,
@@ -657,12 +643,12 @@ class TravelBotService:
         self._active_claims.pop(task, None)
 
     def _clear_claimed_rows(
-        self, claimed: tuple[str, ...], local_date: date
+        self, claimed: tuple[str, ...], local_date: date, hhmm: str
     ) -> None:
         try:
             for key in claimed:
                 self.store.delete_daily_push_state_if_claimed(
-                    key, local_date
+                    key, local_date, hhmm
                 )
         except Exception:
             logger.warning(
@@ -707,7 +693,7 @@ class TravelBotService:
             )
         )
         self._background_tasks.add(task)
-        self._active_claims[task] = (claimed, local_date)
+        self._active_claims[task] = (claimed, local_date, hhmm)
         task.add_done_callback(self._task_done)
         return RunResult(status="claimed", matches=len(claimed))
 
@@ -730,7 +716,7 @@ class TravelBotService:
             raise
         except Exception:
             logger.exception("Daily notify delivery task failed.")
-            self._finish_states_for(claimed, local_date, "failed")
+            self._finish_states_for(claimed, local_date, hhmm, "failed")
 
     async def _deliver_with_cleanup(
         self,
@@ -749,7 +735,7 @@ class TravelBotService:
                 current=current,
             )
         except asyncio.CancelledError:
-            self._clear_claimed_rows(claimed, local_date)
+            self._clear_claimed_rows(claimed, local_date, hhmm)
             raise
 
     def _delivery_actions(self) -> DeliveryActions:
@@ -766,7 +752,7 @@ class TravelBotService:
             search=lambda criteria_factory: self.search(
                 manual=False,
                 criteria_factory=criteria_factory,
-                enforce_rate_limit=False,
+                rate_limit_user_key=None,
             ),
             format_push_messages=self.format_push_messages,
             push_batches=self._push_message_batches,
@@ -796,11 +782,14 @@ class TravelBotService:
         self,
         keys: list[str] | tuple[str, ...],
         local_date: date,
+        hhmm: str,
         status: str,
     ) -> None:
         now = self.now()
         for key in keys:
-            self.store.update_daily_push_state(key, local_date, status, now)
+            self.store.update_daily_push_state(
+                key, local_date, hhmm, status, now
+            )
 
     async def _push_message_batches(
         self,
