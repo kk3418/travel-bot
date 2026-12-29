@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import tempfile
 import unittest
@@ -222,6 +223,45 @@ class LineRichMenuProvisioningTests(unittest.IsolatedAsyncioTestCase):
         try:
             with self.assertRaises(LineApiError):
                 await client.ensure_default_rich_menu()
+        finally:
+            await client.close()
+        self.assertEqual(
+            requests,
+            [
+                ("GET", "/v2/bot/richmenu/list"),
+                ("POST", "/v2/bot/richmenu"),
+                ("POST", "/v2/bot/richmenu/richmenu-new/content"),
+                ("DELETE", "/v2/bot/richmenu/richmenu-new"),
+            ],
+        )
+
+    async def test_AC7_cancellation_during_upload_deletes_created_menu(self) -> None:
+        requests: list[tuple[str, str]] = []
+        upload_started = asyncio.Event()
+        delete_done = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            requests.append((request.method, request.url.path))
+            if request.method == "GET":
+                return httpx.Response(200, json={"richmenus": []})
+            if request.url.path == "/v2/bot/richmenu":
+                return httpx.Response(200, json={"richMenuId": "richmenu-new"})
+            if request.url.host == "api-data.line.me":
+                upload_started.set()
+                await asyncio.Event().wait()
+            if request.method == "DELETE":
+                delete_done.set()
+                return httpx.Response(200, json={})
+            return httpx.Response(500, json={"message": "unexpected"})
+
+        client = self._client(handler)
+        task = asyncio.create_task(client.ensure_default_rich_menu())
+        try:
+            await asyncio.wait_for(upload_started.wait(), timeout=1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            await asyncio.wait_for(delete_done.wait(), timeout=1)
         finally:
             await client.close()
         self.assertEqual(

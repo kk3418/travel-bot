@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -189,6 +190,11 @@ class HttpLineClient:
             await self._request_raw(
                 "POST", f"/v2/bot/user/all/richmenu/{rich_menu_id}"
             )
+        except asyncio.CancelledError:
+            await asyncio.shield(
+                self._delete_rich_menu_quietly(rich_menu_id)
+            )
+            raise
         except Exception:
             await self._delete_rich_menu_quietly(rich_menu_id)
             raise
