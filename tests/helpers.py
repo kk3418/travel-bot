@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from travelbot.bot.base import LINE_CHANNEL, Recipient, ReplyTarget, TransportRouter
 from travelbot.bot.line import LineApiError, _message_objects, compose_carousel
-from travelbot.bot.message import CarouselMessage, Message, StatusMessage
+from travelbot.bot.message import Message
 from travelbot.bot.telegram import TelegramApiError, compose_telegram, message_payloads
 from travelbot.config import RateLimitSettings, Settings
 from travelbot.models import (
@@ -150,36 +150,6 @@ def remove_notify_setting(store: NotificationStore, key: str) -> None:
             "DELETE FROM user_notify_settings WHERE user_id = ?",
             (key,),
         )
-
-
-def clear_notify_and_today_push_state(
-    store: NotificationStore, key: str, local_date: date
-) -> None:
-    """Clear the notify row and only today's daily-push state.
-
-    Test-only replacement for the removed ``NotificationStore.clear_notify_setting``
-    (the store side of the former ``POST /api/line-web/reset``): same deletes,
-    same single transaction. Used to stage the "user reset their settings"
-    scenario in notify-repush tests.
-    """
-    with store._lock:
-        store._connection.execute("BEGIN IMMEDIATE")
-        try:
-            store._connection.execute(
-                "DELETE FROM user_notify_settings WHERE user_id = ?",
-                (key,),
-            )
-            store._connection.execute(
-                """
-                DELETE FROM user_daily_push_state
-                WHERE user_id = ? AND local_date = ?
-                """,
-                (key, local_date.isoformat()),
-            )
-            store._connection.execute("COMMIT")
-        except Exception:
-            store._connection.execute("ROLLBACK")
-            raise
 
 
 def line_router(line: "FakeLineClient") -> TransportRouter:

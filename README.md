@@ -34,7 +34,7 @@ Node.js 僅用於前端 JS 測試；其餘測試使用離線 fixtures 與 fake t
 | --- | --- |
 | [docs/overview.md](docs/overview.md) | 架構與資料流、查詢管線、快取／額度／限流模型 |
 | [docs/line.md](docs/line.md) | LINE 行為：quick reply 按鈕、`/result`、`/help`、設定頁入口、登記與 unfollow |
-| [docs/web-settings.md](docs/web-settings.md) | LINE＋Telegram 共用設定網頁、`/api/line-web/*` 契約、token 認證、草稿套用／還原／toast／datepicker／目的地完整名稱／「僅限特定航空」checkbox／航空公司觸發列與多選／推播行為 |
+| [docs/web-settings.md](docs/web-settings.md) | LINE＋Telegram 共用設定網頁、`/api/line-web/*` 契約、token 認證、各欄位與套用／還原行為 |
 | [docs/telegram.md](docs/telegram.md) | Telegram 行為：long polling、`/result`／`/start`、inline 開啟設定按鈕、呈現格式 |
 | [docs/configuration.md](docs/configuration.md) | `config.json` 全欄位、`.env` 變數（含必填 `PUBLIC_BASE_URL`）、個人設定與 token 儲存 |
 | [docs/http-api.md](docs/http-api.md) | `GET /explore-flights-price` 契約與 iPhone 捷徑設置 |
