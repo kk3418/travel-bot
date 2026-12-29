@@ -4,8 +4,8 @@ import unittest
 
 from travelbot.bot.base import LINE_CHANNEL, TELEGRAM_CHANNEL
 from travelbot.bot.commands import (
-    HELP_USAGE_MESSAGE,
     RESULT_USAGE_MESSAGE,
+    SETTINGS_USAGE_MESSAGE,
     TELEGRAM_COMMAND_MENU,
     CommandError,
     SlashCommand,
@@ -36,6 +36,8 @@ REMOVED_TEXTS = (
     "/notify 9:00",
     "/reset",
     "/reset 8",
+    "/help",
+    "/help extra",
 )
 
 TELEGRAM_REMOVED_TEXTS = REMOVED_TEXTS + (
@@ -54,14 +56,16 @@ TELEGRAM_REMOVED_TEXTS = REMOVED_TEXTS + (
 
 
 class LineSlashCommandTests(unittest.TestCase):
-    def test_AC1_line_keeps_result_and_help(self) -> None:
+    def test_AC1_line_keeps_result_and_settings(self) -> None:
         self.assertEqual(parse_slash_command("/result"), SlashCommand("result"))
         self.assertEqual(
             parse_slash_command("  /result  "), SlashCommand("result")
         )
-        self.assertEqual(parse_slash_command("/help"), SlashCommand("help"))
         self.assertEqual(
-            parse_slash_command("  /help  "), SlashCommand("help")
+            parse_slash_command("/settings"), SlashCommand("settings")
+        )
+        self.assertEqual(
+            parse_slash_command("  /settings  "), SlashCommand("settings")
         )
 
     def test_AC2_removed_line_commands_are_ignored(self) -> None:
@@ -101,7 +105,7 @@ class LineSlashCommandTests(unittest.TestCase):
     def test_AC1_line_malformed_kept_commands_raise_usage_errors(self) -> None:
         for text, expected in (
             ("/result 8", RESULT_USAGE_MESSAGE),
-            ("/help extra", HELP_USAGE_MESSAGE),
+            ("/settings extra", SETTINGS_USAGE_MESSAGE),
         ):
             with self.subTest(text=text):
                 with self.assertRaises(CommandError) as raised:
@@ -110,8 +114,8 @@ class LineSlashCommandTests(unittest.TestCase):
 
     def test_usage_messages_describe_commands(self) -> None:
         self.assertEqual(
-            HELP_USAGE_MESSAGE,
-            "請直接傳送「/help」取得設定頁連結。",
+            SETTINGS_USAGE_MESSAGE,
+            "請直接傳送「/settings」取得設定頁連結。",
         )
         self.assertEqual(
             RESULT_USAGE_MESSAGE, "請直接傳送「/result」執行立即查詢。"

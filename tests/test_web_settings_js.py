@@ -380,7 +380,8 @@ class WebSettingsJsTests(unittest.TestCase):
     assert.strictEqual(env.elements.authError.hidden, false);
     assert.strictEqual(env.elements.app.hidden, true);
     assert.match(env.elements.authErrorMessage.textContent, /聊天室/);
-    assert.doesNotMatch(env.elements.authErrorMessage.textContent, /LINE/);
+    assert.match(env.elements.authErrorMessage.textContent, /LINE/);
+    assert.match(env.elements.authErrorMessage.textContent, /Telegram/);
   }
 
   // Network failure during exchange keeps fragment and shows retry message.
@@ -406,7 +407,8 @@ class WebSettingsJsTests(unittest.TestCase):
     await env.fire();
     assert.strictEqual(env.elements.authError.hidden, false);
     assert.match(env.elements.authErrorMessage.textContent, /聊天室/);
-    assert.doesNotMatch(env.elements.authErrorMessage.textContent, /LINE/);
+    assert.match(env.elements.authErrorMessage.textContent, /LINE/);
+    assert.match(env.elements.authErrorMessage.textContent, /Telegram/);
   }
 
   // Successful bootstrap exchanges, clears hash, renders all server values.
@@ -456,7 +458,8 @@ class WebSettingsJsTests(unittest.TestCase):
     assert.strictEqual(env.storage.getItem("travelbot.lineWeb.longToken"), null);
     assert.strictEqual(env.elements.authError.hidden, false);
     assert.match(env.elements.authErrorMessage.textContent, /聊天室/);
-    assert.doesNotMatch(env.elements.authErrorMessage.textContent, /LINE/);
+    assert.match(env.elements.authErrorMessage.textContent, /LINE/);
+    assert.match(env.elements.authErrorMessage.textContent, /Telegram/);
   }
   console.log("OK");
 })().catch((error) => { console.error(error); process.exit(1); });

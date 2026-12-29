@@ -4,9 +4,9 @@
   const Logic = window.TravelBotLogic;
   const STORAGE_KEY = "travelbot.lineWeb.longToken";
   const AUTH_EXPIRED_MESSAGE =
-    "連結已失效或已使用，請回到聊天室點選最新訊息上的「設定」或「開啟設定」按鈕重新開啟。";
+    "連結已失效或已使用，請回到聊天室：LINE 點選底部選單的「設定」，Telegram 傳送 /start 取得新的「開啟設定」按鈕。";
   const AUTH_MISSING_MESSAGE =
-    "請從聊天室訊息中的「設定」或「開啟設定」按鈕開啟此頁。";
+    "請從聊天室開啟此頁：LINE 點選底部選單的「設定」，Telegram 傳送 /start 取得「開啟設定」按鈕。";
   const AUTH_RETRY_MESSAGE =
     "目前無法連線至伺服器，請稍後重新整理此頁再試。";
   const TOAST_SUCCESS_MS = 3500;

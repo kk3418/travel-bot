@@ -13,7 +13,7 @@ class StatusMessage:
     ``reply_markup`` is an optional Telegram-only payload (inline URL button
     for the settings page); other channels ignore it. ``line_help_uri`` is an
     optional LINE-only settings-page link rendered as a Flex button (used by
-    ``/help`` so desktop LINE can open the page).
+    ``/settings`` so desktop LINE can open the page).
     """
 
     text: str

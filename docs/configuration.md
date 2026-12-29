@@ -58,6 +58,6 @@ TRAVEL_BOT_DISABLE_RATE_LIMIT=
   3. `ALTER TABLE search_events` 補 `user_key TEXT` 欄位並建立 `(user_key, occurred_at_us)` 索引（舊事件 NULL＝不計入任何使用者的視窗）；`CREATE TABLE IF NOT EXISTS user_push_slot_state(...)`（新表為空：切換當天已推過、而設定時刻仍在稍後的使用者會再收到一次，屬預期行為）；
   4. 一次性清除 `user_airline_settings` 所有資料列（既有使用者改為預設不限航空），在 `app_metadata` 寫入 `legacy_airline_allowlist_cleared_v1=1` 標記；之後重新套用的清單正常保留、重啟不再清除。
 - `source` 為 `"skyscanner"` 或 `"google"`（NULL 或非法 stored 值視為未設定＝預設 skyscanner）。
-- `line_web_short_tokens(token_hash PK, user_key, expires_at_us, used_at_us, created_at_us)`：短效 token 只存 SHA-256 雜湊、10 分鐘效期、一次性消費；不存明文。
+- `line_web_short_tokens(token_hash PK, user_key, expires_at_us, used_at_us, created_at_us)`：短效 token 只存 SHA-256 雜湊、30 分鐘效期、一次性消費；不存明文。
 - `line_web_long_tokens(token_hash PK, user_key, expires_at_us, created_at_us)`：長效 token 只存 SHA-256 雜湊、簽發後 7 天效期（查詢時以 `min(expires_at_us, created_at_us + 7 天)` 檢查）；每次換發新增一列，不撤銷其他有效 token；不存明文。
 - 建立短效 token 時清理已過期列；清理只刪 token 表過期列，不碰個人設定或登記名單。

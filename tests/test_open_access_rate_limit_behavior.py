@@ -189,7 +189,7 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                     settings,
                     [
                         self._message_event(
-                            "help-new", "U-new", "/help"
+                            "help-new", "U-new", "/settings"
                         )
                     ],
                 )
@@ -241,7 +241,7 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                             "/result",
                             source_type="group",
                         ),
-                        self._message_event("follow-check", "U-check", "/help"),
+                        self._message_event("follow-check", "U-check", "/settings"),
                     ],
                 )
                 await asyncio.wait_for(line.reply_event.wait(), timeout=2)
@@ -460,7 +460,7 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 await self._post_line_events(
                     client,
                     settings,
-                    [self._message_event("help-c", "U-c", "/help")],
+                    [self._message_event("help-c", "U-c", "/settings")],
                 )
                 await asyncio.wait_for(line.reply_event.wait(), timeout=2)
                 app.state.store.save_user_search_settings(
@@ -509,7 +509,7 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(provider.plans), 3)
 
                 # Non-search commands keep working while rate-limited: /days
-                # is silent, while /help returns the settings link.
+                # is silent, while /settings returns the settings link.
                 replies_before = len(line.reply_requests)
                 await self._post_line_events(
                     client,
@@ -526,7 +526,7 @@ class OpenAccessRateLimitBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 await self._post_line_events(
                     client,
                     settings,
-                    [self._message_event("help-c2", "U-c", "/help")],
+                    [self._message_event("help-c2", "U-c", "/settings")],
                 )
                 await asyncio.wait_for(line.reply_event.wait(), timeout=2)
                 self.assertIn(

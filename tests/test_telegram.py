@@ -17,7 +17,6 @@ from tests.helpers import (
     FakeFlightProvider,
     FakeLineClient,
     FakeTelegramClient,
-    expected_line_quick_reply_items,
     make_date_result,
     make_offer,
     make_settings,
@@ -1476,6 +1475,17 @@ class MultiChannelDailyPushTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([r for r, _ in telegram.push_requests], ["123"])
             self.assertIsInstance(line.push_requests[0][1][0], CarouselMessage)
             self.assertIsInstance(telegram.push_requests[0][1][0], CarouselMessage)
+            with store._lock:
+                token_count = int(
+                    store._connection.execute(
+                        "SELECT COUNT(*) FROM line_web_short_tokens"
+                    ).fetchone()[0]
+                )
+            self.assertEqual(token_count, 0)
+            for message in telegram.push_requests[0][1]:
+                self.assertIsNone(
+                    getattr(message, "reply_markup", None)
+                )
         finally:
             store.close()
             temp_dir.cleanup()
@@ -1500,12 +1510,7 @@ class MultiChannelDailyPushTests(unittest.IsolatedAsyncioTestCase):
             line_payload = render_line_message(line.push_requests[0][1][0])
             self.assertEqual(line_payload["type"], "flex")
             self.assertEqual(line_payload["contents"]["type"], "carousel")
-            self.assertEqual(
-                line_payload["quickReply"]["items"],
-                expected_line_quick_reply_items(
-                    line_payload["quickReply"]["items"][1]["action"]["uri"]
-                ),
-            )
+            self.assertNotIn("quickReply", line_payload)
             line_action = line_payload["contents"]["contents"][0]["footer"][
                 "contents"
             ][0]["action"]

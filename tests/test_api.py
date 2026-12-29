@@ -4,8 +4,10 @@ import json
 import tempfile
 import unittest
 import asyncio
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from unittest import mock
 
 import httpx
 
@@ -15,7 +17,6 @@ from tests.helpers import (
     BlockingProvider,
     FakeFlightProvider,
     FakeLineClient,
-    expected_line_quick_reply_items,
     make_date_result,
     make_offer,
     make_settings,
@@ -29,6 +30,7 @@ from travelbot.api import _handle_event, create_app
 from travelbot.config import load_settings
 from travelbot.google_flights_provider import GoogleFlightsProvider
 from travelbot.bot.commands import RESULT_USAGE_MESSAGE
+from travelbot.bot.line import HttpLineClient, LineApiError
 from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.models import UserSearchSettings
 from travelbot.provider import RoutingFlightProvider, UnconfiguredFlightProvider
@@ -335,7 +337,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.line.replies, [])
         self.assertEqual(provider.plans, [])
 
-    async def test_AC1_follow_gets_welcome_with_quick_reply(self) -> None:
+    async def test_AC1_follow_gets_welcome_without_quick_reply(self) -> None:
         event = {
             "type": "follow",
             "webhookEventId": "follow-1",
@@ -354,9 +356,10 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("歡迎", message.text)
         self.assertIn("TPE ⇄ FUK", message.text)
         self.assertIn("/result", message.text)
-        self.assertIn("/help", message.text)
+        self.assertIn("/settings", message.text)
         self.assertIn("立即查詢", message.text)
         self.assertIn("設定", message.text)
+        self.assertNotIn("/help", message.text)
         for removed in (
             "/destination",
             "/airlines",
@@ -369,13 +372,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         for chinese in ("/查詢", "/目的地", "/天數", "/日期", "/重設"):
             self.assertNotIn(chinese, message.text)
         rendered = render_line_message(message)
-        self.assertEqual(
-            rendered["quickReply"]["items"],
-            expected_line_quick_reply_items(
-                rendered["quickReply"]["items"][1]["action"]["uri"]
-            ),
-        )
-        self.assertEqual(len(rendered["quickReply"]["items"]), 2)
+        self.assertNotIn("quickReply", rendered)
         self.assertEqual(
             self.store.list_recipients(), (("line", "U-allowed"),)
         )
@@ -724,10 +721,10 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider.plans, [])
         self.assertEqual(search_event_count(self.store), 0)
 
-    async def test_AC9_any_user_help_is_accepted(self) -> None:
+    async def test_AC9_any_user_settings_command_is_accepted(self) -> None:
         provider = FakeFlightProvider()
         self.app.state.service.provider = provider
-        await self._send_command("help-other", "U-other", "/help")
+        await self._send_command("settings-other", "U-other", "/settings")
         self.assertEqual(len(self.line.reply_requests), 1)
         message = self.line.reply_requests[0][1][0]
         self.assertIsInstance(message, StatusMessage)
@@ -739,6 +736,15 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.store.list_recipients(), (("line", "U-other"),)
         )
+        self.assertEqual(provider.plans, [])
+        self.assertEqual(search_event_count(self.store), 0)
+
+    async def test_AC9_removed_help_command_is_silent_and_unregistered(self) -> None:
+        provider = FakeFlightProvider()
+        self.app.state.service.provider = provider
+        await self._send_command("help-old", "U-help-old", "/help")
+        self.assertEqual(self.line.reply_requests, [])
+        self.assertEqual(self.store.list_recipients(), ())
         self.assertEqual(provider.plans, [])
         self.assertEqual(search_event_count(self.store), 0)
 
@@ -779,7 +785,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider.plans, [])
         self.assertEqual(search_event_count(self.store), 0)
 
-    async def test_AC_ADD6_help_command_through_webhook_returns_settings_link(
+    async def test_AC5_settings_command_through_webhook_returns_settings_link(
         self,
     ) -> None:
         provider = FakeFlightProvider()
@@ -792,7 +798,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.store.save_user_search_settings(
             "line:U-allowed", saved_settings, NOW
         )
-        await self._send_command("help", "U-allowed", "/help")
+        await self._send_command("settings", "U-allowed", "/settings")
         self.assertEqual(len(self.line.reply_requests), 1)
         message = self.line.reply_requests[0][1][0]
         self.assertIsInstance(message, StatusMessage)
@@ -813,12 +819,7 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
             payload["contents"]["body"]["contents"][1]["action"]["uri"],
             message.line_help_uri,
         )
-        self.assertEqual(
-            payload["quickReply"]["items"],
-            expected_line_quick_reply_items(
-                payload["quickReply"]["items"][1]["action"]["uri"]
-            ),
-        )
+        self.assertNotIn("quickReply", payload)
         short_token = message.line_help_uri.split("#token=", 1)[1]
         exchange = await self.client.post(
             "/api/line-web/token/exchange", json={"token": short_token}
@@ -939,6 +940,120 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(provider.cancelled.is_set())
         self.assertEqual(app.state.service._background_tasks, set())
         self.assertEqual(line.push_requests, [])
+
+
+class LineRichMenuStartupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_AC7_provisioning_failure_logs_warning_and_health_ok(
+        self,
+    ) -> None:
+        temp_dir = tempfile.TemporaryDirectory()
+        settings = make_settings(
+            Path(temp_dir.name), telegram_bot_token=""
+        )
+        store = NotificationStore(":memory:")
+        started = asyncio.Event()
+
+        async def fail(self) -> str:
+            started.set()
+            raise LineApiError("rich menu provisioning failed")
+
+        try:
+            with mock.patch.object(
+                HttpLineClient, "ensure_default_rich_menu", new=fail
+            ):
+                app = create_app(
+                    settings,
+                    provider=FakeFlightProvider(),
+                    transport=None,
+                    store=store,
+                    start_scheduler=False,
+                    provision_line_menu=True,
+                )
+                with self.assertLogs("travelbot.api", level="WARNING") as logs:
+                    async with app.router.lifespan_context(app):
+                        await asyncio.wait_for(started.wait(), timeout=1)
+                        await asyncio.sleep(0)
+                        async with httpx.AsyncClient(
+                            transport=httpx.ASGITransport(app=app),
+                            base_url="http://test",
+                        ) as client:
+                            response = await client.get("/health")
+                        self.assertEqual(response.status_code, 200)
+            self.assertTrue(
+                any(
+                    "Could not provision LINE rich menu." in line
+                    for line in logs.output
+                )
+            )
+        finally:
+            store.close()
+            temp_dir.cleanup()
+
+    async def test_AC5_provisioning_runs_on_startup_and_can_be_disabled(
+        self,
+    ) -> None:
+        temp_dir = tempfile.TemporaryDirectory()
+        root = Path(temp_dir.name)
+        try:
+            for enabled in (True, False):
+                with self.subTest(enabled=enabled):
+                    settings = make_settings(
+                        root / str(enabled), telegram_bot_token=""
+                    )
+                    settings.state_path.parent.mkdir(parents=True, exist_ok=True)
+                    called = asyncio.Event()
+
+                    async def fake(self) -> str:
+                        called.set()
+                        return "richmenu-ready"
+
+                    with mock.patch.object(
+                        HttpLineClient, "ensure_default_rich_menu", new=fake
+                    ):
+                        app = create_app(
+                            settings,
+                            provider=FakeFlightProvider(),
+                            transport=None,
+                            start_scheduler=False,
+                            provision_line_menu=enabled,
+                        )
+                        async with app.router.lifespan_context(app):
+                            if enabled:
+                                await asyncio.wait_for(
+                                    called.wait(), timeout=1
+                                )
+                            else:
+                                await asyncio.sleep(0)
+                                self.assertFalse(called.is_set())
+            # Blank LINE token skips provisioning even when enabled.
+            settings = replace(
+                make_settings(root / "blank", telegram_bot_token=""),
+                line_channel_access_token="",
+            )
+            settings.state_path.parent.mkdir(parents=True, exist_ok=True)
+            called = asyncio.Event()
+
+            async def unexpected(self) -> str:
+                called.set()
+                return "should-not-run"
+
+            with mock.patch.object(
+                HttpLineClient,
+                "ensure_default_rich_menu",
+                new=unexpected,
+            ):
+                app = create_app(
+                    settings,
+                    provider=FakeFlightProvider(),
+                    transport=None,
+                    start_scheduler=False,
+                    provision_line_menu=True,
+                )
+                async with app.router.lifespan_context(app):
+                    await asyncio.sleep(0)
+                    self.assertFalse(called.is_set())
+        finally:
+            temp_dir.cleanup()
 
 
 if __name__ == "__main__":

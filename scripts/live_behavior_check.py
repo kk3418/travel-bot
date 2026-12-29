@@ -97,15 +97,11 @@ class RecordingLine:
         return compose_carousel(outcome)  # type: ignore[arg-type]
 
     async def reply(self, target: ReplyTarget, messages: tuple[Message, ...]) -> None:
-        _message_objects(
-            messages, settings_url_factory=_test_settings_url
-        )
+        _message_objects(messages)
         self.replies.extend((target.key, message) for message in messages)
 
     async def push(self, user: str, messages: tuple[Message, ...]) -> None:
-        _message_objects(
-            messages, settings_url_factory=_test_settings_url
-        )
+        _message_objects(messages)
         self.pushes.extend((user, message) for message in messages)
 
 
@@ -148,10 +144,6 @@ def write_config(root: Path, **overrides: object) -> Path:
     return path
 
 
-def _test_settings_url() -> str:
-    return "https://line.example.test/line/settings#token=test-token"
-
-
 def message_text(message: Message) -> str:
     parts: list[str] = []
 
@@ -166,9 +158,7 @@ def message_text(message: Message) -> str:
             for item in node:
                 collect(item)
 
-    rendered = _message_objects(
-        (message,), settings_url_factory=_test_settings_url
-    )[0]
+    rendered = _message_objects((message,))[0]
     if rendered.get("type") == "text":
         parts.append(rendered["text"])
     else:
