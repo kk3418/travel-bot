@@ -453,6 +453,10 @@ console.log("OK");
         self.assertIn("機票來源", html)
         self.assertIn('<option value="google">Google Flights</option>', html)
         self.assertIn('<option value="skyscanner">Skyscanner</option>', html)
+        self.assertGreater(
+            html.index('id="source"'), html.index('id="limitAirlinesCheckbox"')
+        )
+        self.assertNotIn("用於立即查詢", html)
         self.assertIn('id="maxStops"', html)
         self.assertIn("轉機次數上限", html)
         self.assertIn('<option value="">不限航班</option>', html)

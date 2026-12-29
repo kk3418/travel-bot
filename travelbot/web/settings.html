@@ -23,15 +23,6 @@
       <section class="card" aria-labelledby="search-heading">
         <h2 id="search-heading">查詢條件</h2>
 
-        <div class="field">
-          <label for="source">機票來源</label>
-          <select id="source">
-            <option value="google">Google Flights</option>
-            <option value="skyscanner">Skyscanner</option>
-          </select>
-          <p class="hint">用於立即查詢、/result 與每日推播；HTTP API 固定使用 Google Flights。</p>
-        </div>
-
         <div class="field combo-field" id="destinationCombo">
           <label for="destinationInput">目的地</label>
           <div class="combo-input">
@@ -124,6 +115,14 @@
             </div>
           </div>
         </fieldset>
+
+        <div class="field">
+          <label for="source">機票來源</label>
+          <select id="source">
+            <option value="google">Google Flights</option>
+            <option value="skyscanner">Skyscanner</option>
+          </select>
+        </div>
       </section>
 
       <section class="card" aria-labelledby="notify-heading">
