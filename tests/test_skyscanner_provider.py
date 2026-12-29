@@ -101,6 +101,9 @@ class SkyscannerParserTests(unittest.TestCase):
         self.assertEqual(cheapest.departure_time, datetime_time(12, 0))
         self.assertEqual(cheapest.arrival_time, datetime_time(15, 20))
         self.assertEqual(cheapest.duration_minutes, 140)
+        self.assertEqual(cheapest.return_departure_time, datetime_time(10, 55))
+        self.assertEqual(cheapest.return_arrival_time, datetime_time(12, 40))
+        self.assertEqual(cheapest.return_duration_minutes, 165)
         self.assertEqual(cheapest.stops, 0)
         self.assertEqual(cheapest.origin, "TPE")
         self.assertEqual(cheapest.destination, "FUK")
@@ -114,6 +117,9 @@ class SkyscannerParserTests(unittest.TestCase):
         self.assertEqual(transfer.arrival_time, datetime_time(8, 50))
         self.assertEqual(transfer.duration_minutes, 730)
         self.assertEqual(transfer.total_price_twd, 11925)
+        self.assertIsNotNone(transfer.return_departure_time)
+        self.assertIsNotNone(transfer.return_arrival_time)
+        self.assertIsNotNone(transfer.return_duration_minutes)
 
         codeshare = next(offer for offer in offers if offer.airline_code == "TG")
         self.assertEqual(codeshare.airline, "泰國國際航空")
@@ -121,10 +127,19 @@ class SkyscannerParserTests(unittest.TestCase):
         self.assertEqual(codeshare.total_price_twd, 12796)
 
         # Two itineraries share the same outbound/price but differ only in
-        # return details; the display contract dedupes to one row.
+        # return details; the display contract dedupes to one row and keeps
+        # the first item's return times.
+        same_price = next(
+            offer for offer in offers if offer.total_price_twd == 14358
+        )
         self.assertEqual(
             sum(1 for offer in offers if offer.total_price_twd == 14358), 1
         )
+        self.assertEqual(
+            same_price.return_departure_time, datetime_time(20, 55)
+        )
+        self.assertEqual(same_price.return_arrival_time, datetime_time(22, 40))
+        self.assertEqual(same_price.return_duration_minutes, 165)
 
     def test_AC1_max_stops_checks_both_outbound_and_return(self) -> None:
         payload = load_fixture()

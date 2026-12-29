@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import tempfile
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -612,6 +612,9 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
             "departure_time",
             "arrival_time",
             "duration_minutes",
+            "return_departure_time",
+            "return_arrival_time",
+            "return_duration_minutes",
             "total_price_twd",
             "stops",
             "booking_url",
@@ -627,6 +630,9 @@ class ExploreFlightsPriceApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(offer["booking_url"])
             self.assertEqual(offer["stops"], 0)
             self.assertEqual(offer["airline_tag"], "")
+            self.assertIsNone(offer["return_departure_time"])
+            self.assertIsNone(offer["return_arrival_time"])
+            self.assertIsNone(offer["return_duration_minutes"])
             self.assertEqual(offer["queried_at"], "2026-12-14T09:00:00+08:00")
         plan = self.provider.plans[0]
         self.assertEqual(plan.date_start, EXPLICIT_START)
@@ -1358,11 +1364,30 @@ class ExploreFlightsPriceSerializationUnitTests(unittest.TestCase):
         serialized_offer = payload["offers"][0]
         self.assertEqual(serialized_offer["departure_time"], "08:30:00")
         self.assertEqual(serialized_offer["arrival_time"], "12:00:00")
+        self.assertIsNone(serialized_offer["return_departure_time"])
+        self.assertIsNone(serialized_offer["return_arrival_time"])
+        self.assertIsNone(serialized_offer["return_duration_minutes"])
         self.assertEqual(serialized_offer["stops"], 0)
         self.assertEqual(
             serialized_offer["queried_at"],
             "2026-12-14T09:00:00+08:00",
         )
+
+    def test_serializes_return_times_additively_as_hh_mm_ss(self) -> None:
+        offer = make_offer(
+            return_departure_time=time(14, 0),
+            return_arrival_time=time(16, 0),
+            return_duration_minutes=120,
+        )
+        payload = _serialize_outcome(
+            SearchOutcome(status="results", offers=(offer,))
+        )
+        serialized_offer = payload["offers"][0]
+        self.assertEqual(serialized_offer["departure_time"], "08:30:00")
+        self.assertEqual(serialized_offer["arrival_time"], "12:00:00")
+        self.assertEqual(serialized_offer["return_departure_time"], "14:00:00")
+        self.assertEqual(serialized_offer["return_arrival_time"], "16:00:00")
+        self.assertEqual(serialized_offer["return_duration_minutes"], 120)
 
     def test_serializes_transfer_stops_additively(self) -> None:
         payload = _serialize_outcome(

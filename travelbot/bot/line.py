@@ -19,6 +19,7 @@ from .compose import (
     _format_duration,
     _format_time,
     compact_offer_airline_tag,
+    format_return_line,
     paginate_with_tail_degradation,
 )
 from .message import (
@@ -164,10 +165,10 @@ def _offer_detail_lines(offer: FlightOffer) -> tuple[str, ...]:
             f"{_format_time(offer.departure_time)}–{_format_time(offer.arrival_time)}"
             f"（{_format_duration(offer.duration_minutes)}）"
         ),
-        f"回程 {offer.return_date.isoformat()}",
+        format_return_line(offer),
         f"來回總價 NT${offer.total_price_twd:,}",
         f"來回總價含稅／費，回程航班明細以 {source_label} 為準",
-        f"來源：{source_label}｜查詢：{offer.queried_at.isoformat()}",
+        f"來源：{source_label}｜查詢：{offer.queried_at.strftime('%Y-%m-%d %H:%M')}",
     )
 
 

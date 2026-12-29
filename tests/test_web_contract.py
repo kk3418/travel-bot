@@ -2,8 +2,8 @@
 
 The web app keeps a client-side mirror of server-side rules: the
 airport/airline/date/HH:MM validation patterns, the 25-offer display cap,
-the transfer tag text, the duration formatter and the HH:MM flight-time
-formatter. Each rule now has one
+the transfer tag text, the duration formatter, the HH:MM flight-time
+formatter and the return-leg line formatter. Each rule now has one
 Python single source (travelbot.codes, bot.compose, bot.texts); these
 tests evaluate the JS mirror with Node and lock behavioral equivalence on
 sample matrices, rather than duplicating the values or the regex source
@@ -17,11 +17,16 @@ import json
 import shutil
 import subprocess
 import unittest
+from datetime import date, time
 from pathlib import Path
+from types import SimpleNamespace
 
-from datetime import time
-
-from travelbot.bot.compose import MAX_COMPOSED_OFFERS, _format_duration, _format_time
+from travelbot.bot.compose import (
+    MAX_COMPOSED_OFFERS,
+    _format_duration,
+    _format_time,
+    format_return_line,
+)
 from travelbot.bot.texts import CODESHARE_COMPACT_TAG_TEXT, transfer_tag_text
 from travelbot.criteria import (
     DEFAULT_PUSH_RESULT_LIMIT,
@@ -58,6 +63,65 @@ FLIGHT_TIME_SAMPLES = (
     time(12, 0),
     time(23, 59),
 )
+RETURN_LINE_SAMPLES = (
+    {"return_date": "2027-02-13"},
+    {
+        "return_date": "2027-02-13",
+        "return_departure_time": "14:00:00",
+        "return_arrival_time": "16:00:00",
+        "return_duration_minutes": 120,
+    },
+    {
+        "return_date": "2027-01-06",
+        "return_departure_time": "00:05:00",
+        "return_arrival_time": "23:59:00",
+        "return_duration_minutes": 45,
+    },
+    {
+        "return_date": "2027-01-06",
+        "return_departure_time": "14:00:00",
+        "return_arrival_time": "16:00:00",
+        "return_duration_minutes": None,
+    },
+    {
+        "return_date": "2027-01-06",
+        "return_departure_time": "14:00:00",
+        "return_arrival_time": "16:00:00",
+        "return_duration_minutes": 0,
+    },
+    {
+        "return_date": "2027-01-06",
+        "return_departure_time": None,
+        "return_arrival_time": None,
+        "return_duration_minutes": None,
+    },
+)
+
+
+def _return_line_for_sample(sample: dict[str, object]) -> str:
+    departure = sample.get("return_departure_time")
+    arrival = sample.get("return_arrival_time")
+    duration = sample.get("return_duration_minutes")
+    return format_return_line(
+        SimpleNamespace(
+            return_date=date.fromisoformat(str(sample["return_date"])),
+            return_departure_time=(
+                time.fromisoformat(str(departure))
+                if departure is not None
+                else None
+            ),
+            return_arrival_time=(
+                time.fromisoformat(str(arrival))
+                if arrival is not None
+                else None
+            ),
+            return_duration_minutes=(
+                int(duration) if isinstance(duration, int) else None
+            ),
+        )
+    )
+
+
 AIRPORT_SAMPLES = ("TPE", "FUK", "KIX", "NRT", "", "tpe", "Tp", "TPEE", "T1", "123", "TPE ", "T-P")
 AIRLINE_SAMPLES = ("CI", "BR", "JX", "5X", "", "ci", "C", "CIX", "C!", "一二")
 DATE_SAMPLES = (
@@ -125,6 +189,10 @@ for (const [minutes, text] of Object.entries(expected.durations)) {
 for (const [sample, text] of Object.entries(expected.flightTimes)) {
   assert.strictEqual(L.formatFlightTime(sample), text,
     `formatFlightTime(${sample})`);
+}
+for (const [offer, text] of expected.returnLines) {
+  assert.strictEqual(L.formatReturnLine(offer), text,
+    `formatReturnLine(${JSON.stringify(offer)})`);
 }
 for (const [sample, valid] of Object.entries(expected.airports)) {
   assert.strictEqual(L.isValidAirportCode(sample), valid,
@@ -195,6 +263,10 @@ class WebContractTests(unittest.TestCase):
                 sample.isoformat(): _format_time(sample)
                 for sample in FLIGHT_TIME_SAMPLES
             },
+            "returnLines": [
+                [sample, _return_line_for_sample(sample)]
+                for sample in RETURN_LINE_SAMPLES
+            ],
             "airports": {
                 sample: bool(AIRPORT_PATTERN.fullmatch(sample))
                 for sample in AIRPORT_SAMPLES
