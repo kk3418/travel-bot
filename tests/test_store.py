@@ -444,6 +444,19 @@ CREATE TABLE telegram_poll_state (
     value INTEGER NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE search_events (
+    id INTEGER PRIMARY KEY,
+    occurred_at_us INTEGER NOT NULL
+);
+CREATE INDEX idx_search_events_occurred_at
+    ON search_events(occurred_at_us);
+CREATE TABLE user_daily_push_state (
+    user_id TEXT NOT NULL,
+    local_date TEXT NOT NULL,
+    status TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, local_date)
+);
 PRAGMA user_version = 3;
 """
 
@@ -477,6 +490,17 @@ class RateLimitAndRegistryStoreTests(unittest.TestCase):
                 "INSERT INTO webhook_events VALUES ('old-event', ?)",
                 (self.now.isoformat(),),
             )
+            # One pre-upgrade rate event (no user_key column yet) and one
+            # old-style daily push row: both must survive the upgrade.
+            connection.execute(
+                "INSERT INTO search_events(occurred_at_us) VALUES (?)",
+                (int(self.now.timestamp() * 1_000_000),),
+            )
+            connection.execute(
+                "INSERT INTO user_daily_push_state VALUES "
+                "('line:U-a', '2026-12-14', 'notified', ?)",
+                (self.now.isoformat(),),
+            )
         connection.close()
 
         store = self.store()
@@ -502,6 +526,36 @@ class RateLimitAndRegistryStoreTests(unittest.TestCase):
                 )
             }
             self.assertIn("user_key", event_columns)
+            indexes = {
+                row[0]
+                for row in store._connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'index'"
+                    " AND tbl_name = 'search_events'"
+                )
+            }
+            self.assertIn("idx_search_events_user_occurred", indexes)
+            # The pre-upgrade event survives with user_key NULL: it counts
+            # toward no user's window, and old push rows are untouched.
+            self.assertEqual(
+                store._connection.execute(
+                    "SELECT COUNT(*) FROM search_events"
+                    " WHERE user_key IS NULL"
+                ).fetchone()[0],
+                1,
+            )
+            self.assertEqual(
+                store.recent_search_count(
+                    self.now, 60, user_key="line:U-a"
+                ),
+                0,
+            )
+            self.assertEqual(
+                store._connection.execute(
+                    "SELECT status FROM user_daily_push_state"
+                    " WHERE user_id = 'line:U-a'"
+                ).fetchone()[0],
+                "notified",
+            )
             self.assertFalse(store.claim_webhook_event("old-event", self.now))
             tables = {
                 row[0]

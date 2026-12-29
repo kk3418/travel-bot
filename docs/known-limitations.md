@@ -11,7 +11,7 @@
 - `/explore-flights-price` 以單一靜態 token 授權，所有呼叫方共用同一個限流視窗，無法按實際呼叫方區分。
 - 個人設定與 token 皆存 SQLite（資料表與 v3 additive migration 見 `configuration.md`）；schema version 不合時重建資料庫。升級注意：**既有使用者未設定回傳筆數者，個人查詢預設由最多 25 筆變 5 筆**。**舊版設定頁分頁**（未重新整理、載入舊 JS）與新 API 契約不完全相容：不送 top-level `result_limit`（按套用可能把回傳筆數重置為 5）、不送 `max_stops`（視為不限）、不送 `source`（保留既有選擇）、`airlines:null` 契約可能無法套用；**升級部署後請重新整理已開啟的設定頁分頁**。
 - 整表「套用」會把當下所有欄位（即使等於 config 預設）寫成個人 override；日後修改 config 預設不影響已按過套用的使用者。
-- 中斷後的 reply／push fallback（例如 `/result` ACK 後結果配送）為 at-least-once，可能重複一次；每日排程推播不補送、不重送，跨午夜完成的推播以實際送達的本地日期計入當日上限；排程 task 在送出前被取消會清除 claim，同日重新開啟未來時間仍可推播。
+- 中斷後的 reply／push fallback（例如 `/result` ACK 後結果配送）為 at-least-once，可能重複一次；每日排程推播不補送、不重送；跨午夜才送達的推播只記入原本的 (日期, 時刻) slot，不占用新一天（隔天同時刻照常推）；排程 task 在送出前被取消會清除 claim，同日重新開啟未來時間仍可推播。
 - LINE quick reply 僅 iOS／Android 顯示；桌面版以 `/help` 的 Flex「開啟設定」按鈕作為設定入口。Telegram inline 按鈕與 LINE in-app browser 的實際開啟行為需真裝置確認。
 - 設定網頁 token：短效 10 分鐘一次性（在聊天訊息按鈕網址 fragment），長效 7 天存瀏覽器 `localStorage`；無登出／遠端撤銷 UI，清除瀏覽器資料或等過期即可（流程見 `web-settings.md`）。
 - 回傳筆數截取以原始最便宜前 N 筆為準：若前 N 筆有 LINE URL 過長或 Telegram 字元超限的 offer，依既有規則略過、不補入第 N 筆之後的行程。設定 25 時 Telegram 逐則送 5 個 `sendMessage`，短 burst 可能偶發 429（官方建議 ≤1 msg/sec），本服務不加額外節流，若遇到再評估。

@@ -121,7 +121,8 @@ def load_settings(
             "configured by origin and destination, with dynamic default "
             "dates computed from today; an optional per-user airline "
             "restriction and daily push are configured on the settings web "
-            "page."
+            "page. The daily search quota was replaced by the per-user "
+            "'rate_limit' sliding window."
         )
 
     root = path.parent

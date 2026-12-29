@@ -542,10 +542,11 @@ def validate_query_live_attempts(
     max_stops_calls: list[int | None],
 ) -> None:
     """Check expected provider attempts for the live query smoke run."""
+    # The 429 rate-limit path returns an error payload, never a 200 status,
+    # and the smoke run's fresh DB cannot reach the limit anyway.
     assert status in {
         "results",
         "no_results",
-        "rate_limited",
         "unconfigured",
         "error",
     }, status
