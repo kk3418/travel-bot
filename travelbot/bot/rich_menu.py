@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-RICH_MENU_NAME = "travelbot-settings-menu-v2"
+RICH_MENU_NAME = "travelbot-settings-menu-v3"
 RICH_MENU_CHAT_BAR_TEXT = "選單"
 RICH_MENU_WIDTH = 2500
 RICH_MENU_HEIGHT = 843

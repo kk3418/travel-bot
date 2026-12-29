@@ -4,7 +4,7 @@
 
 - 查詢結果為 **1～5 則 Flex carousel**（每則最多 5 個 offer bubble，最多 25 筆），依總價由低到高分包（例如 12 筆→5/5/2、≤5 筆→1 則）；每頁 bubble 含航線、航空公司、去程日期／時間／時長、回程日期（來源有回程起降時間／時長時一併顯示回程行，格式見 `overview.md` compose 段）、來回總價（TWD）、來源、查詢時間（`YYYY-MM-DD HH:MM`，24 小時制，不顯示秒／時區）與連結按鈕（依 offer `source` 顯示「查看 Google Flights」／「查看 Skyscanner」，免責文案「來回總價含稅／費，回程航班明細以 {來源} 為準」）。回傳筆數截取、轉機與承攬 tag、空間不足的降級規則見 `overview.md` compose 段；每日推播與立即查詢共用相同 compose。輪播 altText 為「`TPE ⇄ FUK 低價機票提醒：N 筆，最低 NT$…`」。
 - LINE 所有 bot 訊息（歡迎、文字狀態／錯誤、`/result` ACK／結果、每日推播、Flex、`/settings`）都**不附 quick reply 懸浮按鈕**；聊天室設定入口改由常駐 rich menu 提供。
-- **常駐底部選單（rich menu）**：服務啟動時以 Messaging API 自動建立並設為預設（冪等：以固定名稱 `travelbot-settings-menu-v2` 查詢，存在則重用並重新設為預設，不存在才建立、上傳圖片、設預設）。尺寸 2500×843（寬×高），`selected:true` 預設展開、chatBarText「選單」，兩格：
+- **常駐底部選單（rich menu）**：服務啟動時以 Messaging API 自動建立並設為預設（冪等：以固定名稱 `travelbot-settings-menu-v3` 查詢，存在則重用並重新設為預設，不存在才建立、上傳圖片、設預設）。尺寸 2500×843（寬×高），`selected:true` 預設展開、chatBarText「選單」，兩格：
   1. **立即查詢**（左半）：message action 送 `/result`。
   2. **設定**（右半）：message action 送 `/settings`；bot 收到後以 `/settings` 流程回覆 Flex（含當下新簽「開啟設定」URI 按鈕），再點「開啟設定」開啟設定頁。
   即使 bot 尚未回覆，常駐 rich menu 仍顯示（行動版）。Provisioning 失敗（API／圖片上傳／設預設）只記 warning、不阻擋服務啟動；新建後上傳或設預設失敗（含 provisioning 被取消）會盡力 DELETE 清掉孤兒，既有同名 rich menu 不會被刪除（同名既有直接重用、不更新圖片；要換圖需先人工刪除同名 rich menu 或調整名稱）。圖片資產為 `travelbot/bot/assets/line_rich_menu.png`。

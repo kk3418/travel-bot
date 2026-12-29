@@ -63,7 +63,7 @@ class RichMenuAssetAndPayloadTests(unittest.TestCase):
                 ],
             },
         )
-        self.assertEqual(RICH_MENU_NAME, "travelbot-settings-menu-v2")
+        self.assertEqual(RICH_MENU_NAME, "travelbot-settings-menu-v3")
         self.assertLessEqual(len(RICH_MENU_NAME), 300)
         self.assertLessEqual(len(RICH_MENU_CHAT_BAR_TEXT), 14)
 
