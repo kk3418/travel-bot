@@ -1,6 +1,6 @@
 # HTTP 查詢 API
 
-`GET /explore-flights-price` 回傳與 LINE／Telegram `/result` 同一管線的 JSON 結果，使用 `HTTP_QUERY_TOKEN` 靜態 Bearer token（與設定網頁的 token 體系分離，網頁長效 token 不能用於本端點）。參數皆選填，省略時：`destination` → config `destination`、`airlines` → 不限航空、`date_start`／`date_end` → 當日動態預設（明天／+7 天）、`max_stops` → 不限。API 不讀寫個人設定、不受個人「回傳筆數」影響（維持最多 25 筆）；相同有效條件與聊天查詢共用快取、短時限流與每日額度。
+`GET /explore-flights-price` 回傳與 LINE／Telegram `/result` 同一管線的 JSON 結果，使用 `HTTP_QUERY_TOKEN` 靜態 Bearer token（與設定網頁的 token 體系分離，網頁長效 token 不能用於本端點）。參數皆選填，省略時：`destination` → config `destination`、`airlines` → 不限航空、`date_start`／`date_end` → 當日動態預設（明天／+7 天）、`max_stops` → 不限。API 不讀寫個人設定、不受個人「回傳筆數」影響（維持最多 25 筆）；相同有效條件與聊天查詢共用當日快取；限流方面本端點無使用者身分，整個端點以一個固定 pseudo-user key 共用同一套 per-user 滑動視窗（見 `overview.md`）。
 
 ## 參數
 
@@ -19,13 +19,13 @@
 
 1. `.env` 未設 `HTTP_QUERY_TOKEN` → **503**
 2. 未帶或錯誤 `Authorization: Bearer` → **401**
-3. 參數驗證失敗 → **400**（`{"error":"invalid_query_parameters","message":"...","field":"..."}`，不呼叫 provider、不計額度）
-4. 合法查詢先看當日快取，命中直接回 200；需要實際搜尋時若短時限流已達上限回 **429** `{"error":"rate_limited","message":"查詢次數過多，請稍後再試。"}`（不呼叫 provider、不扣額度）；被每日額度擋下回 200 `quota_exhausted`。cache miss 時呼叫 provider 一次（計 1 次額度與限流事件）。
+3. 參數驗證失敗 → **400**（`{"error":"invalid_query_parameters","message":"...","field":"..."}`，不呼叫 provider、不計限流）
+4. 合法查詢先看當日快取，命中直接回 200（不計限流）；需要實際搜尋時若本端點的限流視窗已達上限回 **429** `{"error":"rate_limited","message":"查詢次數過多，請稍後再試。"}`（不呼叫 provider、不計數）。cache miss 時呼叫 provider 一次（記 1 次限流事件）。
 5. 其餘一律回 200，用 `status` 區分。
 
 ## 回應契約
 
-- `status` 為 `results`／`quota_exhausted`／`unconfigured`／`no_results`／`error`；非 `results` 附可讀 `message`（`error` 另附 `error_message`）。
+- `status` 為 `results`／`unconfigured`／`no_results`／`error`；非 `results` 附可讀 `message`（`error` 另附 `error_message`）。
 - `results` 的 `offers` 最多 25 筆（總價升冪），欄位：`origin`／`destination`／`departure_date`／`return_date`／`airline`／`airline_code`／`airline_tag`／`departure_time`／`arrival_time`／`duration_minutes`／`return_departure_time`／`return_arrival_time`／`return_duration_minutes`／`total_price_twd`／`stops`／`booking_url`／`source`／`queried_at`。`return_departure_time`／`return_arrival_time`（`"HH:MM:SS"` 或 `null`）與 `return_duration_minutes`（正整數或 `null`）為 additive 欄位且固定存在：來源有回傳回程 leg（Skyscanner）時有值，無回程時間（Google Flights／缺資料）時為 `null`；既有 `departure_time`／`arrival_time` 維持 `HH:MM:SS`。
 - 本端點使用系統預設來源 **Skyscanner**：`source` 為 `Skyscanner`、`booking_url` 為 Skyscanner 搜尋頁 URL（`max_stops`／航空限制在本地過濾，不編碼於 URL）；明確在設定頁改選 Google Flights 的個人查詢才用 Google Flights。
 - `stops`（additive 整數）＝實際去程轉機次數（不限航班時可為 3 以上）；`airline`／`airline_code`／`airline_tag` 的語意見 `overview.md` 查詢管線（例如 NH 行銷／長榮承攬時 `airline_code="NH"`、`airline="全日空航空"`、`airline_tag="承攬：長榮航空"`；`airlines=NH` 或 `airlines=BR` 均可查到）。API 一律回完整 tag（精簡 tag「承攬」只是訊息／頁面呈現的降級）。
