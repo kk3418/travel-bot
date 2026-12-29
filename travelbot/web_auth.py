@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from .store import NotificationStore
 
 SHORT_TOKEN_TTL = timedelta(minutes=10)
-LONG_TOKEN_TTL = timedelta(days=1)
+LONG_TOKEN_TTL = timedelta(days=7)
 _MAX_TOKEN_CHARS = 512
 
 

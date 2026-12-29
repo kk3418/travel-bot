@@ -11,7 +11,7 @@
 - iPhone 捷徑／client 使用 `/explore-flights-price` 查詢，日期以 `date_start`／`date_end` 指定；未支援的參數會被忽略。
 - 中斷後的 reply／push fallback（例如 `/result` ACK 後結果配送）為 at-least-once，可能重複一次；每日排程推播不補送、不重送，跨午夜完成的推播會以實際送達的本地日期計入當日一次上限，排程 task 在送出前被取消時會清除該筆 claim、之後同日重新開啟未來時間可推播。
 - LINE quick reply 主要支援 iOS／Android；桌面版不顯示整組 quick reply（兩顆「立即查詢」／「設定」按鈕）。桌面版輸入 `/help` 會收到含「開啟設定」URI 按鈕的 Flex 訊息（桌機可按）作為設定入口；`/help` 回覆本身在行動版仍附兩顆 quick reply。Telegram `/start` 的 inline URL 按鈕（「開啟設定」）在實體裝置上的開啟行為需人工確認。LINE in-app browser 的實際開啟／重新整理／token fragment 行為需在真裝置驗證。
-- 設定網頁的短效 token 放在聊天訊息按鈕網址的 URL fragment，效期 10 分鐘且一次性（每則訊息 token 不同）；連結過期後需從最新聊天訊息重新點「設定」／「開啟設定」或桌面 LINE 輸入 `/help`。長效 token 每次簽發有效期 24 小時，存於該瀏覽器 `localStorage`（不可用時 fallback 記憶體），到期前同一瀏覽器重新整理不需再換發。目前沒有登出／遠端撤銷 UI，清除瀏覽器網站資料或等過期即可。長效 token 以 Bearer header 傳送，不可放查詢參數；短效 token 一律經 fragment 讀取後以 POST body 換發。
+- 設定網頁的短效 token 放在聊天訊息按鈕網址的 URL fragment，效期 10 分鐘且一次性（每則訊息 token 不同）；連結過期後需從最新聊天訊息重新點「設定」／「開啟設定」或桌面 LINE 輸入 `/help`。長效 token 每次簽發有效期 7 天，存於該瀏覽器 `localStorage`（不可用時 fallback 記憶體），到期前同一瀏覽器重新整理不需再換發。目前沒有登出／遠端撤銷 UI，清除瀏覽器網站資料或等過期即可。長效 token 以 Bearer header 傳送，不可放查詢參數；短效 token 一律經 fragment 讀取後以 POST body 換發。
 - 每日推播與所有個人查詢（LINE／Telegram `/result`、設定頁「立即查詢」）最多 25 筆；每位使用者的回傳筆數先以原始最便宜前 N 筆截取（若前 N 筆有 LINE URL 過長或 Telegram 字元超限的 offer，依既有規則略過，不補入第 N 筆之後的行程）；`/explore-flights-price` HTTP API 無個人設定維持最多 25 筆；設定 25 時 LINE 一次送 5 個 Flex carousel、Telegram 逐則送 5 個 `sendMessage`；Telegram Bot API 官方建議單聊傳送速率 ≤1 msg/sec，本服務維持既有連續送出不打額外節流，實務上 5 則短 burst 可能偶發 429，若遇到再評估加上小延遲或重試。
 - 設定網頁日期使用原生 `<input type="date">`：出發日只限今天或之後、回程日只限出發日或之後（同日允許），無區間上限；實際手機外觀由瀏覽器／OS 決定，需在真手機確認。
 - 推播時間輸入使用一般文字鍵盤，行動裝置可輸入冒號並保留嚴格 `HH:MM` 驗證；勾選「僅限特定航空」後航空公司下拉改由獨立按鈕展開、不自動 focus 搜尋框，實際手機鍵盤外觀與是否仍自動彈出需人工確認。

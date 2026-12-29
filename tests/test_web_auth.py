@@ -28,9 +28,9 @@ class LineWebAuthTests(unittest.TestCase):
         self.store.close()
         self.temp_dir.cleanup()
 
-    def test_AC11_short_token_is_hashed_10_min_and_exchanged_for_1_day_long(self) -> None:
+    def test_short_token_is_hashed_10_min_and_exchanged_for_7_day_long(self) -> None:
         self.assertEqual(SHORT_TOKEN_TTL, timedelta(minutes=10))
-        self.assertEqual(LONG_TOKEN_TTL, timedelta(days=1))
+        self.assertEqual(LONG_TOKEN_TTL, timedelta(days=7))
         short = self.auth.issue_short_token("line:U-1", now=NOW)
         self.assertGreaterEqual(len(short), 32)
         row = self.store._connection.execute(
@@ -51,7 +51,7 @@ class LineWebAuthTests(unittest.TestCase):
         )
         self.assertIsNotNone(result)
         long_token, expires_at = result
-        self.assertEqual(expires_at, NOW + timedelta(minutes=9, seconds=59, days=1))
+        self.assertEqual(expires_at, NOW + timedelta(minutes=9, seconds=59, days=7))
         self.assertNotEqual(long_token, short)
         long_row = self.store._connection.execute(
             "SELECT token_hash, user_key, expires_at_us FROM line_web_long_tokens"
@@ -158,14 +158,14 @@ class LineWebAuthTests(unittest.TestCase):
         result = self.auth.exchange_short_token(short, now=NOW)
         assert result is not None
         long_token, expires_at = result
-        self.assertEqual(expires_at, NOW + timedelta(days=1))
+        self.assertEqual(expires_at, NOW + timedelta(days=7))
         self.assertEqual(
             self.auth.authenticate_long_token(long_token, now=NOW),
             "telegram:777",
         )
 
-    def test_AC10_existing_long_tokens_are_capped_at_created_plus_24h(self) -> None:
-        created = NOW - timedelta(hours=25)
+    def test_AC3_existing_long_tokens_are_capped_at_created_plus_7d(self) -> None:
+        created = NOW - timedelta(days=7, hours=1)
         self.store.create_web_long_token(
             hash_token("old-7d"),
             "telegram:1",
@@ -187,7 +187,7 @@ class LineWebAuthTests(unittest.TestCase):
             self.auth.authenticate_long_token("recent-7d", now=NOW),
             "telegram:2",
         )
-        cutoff = recent_created + timedelta(hours=24)
+        cutoff = recent_created + timedelta(days=7)
         self.assertEqual(
             self.auth.authenticate_long_token(
                 "recent-7d", now=cutoff - timedelta(microseconds=1)
@@ -218,21 +218,21 @@ class LineWebAuthTests(unittest.TestCase):
             )
         )
 
-        boundary_created = NOW - timedelta(days=1)
+        boundary_created = NOW - timedelta(days=7)
         self.store.create_web_long_token(
-            hash_token("boundary-24h"),
+            hash_token("boundary-7d"),
             "line:U-boundary",
-            boundary_created + timedelta(days=1),
+            boundary_created + timedelta(days=7),
             boundary_created,
         )
         self.assertEqual(
             self.auth.authenticate_long_token(
-                "boundary-24h", now=NOW - timedelta(microseconds=1)
+                "boundary-7d", now=NOW - timedelta(microseconds=1)
             ),
             "line:U-boundary",
         )
         self.assertIsNone(
-            self.auth.authenticate_long_token("boundary-24h", now=NOW)
+            self.auth.authenticate_long_token("boundary-7d", now=NOW)
         )
 
 

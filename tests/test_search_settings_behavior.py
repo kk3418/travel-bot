@@ -182,7 +182,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(exchanged.status_code, 200)
         self.assertEqual(
             exchanged.json()["expires_at"],
-            (NOW + timedelta(days=1)).isoformat(),
+            (NOW + timedelta(days=7)).isoformat(),
         )
         long_token = exchanged.json()["token"]
         auth = {"Authorization": f"Bearer {long_token}"}
@@ -341,9 +341,9 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         app, client = await self._launch(
             line=self.line, provider=self.provider, telegram=telegram
         )
-        # Existing long tokens are shortened to created_at + 24h on read.
+        # Existing long tokens are capped at created_at + 7 days on read.
         store = app.state.store
-        old_created = NOW - timedelta(hours=25)
+        old_created = NOW - timedelta(days=7, hours=1)
         store.create_web_long_token(
             hash_token("old-7d-real-token"),
             "line:U-old",
@@ -431,7 +431,7 @@ class SearchSettingsBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(exchanged.status_code, 200)
         self.assertEqual(
             exchanged.json()["expires_at"],
-            (NOW + timedelta(days=1)).isoformat(),
+            (NOW + timedelta(days=7)).isoformat(),
         )
         tg_auth = {"Authorization": f"Bearer {exchanged.json()['token']}"}
         tg_page = await client.get("/api/line-web/settings", headers=tg_auth)
