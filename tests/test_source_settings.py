@@ -95,9 +95,16 @@ class SourceValueAndStoreTests(unittest.TestCase):
         default = resolve_criteria(
             self.settings, UserSearchSettings(), today=date(2026, 12, 14)
         )
-        self.assertEqual(default.source, "google")
-        self.assertIn("google", default.as_key())
-        self.assertEqual(default.as_key()[-1], "google")
+        self.assertEqual(default.source, "skyscanner")
+        self.assertIn("skyscanner", default.as_key())
+        self.assertEqual(default.as_key()[-1], "skyscanner")
+        explicit_google = resolve_criteria(
+            self.settings,
+            UserSearchSettings(source="google"),
+            today=date(2026, 12, 14),
+        )
+        self.assertEqual(explicit_google.source, "google")
+        self.assertNotEqual(default.as_key(), explicit_google.as_key())
 
         scanner = resolve_criteria(
             self.settings,
@@ -105,7 +112,7 @@ class SourceValueAndStoreTests(unittest.TestCase):
             today=date(2026, 12, 14),
         )
         self.assertEqual(scanner.source, "skyscanner")
-        self.assertNotEqual(default.as_key(), scanner.as_key())
+        self.assertEqual(default.as_key(), scanner.as_key())
 
         normalized, changed = normalize_stored_overrides(
             UserSearchSettings(source="skyscanner"), today=date(2026, 12, 14)
@@ -124,7 +131,7 @@ class SourceValueAndStoreTests(unittest.TestCase):
         fallback = recover_effective_criteria(
             self.settings, UserSearchSettings(source="bogus"), today=date(2026, 12, 14)
         )
-        self.assertEqual(fallback.source, "google")
+        self.assertEqual(fallback.source, "skyscanner")
 
         with self.assertRaises(SearchValidationError) as raised:
             from travelbot.criteria import validate_criteria
@@ -388,6 +395,7 @@ class SourceRoutingTests(unittest.IsolatedAsyncioTestCase):
             UserSearchSettings(
                 date_start=DEFAULT_START,
                 date_end=DEFAULT_END,
+                source="google",
             ),
             NOW,
         )
@@ -434,7 +442,7 @@ class SourceRoutingTests(unittest.IsolatedAsyncioTestCase):
             store,
             clock=lambda: NOW,
         )
-        for key, source in (("line:U-a", "skyscanner"), ("line:U-b", None)):
+        for key, source in (("line:U-a", None), ("line:U-b", "google")):
             store.register_recipient(LINE_CHANNEL, key.split(":", 1)[1], NOW)
             store.save_user_search_settings(
                 key,
@@ -524,14 +532,14 @@ class WebSettingsSourceTests(unittest.IsolatedAsyncioTestCase):
         headers = self.bearer(token)
         initial = await self.client.get("/api/line-web/settings", headers=headers)
         self.assertEqual(initial.status_code, 200)
-        self.assertEqual(initial.json()["source"], "google")
+        self.assertEqual(initial.json()["source"], "skyscanner")
 
-        # Legacy PUT without source stores no override and resolves to google.
+        # Legacy PUT without source stores no override and resolves to default Skyscanner.
         legacy = await self.client.put(
             "/api/line-web/settings", headers=headers, json=self.body()
         )
         self.assertEqual(legacy.status_code, 200, legacy.text)
-        self.assertEqual(legacy.json()["source"], "google")
+        self.assertEqual(legacy.json()["source"], "skyscanner")
         self.assertIsNone(self.store.get_user_search_settings("line:U-user").source)
 
         selected = await self.client.put(
@@ -591,35 +599,35 @@ class WebSettingsSourceTests(unittest.IsolatedAsyncioTestCase):
             self.store.get_user_search_settings("line:U-user").source, "google"
         )
 
-    async def test_AC5_AC7_web_query_uses_selected_source_and_http_api_stays_google(self) -> None:
+    async def test_AC5_AC7_web_query_uses_selected_source_and_http_api_stays_default(self) -> None:
         token = await self.long_token()
         headers = self.bearer(token)
         response = await self.client.put(
             "/api/line-web/settings",
             headers=headers,
-            json=self.body(source="skyscanner"),
+            json=self.body(source="google"),
         )
         self.assertEqual(response.status_code, 200, response.text)
         query = await self.client.post("/api/line-web/query", headers=headers)
         self.assertEqual(query.status_code, 200, query.text)
         payload = query.json()
         self.assertEqual(payload["status"], "results")
-        self.assertEqual(payload["offers"][0]["source"], "Skyscanner")
-        self.assertEqual(len(self.scanner.plans), 1)
-        self.assertEqual(self.scanner.plans[0].source, "skyscanner")
-        self.assertEqual(self.google.plans, [])
+        self.assertEqual(payload["offers"][0]["source"], "Google Flights")
+        self.assertEqual(len(self.google.plans), 1)
+        self.assertEqual(self.google.plans[0].source, "google")
+        self.assertEqual(self.scanner.plans, [])
         self.assertEqual(self.store.search_count(NOW.date()), 1)
 
-        # HTTP API has no per-user setting and stays on Google Flights.
+        # HTTP API has no per-user setting and uses the system default
+        # Skyscanner; it does not share the explicit-Google user cache.
         api_response = await self.client.get(
             "/explore-flights-price",
             headers={"Authorization": f"Bearer {QUERY_TOKEN}"},
         )
         self.assertEqual(api_response.status_code, 200, api_response.text)
-        self.assertEqual(api_response.json()["offers"][0]["source"], "Google Flights")
-        self.assertEqual(len(self.google.plans), 1)
-        self.assertEqual(self.google.plans[0].source, "google")
+        self.assertEqual(api_response.json()["offers"][0]["source"], "Skyscanner")
         self.assertEqual(len(self.scanner.plans), 1)
+        self.assertEqual(self.scanner.plans[0].source, "skyscanner")
         self.assertEqual(self.store.search_count(NOW.date()), 2)
 
     async def test_AC5_two_users_keep_independent_sources(self) -> None:
@@ -634,7 +642,7 @@ class WebSettingsSourceTests(unittest.IsolatedAsyncioTestCase):
         put_b = await self.client.put(
             "/api/line-web/settings",
             headers=self.bearer(token_b),
-            json=self.body(destination="NRT"),
+            json=self.body(destination="NRT", source="google"),
         )
         self.assertEqual(put_b.status_code, 200)
         self.assertEqual(put_b.json()["source"], "google")
@@ -642,7 +650,9 @@ class WebSettingsSourceTests(unittest.IsolatedAsyncioTestCase):
             self.store.get_user_search_settings("line:U-a").source,
             "skyscanner",
         )
-        self.assertIsNone(self.store.get_user_search_settings("line:U-b").source)
+        self.assertEqual(
+            self.store.get_user_search_settings("line:U-b").source, "google"
+        )
 
 
 class SourceCopyTests(unittest.TestCase):

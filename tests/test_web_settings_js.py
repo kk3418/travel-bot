@@ -98,7 +98,7 @@ function settingsData(overrides) {
     date_end: "2026-12-31",
     airlines: ["BR", "CI", "CX", "IT", "JL", "JX"],
     max_stops: null,
-    source: "google",
+    source: "skyscanner",
     notify: { enabled: false, time: null, result_limit: 5 },
     today: "2026-12-23",
     date_bounds: { start_min: "2026-12-23" },
@@ -525,7 +525,7 @@ class WebSettingsJsTests(unittest.TestCase):
     date_end: "2030-01-01",
     airlines: ["BR", "CI", "CX", "IT", "JL", "JX", "ZZ"],
     max_stops: null,
-    source: "google",
+    source: "skyscanner",
     notify: { enabled: true, time: "10:30", result_limit: 5 },
   });
   const putCall = calls.find((call) => call.method === "PUT");
@@ -1764,7 +1764,7 @@ class WebSettingsJsTests(unittest.TestCase):
       json: async () => settingsData({
         source: savedBodies.length
           ? savedBodies[savedBodies.length - 1].source
-          : "google",
+          : "skyscanner",
       }),
     }),
     queryImpl: async () => ({
@@ -1793,10 +1793,10 @@ class WebSettingsJsTests(unittest.TestCase):
     }),
   }), { hash: "#token=short-token" });
   await env.fire();
-  assert.strictEqual(env.elements.source.value, "google");
+  assert.strictEqual(env.elements.source.value, "skyscanner");
 
   // Changing source is draft-only and blocks immediate query until applied.
-  env.elements.source.value = "skyscanner";
+  env.elements.source.value = "google";
   assert.strictEqual(calls.length, 2);
   env.elements.queryButton.click();
   await flush(10);
@@ -1807,8 +1807,8 @@ class WebSettingsJsTests(unittest.TestCase):
   env.elements.applySettingsButton.click();
   await flush(10);
   assert.strictEqual(savedBodies.length, 1);
-  assert.strictEqual(savedBodies[0].source, "skyscanner");
-  assert.strictEqual(env.elements.source.value, "skyscanner");
+  assert.strictEqual(savedBodies[0].source, "google");
+  assert.strictEqual(env.elements.source.value, "google");
   assert.strictEqual(env.elements.toastSuccess.textContent, "設定已套用。");
   env.runTimers();
 
@@ -1839,10 +1839,10 @@ class WebSettingsJsTests(unittest.TestCase):
   env.runTimers();
 
   // Revert restores the saved server source.
-  env.elements.source.value = "google";
+  env.elements.source.value = "skyscanner";
   env.elements.revertSettingsButton.click();
   await flush(10);
-  assert.strictEqual(env.elements.source.value, "skyscanner");
+  assert.strictEqual(env.elements.source.value, "google");
   console.log("OK");
 })().catch((error) => { console.error(error); process.exit(1); });
 """)

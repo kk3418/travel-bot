@@ -201,7 +201,7 @@ class SkyscannerBehaviorTests(unittest.IsolatedAsyncioTestCase):
         headers_a = {"Authorization": f"Bearer {token_a}"}
         initial = await self.client.get("/api/line-web/settings", headers=headers_a)
         self.assertEqual(initial.status_code, 200)
-        self.assertEqual(initial.json()["source"], "google")
+        self.assertEqual(initial.json()["source"], "skyscanner")
 
         selected = await self.client.put(
             "/api/line-web/settings",
@@ -273,10 +273,17 @@ class SkyscannerBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(invalid.json()["field"], "source")
         self.assertEqual(self.store.get_user_search_settings("line:U-a"), before)
 
-        # Second user keeps the default Google source; HTTP API also stays
-        # Google and has its own cache/quota event.
+        # Second user explicitly selects Google Flights; explicit choices
+        # remain Google while unset users/HTTP API default to Skyscanner.
         token_b = await self.long_token("line:U-b")
         headers_b = {"Authorization": f"Bearer {token_b}"}
+        put_b = await self.client.put(
+            "/api/line-web/settings",
+            headers=headers_b,
+            json=self.settings_body(destination="FUK", source="google"),
+        )
+        self.assertEqual(put_b.status_code, 200, put_b.text)
+        self.assertEqual(put_b.json()["source"], "google")
         query_b = await self.client.post("/api/line-web/query", headers=headers_b)
         self.assertEqual(query_b.status_code, 200, query_b.text)
         self.assertEqual(query_b.json()["offers"][0]["source"], "Google Flights")
@@ -284,22 +291,28 @@ class SkyscannerBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.google.plans[0].source, "google")
         self.assertEqual(self.store.search_count(NOW.date()), 2)
 
+        # HTTP API has no per-user setting and uses the system default
+        # Skyscanner; it shares the same criteria cache (quota unchanged).
         api_response = await self.client.get(
             "/explore-flights-price",
-            params={"destination": "NRT"},
+            params={
+                "destination": "FUK",
+                "date_start": DEPARTURE.isoformat(),
+                "date_end": RETURN.isoformat(),
+            },
             headers={"Authorization": f"Bearer {QUERY_TOKEN}"},
         )
         self.assertEqual(api_response.status_code, 200, api_response.text)
         self.assertEqual(
-            api_response.json()["offers"][0]["source"], "Google Flights"
+            api_response.json()["offers"][0]["source"], "Skyscanner"
         )
-        self.assertEqual(len(self.google.plans), 2)
-        self.assertEqual(self.store.search_count(NOW.date()), 3)
+        self.assertEqual(len(self.google.plans), 1)
+        self.assertEqual(self.store.search_count(NOW.date()), 2)
 
     async def test_AC6_legacy_v3_db_serves_and_migrates_source_over_real_http(self) -> None:
         # Reuse the temp database by writing a legacy-shaped current row and
         # reopening the store/app is covered by unit migration tests; here we
-        # verify HTTP GET resolves NULL stored source (legacy row) to "google".
+        # verify HTTP GET resolves NULL stored source (legacy row) to "skyscanner".
         self.store.save_user_search_settings(
             "line:U-legacy",
             UserSearchSettings(
@@ -316,7 +329,7 @@ class SkyscannerBehaviorTests(unittest.IsolatedAsyncioTestCase):
             headers={"Authorization": f"Bearer {token}"},
         )
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["source"], "google")
+        self.assertEqual(response.json()["source"], "skyscanner")
 
 
 if __name__ == "__main__":

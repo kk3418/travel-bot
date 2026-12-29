@@ -19,9 +19,10 @@
   const MAX_STOPS_VALUES = ["", "0", "1", "2"];
   const PUSH_RESULT_LIMIT_VALUES = ["5", "10", "15", "20", "25"];
   const DEFAULT_PUSH_RESULT_LIMIT = "5";
-  const SOURCES = ["google", "skyscanner"];
-  const DEFAULT_SOURCE = "google";
-  const DEFAULT_SOURCE_LABEL = "Google Flights";
+  const SOURCES = ["skyscanner", "google"];
+  const DEFAULT_SOURCE = "skyscanner";
+  const DEFAULT_SOURCE_LABEL = "Skyscanner";
+  const OFFER_SOURCE_FALLBACK_LABEL = "Google Flights";
   const CODESHARE_COMPACT_TAG_TEXT = "承攬";
   const AIRLINE_TAG_SEPARATOR = "：";
 
@@ -37,7 +38,7 @@
 
   function offerSourceLabel(value) {
     if (typeof value === "string" && value.trim()) return value.trim();
-    return DEFAULT_SOURCE_LABEL;
+    return OFFER_SOURCE_FALLBACK_LABEL;
   }
 
   function transferTagText(stops) {
@@ -400,6 +401,7 @@
     SOURCES,
     DEFAULT_SOURCE,
     DEFAULT_SOURCE_LABEL,
+    OFFER_SOURCE_FALLBACK_LABEL,
     normalizeSource,
     isValidSource,
     offerSourceLabel,

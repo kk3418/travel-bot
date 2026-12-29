@@ -32,6 +32,7 @@ from travelbot.codes import (
 )
 from travelbot.sources import (
     DEFAULT_SOURCE,
+    OFFER_SOURCE_FALLBACK_LABEL,
     SOURCE_LABELS,
     SUPPORTED_SOURCES,
     normalize_source,
@@ -132,6 +133,8 @@ assert.strictEqual(L.DEFAULT_SOURCE, expected.defaultSource,
   "default source mirror");
 assert.strictEqual(L.DEFAULT_SOURCE_LABEL, expected.defaultSourceLabel,
   "default source label mirror");
+assert.strictEqual(L.OFFER_SOURCE_FALLBACK_LABEL, expected.offerSourceFallbackLabel,
+  "offer source fallback label mirror");
 for (const [sample, normalized] of Object.entries(expected.sourceNormalization)) {
   assert.strictEqual(L.normalizeSource(sample), normalized,
     `normalizeSource(${JSON.stringify(sample)})`);
@@ -192,6 +195,7 @@ class WebContractTests(unittest.TestCase):
             "sources": list(SUPPORTED_SOURCES),
             "defaultSource": DEFAULT_SOURCE,
             "defaultSourceLabel": SOURCE_LABELS[DEFAULT_SOURCE],
+            "offerSourceFallbackLabel": OFFER_SOURCE_FALLBACK_LABEL,
             "sourceNormalization": {
                 sample: (
                     normalize_source(sample)
@@ -212,8 +216,8 @@ class WebContractTests(unittest.TestCase):
                 "Google Flights": "Google Flights",
                 "Skyscanner": "Skyscanner",
                 "  Skyscanner  ": "Skyscanner",
-                "": SOURCE_LABELS[DEFAULT_SOURCE],
-                "   ": SOURCE_LABELS[DEFAULT_SOURCE],
+                "": OFFER_SOURCE_FALLBACK_LABEL,
+                "   ": OFFER_SOURCE_FALLBACK_LABEL,
             },
         }
         script = (

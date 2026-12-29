@@ -389,8 +389,8 @@ assert.strictEqual(
   ),
   true
 );
-assert.deepStrictEqual(Array.from(L.SOURCES), ["google", "skyscanner"]);
-assert.strictEqual(L.DEFAULT_SOURCE, "google");
+assert.deepStrictEqual(Array.from(L.SOURCES), ["skyscanner", "google"]);
+assert.strictEqual(L.DEFAULT_SOURCE, "skyscanner");
 assert.strictEqual(L.normalizeSource(" Skyscanner "), "skyscanner");
 assert.strictEqual(L.normalizeSource("GOOGLE"), "google");
 assert.strictEqual(L.normalizeSource("kiwi"), "");
@@ -400,7 +400,7 @@ assert.strictEqual(L.isValidSource(""), false);
 assert.strictEqual(L.offerSourceLabel("Skyscanner"), "Skyscanner");
 assert.strictEqual(L.offerSourceLabel("  "), "Google Flights");
 assert.strictEqual(L.offerSourceLabel(null), "Google Flights");
-assert.strictEqual(L.normalizeDraft({ destination: "FUK" }, airports).source, "google");
+assert.strictEqual(L.normalizeDraft({ destination: "FUK" }, airports).source, "skyscanner");
 assert.strictEqual(
   L.normalizeDraft({ destination: "FUK", source: " SKYSCANNER " }, airports).source,
   "skyscanner"
@@ -451,7 +451,10 @@ console.log("OK");
         self.assertIn("僅限特定航空", html)
         self.assertIn("機票來源", html)
         self.assertIn('<option value="google">Google Flights</option>', html)
-        self.assertIn('<option value="skyscanner">Skyscanner</option>', html)
+        self.assertIn('<option value="skyscanner" selected>Skyscanner</option>', html)
+        self.assertLess(
+            html.index('<option value="skyscanner"'), html.index('<option value="google"')
+        )
         search_start = html.index(
             '<section class="card" aria-labelledby="search-heading">'
         )

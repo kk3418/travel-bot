@@ -12,12 +12,13 @@ from typing import Literal
 SOURCE_GOOGLE = "google"
 SOURCE_SKYSCANNER = "skyscanner"
 Source = Literal["google", "skyscanner"]
-DEFAULT_SOURCE = SOURCE_GOOGLE
-SUPPORTED_SOURCES: tuple[str, ...] = (SOURCE_GOOGLE, SOURCE_SKYSCANNER)
+DEFAULT_SOURCE: Source = SOURCE_SKYSCANNER
+SUPPORTED_SOURCES: tuple[str, ...] = (SOURCE_SKYSCANNER, SOURCE_GOOGLE)
 SOURCE_LABELS: dict[str, str] = {
     SOURCE_GOOGLE: "Google Flights",
     SOURCE_SKYSCANNER: "Skyscanner",
 }
+OFFER_SOURCE_FALLBACK_LABEL = "Google Flights"
 SOURCE_ERROR = "機票來源需為 Google Flights 或 Skyscanner。"
 
 
@@ -32,9 +33,9 @@ def normalize_source(value: object) -> str:
 
 
 def offer_source_label(value: object) -> str:
-    """Return display copy for an offer's source, with Google fallback."""
+    """Return display copy for an offer's source, with legacy fallback."""
     if isinstance(value, str):
         stripped = value.strip()
         if stripped:
             return stripped
-    return SOURCE_LABELS[DEFAULT_SOURCE]
+    return OFFER_SOURCE_FALLBACK_LABEL
