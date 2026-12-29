@@ -1016,7 +1016,7 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    async def test_AC_A13_http_push_sends_each_page_as_separate_send_message(
+    async def test_AC1_AC_A13_http_push_sends_each_page_with_fresh_settings_button(
         self,
     ) -> None:
         sent: list[tuple[str, dict]] = []
@@ -1025,8 +1025,20 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
             sent.append((request.url.path, json.loads(request.content)))
             return httpx.Response(200, json={"ok": True, "result": True})
 
+        urls: list[str] = []
+
+        def factory(chat_id: str) -> str:
+            url = (
+                "https://line-settings.example.test/line/settings"
+                f"#token={chat_id}-{len(urls) + 1}"
+            )
+            urls.append(url)
+            return url
+
         client = HttpTelegramClient(
-            "test-token", transport=httpx.MockTransport(handler)
+            "test-token",
+            transport=httpx.MockTransport(handler),
+            settings_url_factory=factory,
         )
         offers = make_offers(12)
         messages = compose_telegram(make_outcome(offers))
@@ -1036,12 +1048,24 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
         self.assertEqual(len(sent), 3)
+        self.assertEqual(len(urls), 3)
+        self.assertEqual(len(set(urls)), 3)
         expected_payloads = message_payloads(messages)
-        for (path, payload), expected in zip(sent, expected_payloads):
+        for (path, payload), expected, url in zip(sent, expected_payloads, urls):
             self.assertEqual(path, "/bottest-token/sendMessage")
-            self.assertEqual(payload, {"chat_id": "123", **expected})
+            self.assertEqual(
+                payload,
+                {
+                    "chat_id": "123",
+                    **expected,
+                    "reply_markup": {
+                        "inline_keyboard": [
+                            [{"text": "開啟設定", "url": url}]
+                        ]
+                    },
+                },
+            )
             self.assertEqual(payload["parse_mode"], "HTML")
-            self.assertNotIn("reply_markup", payload)
             self.assertLessEqual(
                 len(payload["text"]), TELEGRAM_MAX_TEXT_CHARS
             )
@@ -1051,6 +1075,125 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
                 for _, payload in sent
             ),
             12,
+        )
+
+    async def test_AC1_every_message_kind_gets_a_fresh_settings_button(self) -> None:
+        sent: list[tuple[str, dict]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append((request.url.path, json.loads(request.content)))
+            return httpx.Response(200, json={"ok": True, "result": True})
+
+        urls: list[str] = []
+
+        def factory(chat_id: str) -> str:
+            url = (
+                "https://line-settings.example.test/line/settings"
+                f"#token={chat_id}-{len(urls) + 1}"
+            )
+            urls.append(url)
+            return url
+
+        client = HttpTelegramClient(
+            "test-token",
+            transport=httpx.MockTransport(handler),
+            settings_url_factory=factory,
+        )
+        messages = (
+            StatusMessage("查詢中"),
+            StatusMessage("查詢暫時無法完成，請稍後再試。"),
+            *compose_telegram(make_outcome(make_offers(12))),
+        )
+        try:
+            await client.push("123", messages)
+            await client.reply(
+                ReplyTarget("777", channel=TELEGRAM_CHANNEL),
+                (StatusMessage("歡迎使用機票提醒 bot！"),),
+            )
+        finally:
+            await client.close()
+        self.assertEqual(len(sent), 6)
+        self.assertEqual(len(urls), 6)
+        self.assertEqual(len(set(urls)), 6)
+        payloads = [payload for _, payload in sent]
+        self.assertEqual(
+            [payload["chat_id"] for payload in payloads],
+            ["123", "123", "123", "123", "123", "777"],
+        )
+        for url, payload in zip(urls, payloads):
+            self.assertEqual(
+                payload["reply_markup"],
+                {"inline_keyboard": [[{"text": "開啟設定", "url": url}]]},
+            )
+        self.assertTrue(urls[-1].endswith("#token=777-6"))
+        self.assertTrue(all(urls[index].endswith(f"#token=123-{index + 1}") for index in range(5)))
+
+    async def test_AC3_send_fails_closed_without_settings_url_factory(self) -> None:
+        requests: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request.url.path)
+            return httpx.Response(200, json={"ok": True, "result": True})
+
+        client = HttpTelegramClient(
+            "test-token", transport=httpx.MockTransport(handler)
+        )
+        try:
+            for call in (
+                lambda: client.push("123", (StatusMessage("測試"),)),
+                lambda: client.reply(
+                    ReplyTarget("123", channel=TELEGRAM_CHANNEL),
+                    (StatusMessage("測試"),),
+                ),
+            ):
+                with self.subTest(call=call):
+                    with self.assertRaises(TelegramApiError):
+                        await call()
+            # Control calls do not require the settings URL factory.
+            await client.answer_callback_query("cb-1")
+        finally:
+            await client.close()
+        self.assertEqual(requests, ["/bottest-token/answerCallbackQuery"])
+
+    def test_AC1_message_payloads_factory_attaches_buttons_per_message(self) -> None:
+        urls = iter(
+            (
+                "https://example.test/line/settings#token=first",
+                "https://example.test/line/settings#token=second",
+            )
+        )
+        payloads = message_payloads(
+            (
+                StatusMessage("狀態", reply_markup={"force_reply": True}),
+                CarouselMessage(offers=(make_offer(),)),
+            ),
+            settings_url_factory=lambda: next(urls),
+        )
+        self.assertEqual(
+            payloads[0]["reply_markup"],
+            {
+                "inline_keyboard": [
+                    [
+                        {
+                            "text": "開啟設定",
+                            "url": "https://example.test/line/settings#token=first",
+                        }
+                    ]
+                ]
+            },
+        )
+        self.assertEqual(
+            payloads[1]["reply_markup"],
+            {
+                "inline_keyboard": [
+                    [
+                        {
+                            "text": "開啟設定",
+                            "url": "https://example.test/line/settings#token=second",
+                        }
+                    ]
+                ]
+            },
         )
 
     async def test_AC1_set_my_commands_error_raises_transport_error(self) -> None:
@@ -1118,12 +1261,17 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_push_sends_send_message_payload(self) -> None:
         sent: list[tuple[str, dict]] = []
+        url = "https://line-settings.example.test/line/settings#token=123-1"
 
         def handler(request: httpx.Request) -> httpx.Response:
             sent.append((request.url.path, json.loads(request.content)))
             return httpx.Response(200, json={"ok": True})
 
-        client = HttpTelegramClient("test-token", transport=httpx.MockTransport(handler))
+        client = HttpTelegramClient(
+            "test-token",
+            transport=httpx.MockTransport(handler),
+            settings_url_factory=lambda chat_id: url,
+        )
         try:
             await client.push(
                 "123",
@@ -1144,7 +1292,11 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
                     {
                         "chat_id": "123",
                         "text": "請回覆新的目的地",
-                        "reply_markup": {"force_reply": True},
+                        "reply_markup": {
+                            "inline_keyboard": [
+                                [{"text": "開啟設定", "url": url}]
+                            ]
+                        },
                     },
                 )
             ],
@@ -1758,6 +1910,7 @@ class TelegramStartupTests(unittest.IsolatedAsyncioTestCase):
                     transport=None,
                     store=store,
                     start_scheduler=False,
+                    provision_line_menu=False,
                 )
                 async with app.router.lifespan_context(app):
                     async with httpx.AsyncClient(
@@ -1769,6 +1922,96 @@ class TelegramStartupTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json()["telegram_bot"], "unconfigured")
         finally:
+            store.close()
+            temp_dir.cleanup()
+
+    async def test_AC4_wired_welcome_button_mints_token_at_send_time(
+        self,
+    ) -> None:
+        temp_dir = tempfile.TemporaryDirectory()
+        settings = make_settings(Path(temp_dir.name), telegram_bot_token="")
+        store = NotificationStore(":memory:")
+        sent: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(json.loads(request.content))
+            return httpx.Response(200, json={"ok": True, "result": True})
+
+        app = create_app(
+            settings,
+            provider=FakeFlightProvider(),
+            transport=None,
+            store=store,
+            start_scheduler=False,
+            provision_line_menu=False,
+            clock=lambda: NOW,
+        )
+        service = app.state.service
+        telegram = service.transport[TELEGRAM_CHANNEL]
+        assert isinstance(telegram, HttpTelegramClient)
+        try:
+            with store._lock:
+                before = int(
+                    store._connection.execute(
+                        "SELECT COUNT(*) FROM line_web_short_tokens"
+                    ).fetchone()[0]
+                )
+            self.assertEqual(before, 0)
+
+            original_client = telegram._client
+            telegram.bot_token = "123:test-token"
+            telegram._client = httpx.AsyncClient(
+                base_url="https://api.telegram.org/bot123:test-token/",
+                transport=httpx.MockTransport(handler),
+            )
+            await original_client.aclose()
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test",
+            ) as client:
+                await service.handle_inbound(
+                    InboundEvent(
+                        recipient=Recipient(TELEGRAM_CHANNEL, "456"),
+                        target=ReplyTarget("456", channel=TELEGRAM_CHANNEL),
+                        kind="welcome",
+                    )
+                )
+                self.assertEqual(len(sent), 1)
+                payload = sent[0]
+                self.assertEqual(payload["chat_id"], "456")
+                markup = payload["reply_markup"]
+                self.assertEqual(
+                    list(markup),
+                    ["inline_keyboard"],
+                )
+                button = markup["inline_keyboard"][0][0]
+                self.assertEqual(button["text"], "開啟設定")
+                self.assertTrue(
+                    button["url"].startswith(
+                        "https://line-settings.example.test/line/settings#token="
+                    )
+                )
+                with store._lock:
+                    after = int(
+                        store._connection.execute(
+                            "SELECT COUNT(*) FROM line_web_short_tokens"
+                        ).fetchone()[0]
+                    )
+                self.assertEqual(after, 1)
+                short_token = button["url"].split("#token=", 1)[1]
+                exchanged = await client.post(
+                    "/api/line-web/token/exchange",
+                    json={"token": short_token},
+                )
+                self.assertEqual(exchanged.status_code, 200)
+                long_token = exchanged.json()["token"]
+                loaded = await client.get(
+                    "/api/line-web/settings",
+                    headers={"Authorization": f"Bearer {long_token}"},
+                )
+                self.assertEqual(loaded.status_code, 200)
+        finally:
+            await service.transport.close()
             store.close()
             temp_dir.cleanup()
 

@@ -4,7 +4,7 @@ import asyncio
 import html
 import logging
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 import httpx
 
@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 # Telegram Bot API limits.
 TELEGRAM_MAX_TEXT_CHARS = 4096
+TELEGRAM_SETTINGS_BUTTON_TEXT = "開啟設定"
 # Derived from the shared composition cap (see bot.compose); Telegram
 # renders at most 5 messages of at most 5 offers each (25 offers total).
 TELEGRAM_MAX_OFFERS = TELEGRAM_OFFERS_PER_MESSAGE * TELEGRAM_MAX_MESSAGES
@@ -134,16 +135,36 @@ def _fit_text(text: str) -> str:
     return text[: TELEGRAM_MAX_TEXT_CHARS]
 
 
-def message_payloads(messages: tuple[Message, ...]) -> list[dict[str, object]]:
+def message_payloads(
+    messages: tuple[Message, ...],
+    *,
+    settings_url_factory: Callable[[], str] | None = None,
+) -> list[dict[str, object]]:
     """Render neutral messages to Telegram sendMessage payloads.
 
     Telegram sends one message per call, so each neutral message maps to its
     own payload (no 5-message batch like LINE). Carousel HTML is composed to
-    fit and is never truncated mid-markup.
+    fit and is never truncated mid-markup. When ``settings_url_factory`` is
+    supplied, each message gets a freshly minted inline URL button; the
+    neutral renderer without a factory keeps its original payload shape.
     """
     if not messages:
         raise TelegramApiError("At least one Telegram message is required.")
-    return [_message_payload(message) for message in messages]
+    payloads = [_message_payload(message) for message in messages]
+    if settings_url_factory is not None:
+        for payload in payloads:
+            payload["reply_markup"] = _settings_reply_markup(
+                settings_url_factory()
+            )
+    return payloads
+
+
+def _settings_reply_markup(url: str) -> dict[str, object]:
+    return {
+        "inline_keyboard": [
+            [{"text": TELEGRAM_SETTINGS_BUTTON_TEXT, "url": url}]
+        ]
+    }
 
 
 # --- Composition (applying Telegram limits to a search outcome) ---
@@ -210,8 +231,11 @@ class HttpTelegramClient:
         self,
         bot_token: str,
         transport: httpx.AsyncBaseTransport | None = None,
+        *,
+        settings_url_factory: Callable[[str], str] | None = None,
     ) -> None:
         self.bot_token = bot_token.strip()
+        self._settings_url_factory = settings_url_factory
         self._client = httpx.AsyncClient(
             base_url=f"https://api.telegram.org/bot{self.bot_token}/",
             timeout=httpx.Timeout(10.0),
@@ -271,7 +295,19 @@ class HttpTelegramClient:
         )
 
     async def _send(self, chat_id: str, messages: tuple[Message, ...]) -> None:
-        for payload in message_payloads(messages):
+        if not chat_id:
+            raise TelegramApiError(
+                "Telegram recipient chat id is required for settings links."
+            )
+        if self._settings_url_factory is None:
+            raise TelegramApiError(
+                "Telegram settings URL factory is not configured."
+            )
+        payloads = message_payloads(
+            messages,
+            settings_url_factory=lambda: self._settings_url_factory(chat_id),
+        )
+        for payload in payloads:
             await self._post("sendMessage", {"chat_id": chat_id, **payload})
 
     def _safe_error(self, error: httpx.HTTPError) -> str:

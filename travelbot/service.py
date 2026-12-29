@@ -488,14 +488,6 @@ class TravelBotService:
         except TransportError:
             logger.warning("Help reply failed.", exc_info=True)
 
-    @staticmethod
-    def _telegram_settings_markup(url: str) -> dict[str, object]:
-        return {
-            "inline_keyboard": [
-                [{"text": "開啟設定", "url": url}]
-            ]
-        }
-
     def _telegram_transport(self) -> object | None:
         if TELEGRAM_CHANNEL not in self.transport:
             return None
@@ -538,25 +530,7 @@ class TravelBotService:
             destination=criteria.destination,
         )
         try:
-            if channel == TELEGRAM_CHANNEL:
-                user_id = (
-                    recipient.user_id
-                    if recipient is not None
-                    else target.user_id or target.key
-                )
-                await self.transport.reply(
-                    target,
-                    (
-                        StatusMessage(
-                            message,
-                            reply_markup=self._telegram_settings_markup(
-                                self.telegram_settings_url(user_id)
-                            ),
-                        ),
-                    ),
-                )
-            else:
-                await self.transport.reply(target, (StatusMessage(message),))
+            await self.transport.reply(target, (StatusMessage(message),))
         except TransportError:
             logger.warning("Follow welcome reply failed.", exc_info=True)
 

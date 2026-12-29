@@ -4,8 +4,10 @@ import json
 import tempfile
 import unittest
 import asyncio
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from unittest import mock
 
 import httpx
 
@@ -29,6 +31,7 @@ from travelbot.api import _handle_event, create_app
 from travelbot.config import load_settings
 from travelbot.google_flights_provider import GoogleFlightsProvider
 from travelbot.bot.commands import RESULT_USAGE_MESSAGE
+from travelbot.bot.line import HttpLineClient, LineApiError
 from travelbot.bot.message import CarouselMessage, StatusMessage
 from travelbot.models import UserSearchSettings
 from travelbot.provider import RoutingFlightProvider, UnconfiguredFlightProvider
@@ -939,6 +942,120 @@ class WebhookApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(provider.cancelled.is_set())
         self.assertEqual(app.state.service._background_tasks, set())
         self.assertEqual(line.push_requests, [])
+
+
+class LineRichMenuStartupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_AC7_provisioning_failure_logs_warning_and_health_ok(
+        self,
+    ) -> None:
+        temp_dir = tempfile.TemporaryDirectory()
+        settings = make_settings(
+            Path(temp_dir.name), telegram_bot_token=""
+        )
+        store = NotificationStore(":memory:")
+        started = asyncio.Event()
+
+        async def fail(self) -> str:
+            started.set()
+            raise LineApiError("rich menu provisioning failed")
+
+        try:
+            with mock.patch.object(
+                HttpLineClient, "ensure_default_rich_menu", new=fail
+            ):
+                app = create_app(
+                    settings,
+                    provider=FakeFlightProvider(),
+                    transport=None,
+                    store=store,
+                    start_scheduler=False,
+                    provision_line_menu=True,
+                )
+                with self.assertLogs("travelbot.api", level="WARNING") as logs:
+                    async with app.router.lifespan_context(app):
+                        await asyncio.wait_for(started.wait(), timeout=1)
+                        await asyncio.sleep(0)
+                        async with httpx.AsyncClient(
+                            transport=httpx.ASGITransport(app=app),
+                            base_url="http://test",
+                        ) as client:
+                            response = await client.get("/health")
+                        self.assertEqual(response.status_code, 200)
+            self.assertTrue(
+                any(
+                    "Could not provision LINE rich menu." in line
+                    for line in logs.output
+                )
+            )
+        finally:
+            store.close()
+            temp_dir.cleanup()
+
+    async def test_AC5_provisioning_runs_on_startup_and_can_be_disabled(
+        self,
+    ) -> None:
+        temp_dir = tempfile.TemporaryDirectory()
+        root = Path(temp_dir.name)
+        try:
+            for enabled in (True, False):
+                with self.subTest(enabled=enabled):
+                    settings = make_settings(
+                        root / str(enabled), telegram_bot_token=""
+                    )
+                    settings.state_path.parent.mkdir(parents=True, exist_ok=True)
+                    called = asyncio.Event()
+
+                    async def fake(self) -> str:
+                        called.set()
+                        return "richmenu-ready"
+
+                    with mock.patch.object(
+                        HttpLineClient, "ensure_default_rich_menu", new=fake
+                    ):
+                        app = create_app(
+                            settings,
+                            provider=FakeFlightProvider(),
+                            transport=None,
+                            start_scheduler=False,
+                            provision_line_menu=enabled,
+                        )
+                        async with app.router.lifespan_context(app):
+                            if enabled:
+                                await asyncio.wait_for(
+                                    called.wait(), timeout=1
+                                )
+                            else:
+                                await asyncio.sleep(0)
+                                self.assertFalse(called.is_set())
+            # Blank LINE token skips provisioning even when enabled.
+            settings = replace(
+                make_settings(root / "blank", telegram_bot_token=""),
+                line_channel_access_token="",
+            )
+            settings.state_path.parent.mkdir(parents=True, exist_ok=True)
+            called = asyncio.Event()
+
+            async def unexpected(self) -> str:
+                called.set()
+                return "should-not-run"
+
+            with mock.patch.object(
+                HttpLineClient,
+                "ensure_default_rich_menu",
+                new=unexpected,
+            ):
+                app = create_app(
+                    settings,
+                    provider=FakeFlightProvider(),
+                    transport=None,
+                    start_scheduler=False,
+                    provision_line_menu=True,
+                )
+                async with app.router.lifespan_context(app):
+                    await asyncio.sleep(0)
+                    self.assertFalse(called.is_set())
+        finally:
+            temp_dir.cleanup()
 
 
 if __name__ == "__main__":

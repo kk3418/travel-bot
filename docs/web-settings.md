@@ -1,6 +1,6 @@
 # 設定網頁與 API（LINE＋Telegram 共用）
 
-LINE 與 Telegram 使用者都透過同一個單頁設定網頁 `GET /line/settings` 編輯個人設定。LINE 由每則 bot 訊息 quick reply 的「設定」按鈕（桌面版輸入 `/help` 取得 Flex 按鈕）開啟；Telegram 由 `/start` 的 inline URL 按鈕開啟（見 `telegram.md`）。網頁與 `/api/line-web/*` 同時服務 `line:<userId>` 與 `telegram:<chat id>`。
+LINE 與 Telegram 使用者都透過同一個單頁設定網頁 `GET /line/settings` 編輯個人設定。LINE 由每則 bot 訊息 quick reply 的「設定」按鈕、常駐底部 rich menu 的「設定」（送 `/help` 後由 bot 回覆「開啟設定」按鈕；桌面版直接輸入 `/help` 取得 Flex 按鈕）開啟；Telegram 由每則 bot 訊息（含 welcome、`/result` ACK／結果／狀態、每日推播）的 inline URL 按鈕「開啟設定」開啟（見 `telegram.md`）。網頁與 `/api/line-web/*` 同時服務 `line:<userId>` 與 `telegram:<chat id>`。
 
 ## 頁面與靜態資源
 
@@ -13,9 +13,9 @@ LINE 與 Telegram 使用者都透過同一個單頁設定網頁 `GET /line/setti
 
 ## 認證流程（短效 token → 長效 token）
 
-1. LINE「設定」／`/help` Flex 按鈕與 Telegram `/start` inline 按鈕的 URI 為 `{PUBLIC_BASE_URL}/line/settings#token=<short_token>`。短效 token 為隨機不透明字串，綁定 `line:<userId>` 或 `telegram:<chat id>`，效期 **10 分鐘**、**一次性**；每則訊息的按鈕各自簽發新 token。
+1. LINE quick reply「設定」、`/help` Flex「開啟設定」按鈕、常駐 rich menu「設定」→ `/help` 後的 Flex「開啟設定」按鈕，與 Telegram 每則 bot 訊息的 inline「開啟設定」按鈕，其 URI 皆為 `{PUBLIC_BASE_URL}/line/settings#token=<short_token>`。短效 token 為隨機不透明字串，綁定 `line:<userId>` 或 `telegram:<chat id>`，效期 **10 分鐘**、**一次性**；token 是在**訊息送出／回覆產生當下**簽發（不是使用者按下按鈕時），每則訊息／每次 `/help` 回覆各自簽發新 token；之後按下按鈕只會開啟已存在的 token URL 並換發長效 token。
 2. 頁面開啟時由 JS 讀取 URL fragment 並 `POST /api/line-web/token/exchange`（JSON body `{"token":"<short>"}`），成功取得 **7 天（168 小時）**有效、可重複使用的長效 token（絕對效期、不因使用延長；每次換發新增一顆，不撤銷其他有效長效 token）；頁面立即以 `history.replaceState` 清除 fragment，之後以 `Authorization: Bearer <long_token>` 呼叫設定 API。
-3. 長效 token 存於瀏覽器 `localStorage`（不可用時 fallback 記憶體），重新整理沿用；若短效 token 已過期／已使用且沒有有效長效 token，頁面顯示頻道中立錯誤（引導回聊天室點最新訊息的設定按鈕）。
+3. 長效 token 存於瀏覽器 `localStorage`（不可用時 fallback 記憶體），重新整理沿用；若短效 token 已過期／已使用且沒有有效長效 token，頁面顯示頻道中立錯誤（引導回聊天室點任一近期 bot 訊息的「設定」／「開啟設定」按鈕，或 LINE 底部 rich menu「設定」→「開啟設定」重新取得連結）。
 4. 短效／長效 token 只存 SHA-256 雜湊於 SQLite（`line_web_short_tokens`／`line_web_long_tokens`，欄位見 `configuration.md`）；長效 token 服務重啟後仍有效。短效 token 重複使用、過期、偽造或跨使用者（owner 只由 token 推導，不接受 client 指定 `userId`）皆拒絕；使用者 A 的長效 token 只能讀寫 A 自己的設定，LINE 與 Telegram 同 raw id 也不碰撞。
 5. 長效 token 驗證以 `min(expires_at, created_at + 7 天)` 為上限；LINE 與 Telegram 相同規則。
 6. 除靜態頁面資源與換發 API 外，所有 `/api/line-web/*` API 都需要有效長效 token；未帶／無效／過期／使用 `HTTP_QUERY_TOKEN` 或 short token 一律 401 `{"error":"unauthorized"}`。`/explore-flights-price` 只接受 `HTTP_QUERY_TOKEN`，與本體系完全分離。
@@ -54,5 +54,5 @@ LINE 與 Telegram 使用者都透過同一個單頁設定網頁 `GET /line/setti
 - **必填 `PUBLIC_BASE_URL`**：合法 `https://` 根網址（不可含 path／query／fragment，尾端斜線正規化移除）；缺少或非法時啟動失敗。修改 `.env` 後重啟服務。
 - 設定網頁由單一 FastAPI 服務直接提供，經公開 HTTPS 入口（例如 ngrok）在聊天 in-app browser 開啟；不需新增服務或依賴。
 - 前端所有 `fetch` 皆附 `ngrok-skip-browser-warning: 1` header，避免 ngrok 免費方案把 API 回應換成警告 HTML；頁面資源已內嵌，不被警告頁攔截。首次以瀏覽器開啟 ngrok 免費網域會看到一次警告頁（`ERR_NGROK_6024`，每瀏覽器／網域約 7 天一次），按 **Visit Site** 即可；此為 ngrok 免費方案限制。
-- 短效 token 在聊天訊息按鈕網址 fragment 中，10 分鐘後失效；請勿轉分享設定連結。長效 token 存該瀏覽器 `localStorage`，最長至簽發後 7 天；無登出／撤銷 UI，清除瀏覽器儲存或等過期即可。
+- 短效 token 在聊天訊息按鈕網址 fragment 中，自訊息送出／回覆產生起 10 分鐘後失效；請勿轉分享設定連結。長效 token 存該瀏覽器 `localStorage`，最長至簽發後 7 天；無登出／撤銷 UI，清除瀏覽器儲存或等過期即可。長效 token 過期後，LINE 可由任一則近期訊息的 quick reply「設定」或底部 rich menu「設定」→「開啟設定」、Telegram 可由任一則近期訊息的 inline「開啟設定」按鈕重新換發；常駐按鈕與平台限制見 `line.md`、`telegram.md`、`known-limitations.md`。
 - 原生 `<input type="date">` 的行動裝置外觀與推播時間鍵盤為平台行為，需真手機確認（見 `known-limitations.md`）。

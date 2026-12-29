@@ -27,6 +27,12 @@ from .message import (
     Message,
     StatusMessage,
 )
+from .rich_menu import (
+    RICH_MENU_NAME,
+    RichMenuAssetError,
+    build_rich_menu_payload,
+    load_rich_menu_image,
+)
 from .texts import transfer_tag_text
 
 logger = logging.getLogger(__name__)
@@ -125,6 +131,131 @@ class HttpLineClient:
             "/v2/bot/message/push",
             {"to": user, "messages": objects},
         )
+
+    async def ensure_default_rich_menu(self) -> str:
+        """Ensure the bundled two-button rich menu exists and is the default.
+
+        Lists rich menus by name for idempotency. A missing menu is created,
+        its PNG image uploaded to the data API host, then set as the default
+        for all users. If upload or set-default fails for a newly created
+        menu, best-effort DELETE prevents leaving an orphan; an existing
+        same-name menu is never deleted.
+        """
+        if not self.channel_access_token:
+            raise LineApiError("LINE_CHANNEL_ACCESS_TOKEN is not configured.")
+        try:
+            image = load_rich_menu_image()
+        except RichMenuAssetError as error:
+            raise LineApiError(str(error)) from error
+
+        listed = await self._request_json("GET", "/v2/bot/richmenu/list")
+        richmenus = listed.get("richmenus")
+        if not isinstance(richmenus, list):
+            raise LineApiError("LINE rich menu list response is invalid.")
+        existing_id: str | None = None
+        for item in richmenus:
+            if not isinstance(item, dict):
+                continue
+            if item.get("name") != RICH_MENU_NAME:
+                continue
+            candidate = item.get("richMenuId")
+            if isinstance(candidate, str) and candidate:
+                existing_id = candidate
+                break
+        if existing_id is not None:
+            await self._request_raw(
+                "POST", f"/v2/bot/user/all/richmenu/{existing_id}"
+            )
+            return existing_id
+
+        created = await self._request_json(
+            "POST",
+            "/v2/bot/richmenu",
+            json_body=build_rich_menu_payload(),
+            content_type="application/json",
+        )
+        rich_menu_id = created.get("richMenuId")
+        if not isinstance(rich_menu_id, str) or not rich_menu_id:
+            raise LineApiError(
+                "LINE create rich menu response is missing richMenuId."
+            )
+        try:
+            await self._request_raw(
+                "POST",
+                f"https://api-data.line.me/v2/bot/richmenu/{rich_menu_id}/content",
+                content=image,
+                content_type="image/png",
+            )
+            await self._request_raw(
+                "POST", f"/v2/bot/user/all/richmenu/{rich_menu_id}"
+            )
+        except Exception:
+            await self._delete_rich_menu_quietly(rich_menu_id)
+            raise
+        return rich_menu_id
+
+    async def _delete_rich_menu_quietly(self, rich_menu_id: str) -> None:
+        try:
+            await self._request_raw(
+                "DELETE", f"/v2/bot/richmenu/{rich_menu_id}"
+            )
+        except Exception:
+            logger.warning(
+                "Could not delete orphan LINE rich menu %s.",
+                rich_menu_id,
+                exc_info=True,
+            )
+
+    async def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: object | None = None,
+        content_type: str | None = None,
+    ) -> dict[str, object]:
+        response = await self._request_raw(
+            method,
+            path,
+            json_body=json_body,
+            content_type=content_type,
+        )
+        try:
+            data = response.json()
+        except ValueError as error:
+            raise LineApiError("LINE API returned invalid JSON.") from error
+        if not isinstance(data, dict):
+            raise LineApiError("LINE API returned an invalid JSON object.")
+        return data
+
+    async def _request_raw(
+        self,
+        method: str,
+        url: str,
+        *,
+        json_body: object | None = None,
+        content: bytes | None = None,
+        content_type: str | None = None,
+    ) -> httpx.Response:
+        if not self.channel_access_token:
+            raise LineApiError("LINE_CHANNEL_ACCESS_TOKEN is not configured.")
+        headers = {
+            "Authorization": f"Bearer {self.channel_access_token}",
+        }
+        if content_type is not None:
+            headers["Content-Type"] = content_type
+        try:
+            response = await self._client.request(
+                method,
+                url,
+                headers=headers,
+                json=json_body,
+                content=content,
+            )
+            response.raise_for_status()
+        except httpx.HTTPError as error:
+            raise LineApiError(f"LINE API request failed: {error}") from error
+        return response
 
     async def _post(self, path: str, payload: dict[str, object]) -> None:
         if not self.channel_access_token:
