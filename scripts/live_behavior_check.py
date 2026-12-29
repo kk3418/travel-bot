@@ -331,7 +331,9 @@ async def run_immediate_live() -> bool:
     ]
     assert delivered, "immediate query did not push a result"
     assert all("TPE ⇄ FUK" in message_text(message) for message in delivered)
-    assert 1 <= len(delivered) <= 5
+    # Default personal result_limit is 5: one carousel with at most 5 offers.
+    assert len(delivered) == 1
+    assert 1 <= sum(len(message.offers) for message in delivered) <= 5
     assert second.status == "results"
     assert third.status == "results"
     assert fourth.status == "results"
