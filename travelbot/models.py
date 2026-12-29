@@ -43,8 +43,9 @@ class UserNotifySettings:
     enabled: bool = False
     daily_time: str | None = None
     start_date: date | None = None
-    # Number of cheapest offers delivered by daily push; 5 is the default
-    # for new users and legacy rows.
+    # Number of cheapest offers returned by all personal queries (daily push,
+    # /result and web query); 5 is the default for new users and legacy rows.
+    # Stored in user_push_settings for compatibility.
     result_limit: int = 5
 
 

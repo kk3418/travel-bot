@@ -59,7 +59,7 @@
       "addAirlineButton",
       "notifyEnabled",
       "notifyTime",
-      "notifyResultLimit",
+      "resultLimit",
       "applySettingsButton",
       "revertSettingsButton",
       "queryButton",
@@ -219,10 +219,17 @@
       data.max_stops === 0 || data.max_stops === 1 || data.max_stops === 2
         ? String(data.max_stops)
         : "";
+    const hasTopLevelResultLimit = Boolean(
+      data &&
+        Object.prototype.hasOwnProperty.call(data, "result_limit")
+    );
+    const rawResultLimitSource = hasTopLevelResultLimit
+      ? data.result_limit
+      : notify.result_limit;
     const rawResultLimit =
-      typeof notify.result_limit === "number" &&
-      Number.isInteger(notify.result_limit)
-        ? String(notify.result_limit)
+      typeof rawResultLimitSource === "number" &&
+      Number.isInteger(rawResultLimitSource)
+        ? String(rawResultLimitSource)
         : "";
     const resultLimit = Logic.isValidPushResultLimit(rawResultLimit)
       ? rawResultLimit
@@ -273,6 +280,7 @@
     renderDates();
     renderMaxStops();
     renderSource();
+    renderResultLimit();
     renderAirlineFilter();
     renderNotify();
   }
@@ -283,6 +291,11 @@
 
   function renderSource() {
     elements.source.value = state.source || Logic.DEFAULT_SOURCE;
+  }
+
+  function renderResultLimit() {
+    elements.resultLimit.value =
+      state.resultLimit || Logic.DEFAULT_PUSH_RESULT_LIMIT;
   }
 
   function renderAirlineFilter() {
@@ -321,8 +334,6 @@
   function renderNotify() {
     elements.notifyEnabled.checked = state.notifyEnabled;
     elements.notifyTime.value = state.notifyTime || "";
-    elements.notifyResultLimit.value =
-      state.resultLimit || Logic.DEFAULT_PUSH_RESULT_LIMIT;
   }
 
   function hideDestinationOptions() {
@@ -502,7 +513,7 @@
       limitAirlines: draftLimitAirlines,
       notifyEnabled: elements.notifyEnabled.checked,
       notifyTime: elements.notifyTime.value,
-      resultLimit: elements.notifyResultLimit.value,
+      resultLimit: elements.resultLimit.value,
       maxStops: elements.maxStops.value,
       source: elements.source.value,
     };
@@ -613,13 +624,13 @@
       airlines: normalized.limitAirlines ? normalized.airlines : null,
       max_stops: normalized.maxStops === "" ? null : Number(normalized.maxStops),
       source: normalized.source,
+      result_limit: Number(normalized.resultLimit),
       notify: normalized.notifyEnabled
         ? {
             enabled: true,
             time: normalized.notifyTime,
-            result_limit: Number(normalized.resultLimit),
           }
-        : { enabled: false, result_limit: Number(normalized.resultLimit) },
+        : { enabled: false },
     };
     applyInFlight = true;
     setFormBusy(true);

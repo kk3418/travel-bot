@@ -29,6 +29,7 @@ from typing import Awaitable, Callable, Sequence
 from .bot.base import Recipient
 from .bot.message import Message
 from .models import SearchCriteria, SearchOutcome, UserSearchSettings
+from .pricing import limit_outcome
 from .store import NotificationStore, mask_user_id
 
 logger = logging.getLogger(__name__)
@@ -187,7 +188,7 @@ async def deliver_claimed_users(
             if cache_key not in composed_cache:
                 try:
                     messages = actions.format_push_messages(
-                        channel, _limit_outcome(outcome, limit)
+                        channel, limit_outcome(outcome, limit)
                     )
                 except Exception:
                     logger.exception(
@@ -338,17 +339,6 @@ async def deliver_claimed_users(
     else:
         status = "delivery_error"
     return RunResult(status=status, matches=delivered_offers)
-
-
-def _limit_outcome(outcome: SearchOutcome, limit: int) -> SearchOutcome:
-    if len(outcome.offers) <= limit:
-        return outcome
-    return SearchOutcome(
-        status=outcome.status,
-        offers=outcome.offers[:limit],
-        failed_dates=outcome.failed_dates,
-        error_message=outcome.error_message,
-    )
 
 
 def _recipient_from_key(key: str) -> Recipient | None:

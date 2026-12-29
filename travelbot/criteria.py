@@ -129,7 +129,7 @@ def parse_date_value(value: str, *, field: str) -> date:
 def normalize_push_result_limit(
     value: object, *, field: str = "result_limit"
 ) -> int:
-    """Validate a per-user daily-push result limit (5/10/15/20/25)."""
+    """Validate a per-user personal result limit (5/10/15/20/25)."""
     if (
         isinstance(value, bool)
         or not isinstance(value, int)

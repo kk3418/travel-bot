@@ -123,6 +123,18 @@
             <option value="google">Google Flights</option>
           </select>
         </div>
+
+        <div class="field">
+          <label for="resultLimit">回傳筆數</label>
+          <select id="resultLimit">
+            <option value="5">5 筆</option>
+            <option value="10">10 筆</option>
+            <option value="15">15 筆</option>
+            <option value="20">20 筆</option>
+            <option value="25">25 筆</option>
+          </select>
+          <p class="hint">適用每日推播、LINE／Telegram 立即查詢與設定頁查詢；每則訊息最多 5 筆。</p>
+        </div>
       </section>
 
       <section class="card" aria-labelledby="notify-heading">
@@ -140,17 +152,6 @@
             autocomplete="off"
             placeholder="09:00"
           >
-        </div>
-        <div class="field">
-          <label for="notifyResultLimit">回傳筆數</label>
-          <select id="notifyResultLimit">
-            <option value="5">5 筆</option>
-            <option value="10">10 筆</option>
-            <option value="15">15 筆</option>
-            <option value="20">20 筆</option>
-            <option value="25">25 筆</option>
-          </select>
-          <p class="hint">僅影響每日自動推播；每則訊息最多 5 筆。</p>
         </div>
       </section>
 

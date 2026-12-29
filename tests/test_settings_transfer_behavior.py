@@ -608,7 +608,7 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider2.calls, [(1, "FUK")])
 
 
-    async def test_AC2_AC5_result_limit_default_validation_and_restart(
+    async def test_AC5_AC6_AC7_result_limit_default_legacy_validation_and_restart(
         self,
     ) -> None:
         provider = ScenarioProvider(direct_prices=(15980,))
@@ -618,43 +618,54 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
         current = (
             await client.get("/api/line-web/settings", headers=auth)
         ).json()
-        self.assertEqual(current["notify"]["result_limit"], 5)
+        self.assertEqual(current["result_limit"], 5)
+        self.assertEqual(current["notify"]["enabled"], False)
         body = {
             "destination": current["destination"],
             "date_start": current["date_start"],
             "date_end": current["date_end"],
             "airlines": None,
-            "notify": {
-                "enabled": False,
-                "result_limit": 25,
-            },
+            "notify": {"enabled": False},
         }
         applied = await client.put(
-            "/api/line-web/settings", headers=auth, json=body
+            "/api/line-web/settings",
+            headers=auth,
+            json={**body, "result_limit": 25},
         )
         self.assertEqual(applied.status_code, 200, applied.text)
-        self.assertEqual(applied.json()["notify"]["result_limit"], 25)
+        self.assertEqual(applied.json()["result_limit"], 25)
+        self.assertNotIn("result_limit", applied.json()["notify"])
         invalid = await client.put(
             "/api/line-web/settings",
             headers=auth,
-            json={**body, "notify": {"enabled": False, "result_limit": 7}},
+            json={**body, "result_limit": 7},
         )
         self.assertEqual(invalid.status_code, 400)
         self.assertEqual(invalid.json()["field"], "result_limit")
         self.assertEqual(
             app.state.store.get_notify_setting("line:U-a").result_limit, 25
         )
+        legacy = await client.put(
+            "/api/line-web/settings",
+            headers=auth,
+            json={
+                **body,
+                "notify": {"enabled": False, "result_limit": 20},
+            },
+        )
+        self.assertEqual(legacy.status_code, 200, legacy.text)
+        self.assertEqual(legacy.json()["result_limit"], 20)
         old_client = await client.put(
             "/api/line-web/settings",
             headers=auth,
             json={**body, "notify": {"enabled": False}},
         )
         self.assertEqual(old_client.status_code, 200)
-        self.assertEqual(old_client.json()["notify"]["result_limit"], 5)
+        self.assertEqual(old_client.json()["result_limit"], 5)
         await client.put(
             "/api/line-web/settings",
             headers=auth,
-            json=body,
+            json={**body, "result_limit": 25},
         )
 
         old_client_conn, server, task = self.servers.pop()
@@ -667,7 +678,7 @@ class SettingsTransferBehaviorTests(unittest.IsolatedAsyncioTestCase):
             "/api/line-web/settings", headers=auth
         )
         self.assertEqual(reloaded.status_code, 200)
-        self.assertEqual(reloaded.json()["notify"]["result_limit"], 25)
+        self.assertEqual(reloaded.json()["result_limit"], 25)
 
 
 class LiveSmokeAssertionTests(unittest.TestCase):

@@ -21,7 +21,7 @@ from travelbot.bot.texts import transfer_tag_text
 from travelbot.bot.message import CarouselMessage
 from travelbot.criteria import SearchValidationError, validate_criteria
 from travelbot.models import FlightOffer, SearchOutcome
-from travelbot.pricing import select_outcome
+from travelbot.pricing import limit_outcome, select_outcome
 
 
 def format_offer_text(offer: FlightOffer) -> str:
@@ -92,6 +92,61 @@ class CriteriaValidationTests(unittest.TestCase):
         validate_criteria(criteria, today=date(2027, 2, 1))
         self.assertEqual(criteria.date_start, date(2027, 2, 1))
         self.assertEqual(criteria.date_end, date(2027, 2, 1))
+
+
+class LimitOutcomeTests(unittest.TestCase):
+    def test_limits_offers_without_mutating_original_outcome(self) -> None:
+        departure = date(2027, 2, 8)
+        offers = tuple(
+            make_offer(
+                departure_date=departure,
+                return_date=date(2027, 2, 15),
+                total_price_twd=1000 + index,
+            )
+            for index in range(4)
+        )
+        outcome = select_outcome(
+            (make_date_result(departure, offers=offers),)
+        )
+        limited = limit_outcome(outcome, 2)
+        self.assertEqual(limited.status, "results")
+        self.assertEqual(
+            [offer.total_price_twd for offer in limited.offers],
+            [1000, 1001],
+        )
+        self.assertEqual(len(outcome.offers), 4)
+        self.assertEqual(
+            [offer.total_price_twd for offer in outcome.offers],
+            [1000, 1001, 1002, 1003],
+        )
+
+    def test_limit_at_or_above_offer_count_returns_same_outcome(self) -> None:
+        departure = date(2027, 2, 8)
+        outcome = select_outcome(
+            (
+                make_date_result(
+                    departure,
+                    offers=(make_offer(total_price_twd=1000),),
+                ),
+            )
+        )
+        self.assertIs(limit_outcome(outcome, 1), outcome)
+        self.assertIs(limit_outcome(outcome, 25), outcome)
+
+    def test_limit_preserves_failed_dates_and_error_message(self) -> None:
+        outcome = SearchOutcome(
+            status="results",
+            offers=tuple(
+                make_offer(total_price_twd=1000 + index)
+                for index in range(3)
+            ),
+            failed_dates=(date(2027, 2, 9),),
+            error_message="detail",
+        )
+        limited = limit_outcome(outcome, 1)
+        self.assertEqual(len(limited.offers), 1)
+        self.assertEqual(limited.failed_dates, (date(2027, 2, 9),))
+        self.assertEqual(limited.error_message, "detail")
 
 
 class SelectOutcomeTests(unittest.TestCase):

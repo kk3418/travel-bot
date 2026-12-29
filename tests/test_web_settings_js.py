@@ -99,7 +99,8 @@ function settingsData(overrides) {
     airlines: ["BR", "CI", "CX", "IT", "JL", "JX"],
     max_stops: null,
     source: "skyscanner",
-    notify: { enabled: false, time: null, result_limit: 5 },
+    result_limit: 5,
+    notify: { enabled: false, time: null },
     today: "2026-12-23",
     date_bounds: { start_min: "2026-12-23" },
     airports: [
@@ -159,7 +160,7 @@ function makeEnv(fetchImpl, options) {
     "airlineSelection", "airlineCombo", "airlineDropdownButton",
     "airlinePanel", "airlineSearchInput", "airlineList",
     "addAirlineInput", "addAirlineButton", "notifyEnabled", "notifyTime",
-    "notifyResultLimit", "applySettingsButton", "revertSettingsButton", "queryButton",
+    "resultLimit", "applySettingsButton", "revertSettingsButton", "queryButton",
     "queryStatus", "resultsList",
   ];
   const elements = {};
@@ -298,12 +299,12 @@ function bootstrapFetch(calls, savedBodies, options) {
     if (url === "/api/line-web/settings" && method === "PUT") {
       savedBodies.push(body);
       if (opts.putImpl) return opts.putImpl(body);
-      const resultLimit = body.notify.result_limit === undefined
+      const resultLimit = body.result_limit === undefined
         ? 5
-        : body.notify.result_limit;
+        : body.result_limit;
       const notify = body.notify.enabled
-        ? { enabled: true, time: body.notify.time, result_limit: resultLimit }
-        : { enabled: false, time: null, result_limit: resultLimit };
+        ? { enabled: true, time: body.notify.time }
+        : { enabled: false, time: null };
       return {
         ok: true,
         status: 200,
@@ -314,6 +315,7 @@ function bootstrapFetch(calls, savedBodies, options) {
           airlines: body.airlines,
           max_stops: body.max_stops,
           source: body.source,
+          result_limit: resultLimit,
           notify,
         }),
       };
@@ -526,7 +528,8 @@ class WebSettingsJsTests(unittest.TestCase):
     airlines: ["BR", "CI", "CX", "IT", "JL", "JX", "ZZ"],
     max_stops: null,
     source: "skyscanner",
-    notify: { enabled: true, time: "10:30", result_limit: 5 },
+    result_limit: 5,
+    notify: { enabled: true, time: "10:30" },
   });
   const putCall = calls.find((call) => call.method === "PUT");
   assert.ok(putCall);
@@ -851,10 +854,8 @@ class WebSettingsJsTests(unittest.TestCase):
   env.elements.applySettingsButton.click();
   await flush(10);
   assert.strictEqual(savedBodies.length, 1);
-  assert.deepStrictEqual(savedBodies[0].notify, {
-    enabled: false,
-    result_limit: 5,
-  });
+  assert.deepStrictEqual(savedBodies[0].notify, { enabled: false });
+  assert.strictEqual(savedBodies[0].result_limit, 5);
   assert.strictEqual(savedBodies[0].date_start, "2027-06-01");
   assert.strictEqual(savedBodies[0].date_end, "2030-01-01");
   assert.ok(savedBodies[0].airlines.includes("9C"));
@@ -1644,7 +1645,7 @@ class WebSettingsJsTests(unittest.TestCase):
 """)
 
 
-    def test_AC6_notify_result_limit_dropdown_load_apply_revert_and_dirty(
+    def test_AC1_AC2_result_limit_dropdown_load_apply_revert_and_dirty(
         self,
     ) -> None:
         self._run(r"""
@@ -1666,14 +1667,34 @@ class WebSettingsJsTests(unittest.TestCase):
         getImpl: async () => ({
           ok: true, status: 200,
           json: async () => settingsData({
-            notify: { enabled: false, time: null, result_limit: serverValue },
+            result_limit: serverValue,
+            notify: { enabled: false, time: null },
           }),
         }),
       }),
       { stored: "long-token" }
     );
     await env.fire();
-    assert.strictEqual(env.elements.notifyResultLimit.value, expected);
+    assert.strictEqual(env.elements.resultLimit.value, expected);
+  }
+
+  // Legacy servers that only return notify.result_limit still load.
+  {
+    const calls = [];
+    const savedBodies = [];
+    const env = makeEnv(
+      bootstrapFetch(calls, savedBodies, {
+        getImpl: async () => {
+          const payload = settingsData();
+          delete payload.result_limit;
+          payload.notify = { enabled: false, time: null, result_limit: 20 };
+          return { ok: true, status: 200, json: async () => payload };
+        },
+      }),
+      { stored: "long-token" }
+    );
+    await env.fire();
+    assert.strictEqual(env.elements.resultLimit.value, "20");
   }
 
   const calls = [];
@@ -1684,16 +1705,17 @@ class WebSettingsJsTests(unittest.TestCase):
       getImpl: async () => ({
         ok: true, status: 200,
         json: async () => settingsData({
-          notify: { enabled: false, time: null, result_limit: savedLimit },
+          result_limit: savedLimit,
+          notify: { enabled: false, time: null },
         }),
       }),
       putImpl: async (body) => {
-        if ("result_limit" in body.notify) {
-          savedLimit = body.notify.result_limit;
+        if (body.result_limit !== undefined) {
+          savedLimit = body.result_limit;
         }
         const notify = body.notify.enabled
-          ? { enabled: true, time: body.notify.time, result_limit: savedLimit }
-          : { enabled: false, time: null, result_limit: savedLimit };
+          ? { enabled: true, time: body.notify.time }
+          : { enabled: false, time: null };
         return {
           ok: true, status: 200,
           json: async () => settingsData({
@@ -1702,6 +1724,8 @@ class WebSettingsJsTests(unittest.TestCase):
             date_end: body.date_end,
             airlines: body.airlines,
             max_stops: body.max_stops,
+            source: body.source,
+            result_limit: savedLimit,
             notify,
           }),
         };
@@ -1711,10 +1735,10 @@ class WebSettingsJsTests(unittest.TestCase):
   );
   await env.fire();
   assert.strictEqual(env.elements.notifyEnabled.checked, false);
-  assert.strictEqual(env.elements.notifyResultLimit.value, "5");
+  assert.strictEqual(env.elements.resultLimit.value, "5");
 
   // Even with push disabled, changing the limit is a draft and blocks query.
-  env.elements.notifyResultLimit.value = "25";
+  env.elements.resultLimit.value = "25";
   env.elements.queryButton.click();
   await flush(10);
   assert.strictEqual(savedBodies.length, 0);
@@ -1722,27 +1746,25 @@ class WebSettingsJsTests(unittest.TestCase):
   assert.match(env.elements.toastError.textContent, /尚未套用/);
   env.runTimers();
 
-  // Apply sends an integer result_limit even while notify is disabled.
+  // Apply sends top-level result_limit and notify without result_limit.
   env.elements.applySettingsButton.click();
   await flush(10);
   assert.strictEqual(savedBodies.length, 1);
-  assert.deepStrictEqual(savedBodies[0].notify, {
-    enabled: false,
-    result_limit: 25,
-  });
-  assert.strictEqual(env.elements.notifyResultLimit.value, "25");
+  assert.strictEqual(savedBodies[0].result_limit, 25);
+  assert.deepStrictEqual(savedBodies[0].notify, { enabled: false });
+  assert.strictEqual(env.elements.resultLimit.value, "25");
   assert.strictEqual(savedLimit, 25);
   assert.match(env.elements.toastSuccess.textContent, /設定已套用/);
   env.runTimers();
 
   // Revert restores the last applied server value.
-  env.elements.notifyResultLimit.value = "10";
+  env.elements.resultLimit.value = "10";
   env.elements.revertSettingsButton.click();
   await flush(10);
-  assert.strictEqual(env.elements.notifyResultLimit.value, "25");
+  assert.strictEqual(env.elements.resultLimit.value, "25");
 
   // Invalid DOM value is rejected client-side.
-  env.elements.notifyResultLimit.value = "7";
+  env.elements.resultLimit.value = "7";
   env.elements.applySettingsButton.click();
   await flush(10);
   assert.strictEqual(savedBodies.length, 1);
