@@ -349,10 +349,11 @@ class LineRichMenuProvisioningTests(unittest.IsolatedAsyncioTestCase):
 
         client = self._client(handler)
         try:
-            with self.assertRaises(LineApiError):
+            with self.assertRaises(LineApiError) as raised:
                 await client.ensure_default_rich_menu()
         finally:
             await client.close()
+        self.assertIn("delete it manually", str(raised.exception))
         self.assertEqual(
             requests,
             [

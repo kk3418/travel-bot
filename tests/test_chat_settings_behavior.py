@@ -117,6 +117,15 @@ class ChatSettingsRecoveryBehaviorTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.01)
         self.assertEqual(len(self.line.replies), 1)
         self.assertEqual(self._short_token_count(), 1)
+        with self.store._lock:
+            row = self.store._connection.execute(
+                "SELECT user_key, expires_at_us FROM line_web_short_tokens"
+            ).fetchone()
+        self.assertEqual(row["user_key"], "line:U-journey")
+        self.assertEqual(
+            row["expires_at_us"],
+            int((NOW + timedelta(minutes=30)).timestamp() * 1_000_000),
+        )
         render_request = self.line.rendered_reply_requests[0][0]
         self.assertNotIn("quickReply", render_request)
         message = self.line.replies[0][1]
@@ -197,6 +206,15 @@ class ChatSettingsRecoveryBehaviorTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.assertEqual(self._short_token_count(), 1)
+        with self.store._lock:
+            token_row = self.store._connection.execute(
+                "SELECT user_key, expires_at_us FROM line_web_short_tokens"
+            ).fetchone()
+        self.assertEqual(token_row["user_key"], "telegram:777")
+        self.assertEqual(
+            token_row["expires_at_us"],
+            int((NOW + timedelta(minutes=30)).timestamp() * 1_000_000),
+        )
         self.assertEqual(len(self.telegram.reply_requests), 1)
         welcome = self.telegram.reply_requests[0][1][0]
         self.assertIsInstance(welcome, StatusMessage)

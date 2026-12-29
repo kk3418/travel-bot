@@ -80,7 +80,6 @@ def create_app(
 
     line_client: HttpLineClient | None = None
     telegram_client: HttpTelegramClient | None = None
-    service_holder: dict[str, TravelBotService] = {}
 
     if transport is None:
         line_client = HttpLineClient(settings.line_channel_access_token)
@@ -102,7 +101,6 @@ def create_app(
         clock=clock,
         web_auth=web_auth,
     )
-    service_holder["service"] = service
     scheduler = DailyScheduler(settings, service)
 
     telegram_poller: TelegramPoller | None = None

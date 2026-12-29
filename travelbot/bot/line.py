@@ -146,9 +146,15 @@ class HttpLineClient:
                 existing_id = candidate
                 break
         if existing_id is not None:
-            await self._request_raw(
-                "POST", f"/v2/bot/user/all/richmenu/{existing_id}"
-            )
+            try:
+                await self._request_raw(
+                    "POST", f"/v2/bot/user/all/richmenu/{existing_id}"
+                )
+            except LineApiError as error:
+                raise LineApiError(
+                    f"LINE rich menu {existing_id} could not be set as default; "
+                    "delete it manually if it is missing an image."
+                ) from error
             return existing_id
 
         created = await self._request_json(
